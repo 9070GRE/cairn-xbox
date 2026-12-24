@@ -2,7 +2,7 @@
 
 ## Current boundary
 
-`cairn_core` owns guest-machine state and stays independent of Android UI code. The Android APK contains a Java activity, a JNI library, and the portable core. The activity presents a game-library screen, lets the user select `.iso`, `.xiso`, or `.xbe` files, and remembers recent selections. It does not load or run game data yet.
+`cairn_core` owns guest-machine state and stays independent of Android UI code. The Android APK contains a Java activity, a JNI library, and the portable core. The activity presents a dark, PPSSPP-style game library, lets the user select `.iso`, `.xiso`, or `.xbe` files through the Storage Access Framework, and inspects each document through its file descriptor. It does not load or execute game data yet.
 
 ## Planned layers
 
@@ -21,4 +21,4 @@
 
 ## Current implementation
 
-`GuestMemory` owns a fixed-size byte array and exposes bounds-checked reads and writes. The APK's Android activity calls a JNI status method to verify that the native library loads. Neither piece implements CPU execution or game loading. Before boot support, the project must define and document required console system files without bundling them.
+`GuestMemory` owns a fixed-size byte array and exposes bounds-checked reads and writes. `ByteReader` provides random access with 64-bit offsets; `FdReader` duplicates a caller-owned descriptor and reads with `pread()` so large files never need to be loaded into memory. `parseXbe` validates the `XBEH` header, certificate (Title ID and UTF-16LE title name), section table, and XOR-decoded entry point and kernel thunk addresses. `parseXiso` locates the XDVDFS volume descriptor at known partition offsets, walks the root directory binary-search tree with visited-node and depth/node limits, and parses the embedded `default.xbe`. The APK calls `nativeInspectFd` from a background thread and renders the JSON result as library cards; the desktop CLI exposes the same inspection through `--inspect`. Neither piece implements CPU execution or game booting yet. Before boot support, the project must define and document required console system files without bundling them.

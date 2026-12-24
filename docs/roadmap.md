@@ -20,7 +20,7 @@
 - [x] Minimal Android app lifecycle and JNI bridge
 - [x] Debug APK build path and device install instructions
 - [x] Game file picker and recent-file library screen
-- [ ] Add game metadata and cover-art support using user-owned data
+- [x] Add game metadata and cover-art support using user-owned data
 - [ ] Add controller and touch input abstraction
 - [ ] Add frame pacing, audio output, and storage handling
 - [ ] Profile at least one low-end and one mid-range Android device

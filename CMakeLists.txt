@@ -4,6 +4,10 @@ project(cairn_xbox VERSION 0.1.0 LANGUAGES CXX)
 
 add_library(cairn_core STATIC
     src/guest_memory.cpp
+    src/reader.cpp
+    src/xbe.cpp
+    src/xiso.cpp
+    src/inspect.cpp
 )
 
 target_include_directories(cairn_core PUBLIC include)
@@ -16,4 +20,16 @@ if(ANDROID)
 else()
     add_executable(cairn src/main.cpp)
     target_link_libraries(cairn PRIVATE cairn_core)
+
+    enable_testing()
+    add_executable(cairn_tests tests/cairn_tests.cpp)
+    target_link_libraries(cairn_tests PRIVATE cairn_core)
+    add_test(NAME cairn_tests COMMAND cairn_tests)
+
+    # Run the tests whenever the test binary is built so regressions surface
+    # during the normal desktop build even when ctest is not invoked separately.
+    add_custom_command(TARGET cairn_tests POST_BUILD
+        COMMAND $<TARGET_FILE:cairn_tests>
+        COMMENT "Running cairn_tests"
+    )
 endif()
