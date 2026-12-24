@@ -216,7 +216,7 @@ public final class VirtualControllerView extends View {
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
                 final int index = event.getActionIndex();
-                pointerControls.remove(event.getPointerId(index));
+                pointerControls.delete(event.getPointerId(index));
                 updateFromPointers(event);
                 return true;
             }
