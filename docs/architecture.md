@@ -2,7 +2,7 @@
 
 ## Current boundary
 
-`cairn_core` owns guest-machine state and stays independent of Android UI code. The Android APK contains a thin Java activity, a JNI library, and the portable core. The current activity reports native-core status; it does not load or run game data.
+`cairn_core` owns guest-machine state and stays independent of Android UI code. The Android APK contains a Java activity, a JNI library, and the portable core. The activity presents a game-library screen, lets the user select `.iso`, `.xiso`, or `.xbe` files, and remembers recent selections. It does not load or run game data yet.
 
 ## Planned layers
 
@@ -21,4 +21,4 @@
 
 ## Current implementation
 
-`GuestMemory` owns a fixed-size byte array and exposes bounds-checked reads and writes. The APK's Android activity calls a JNI status method to verify that the native library loads. Neither piece implements CPU execution or game loading.
+`GuestMemory` owns a fixed-size byte array and exposes bounds-checked reads and writes. The APK's Android activity calls a JNI status method to verify that the native library loads. Neither piece implements CPU execution or game loading. Before boot support, the project must define and document required console system files without bundling them.
