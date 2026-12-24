@@ -2,6 +2,7 @@ package org.cairn.xbox;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
@@ -34,6 +35,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public final class MainActivity extends Activity {
     private static final int REQUEST_GAME_FILE = 1;
@@ -79,35 +82,35 @@ public final class MainActivity extends Activity {
         int fileCount;
         long fileSize;
 
-        static LibraryEntry fromInspect(String uri, String displayName, long addedAt, String inspectJson) {
+        static LibraryEntry fromInspect(Context context, String uri, String displayName, long addedAt, String inspectJson) {
             LibraryEntry entry = new LibraryEntry();
             entry.uri = uri;
             entry.displayName = displayName;
             entry.addedAt = addedAt;
             entry.inspectJson = inspectJson;
-            entry.applyInspect();
+            entry.applyInspect(context);
             return entry;
         }
 
-        static LibraryEntry fromStored(JSONObject object) {
+        static LibraryEntry fromStored(Context context, JSONObject object) {
             LibraryEntry entry = new LibraryEntry();
             entry.uri = object.optString("uri", "");
             entry.displayName = object.optString("displayName", "");
             entry.addedAt = object.optLong("addedAt", 0L);
             entry.inspectJson = object.optString("inspectJson", "");
-            entry.applyInspect();
+            entry.applyInspect(context);
             return entry;
         }
 
-        void applyInspect() {
+        void applyInspect(Context context) {
             JSONObject inspect = parseObject(inspectJson);
             if (inspect == null) {
                 ok = false;
                 format = "ERR";
                 title = "";
                 titleId = "";
-                status = "Inspection failed";
-                error = "Invalid inspection result";
+                status = context.getString(R.string.status_inspection_failed);
+                error = context.getString(R.string.error_invalid_result);
                 sections = 0;
                 fileCount = 0;
                 fileSize = 0L;
@@ -189,25 +192,25 @@ public final class MainActivity extends Activity {
         page.setPadding(dp(20), dp(26), dp(20), dp(28));
         scrollView.addView(page);
 
-        TextView brand = text("CAIRNX  /  XBOX LIBRARY", 11, COLOR_MUTED);
+        TextView brand = text(getString(R.string.brand), 11, COLOR_MUTED);
         brand.setTypeface(Typeface.MONOSPACE);
         brand.setLetterSpacing(0.14f);
         page.addView(brand);
 
-        TextView subtitle = text("Original Xbox Emulator  ·  Low-End Android", 12, COLOR_ACCENT);
+        TextView subtitle = text(getString(R.string.subtitle), 12, COLOR_ACCENT);
         subtitle.setTypeface(Typeface.DEFAULT_BOLD);
         subtitle.setPadding(0, dp(6), 0, 0);
         page.addView(subtitle);
 
-        TextView title = text("Game library", 30, COLOR_TEXT);
+        TextView title = text(getString(R.string.screen_title), 30, COLOR_TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(0, dp(10), 0, dp(4));
         page.addView(title);
 
-        page.addView(text("Add an Xbox executable or disc image. CAIRNX is a low-end Android emulator that reads the file header and shows what it found.", 14, COLOR_MUTED));
+        page.addView(text(getString(R.string.screen_intro), 14, COLOR_MUTED));
 
         addGameButton = new Button(this);
-        addGameButton.setText("＋   Add game file");
+        addGameButton.setText(getString(R.string.add_game_file));
         addGameButton.setAllCaps(false);
         addGameButton.setTextColor(Color.WHITE);
         addGameButton.setTextSize(16);
@@ -221,7 +224,7 @@ public final class MainActivity extends Activity {
         addParams.topMargin = dp(20);
         page.addView(addGameButton, addParams);
 
-        TextView supportedTypes = text("XBE executable   •   XISO disc image   •   ISO disc dump", 12, COLOR_MUTED);
+        TextView supportedTypes = text(getString(R.string.supported_types), 12, COLOR_MUTED);
         supportedTypes.setPadding(0, dp(12), 0, 0);
         page.addView(supportedTypes);
 
@@ -230,7 +233,7 @@ public final class MainActivity extends Activity {
         scanStatusView.setVisibility(View.GONE);
         page.addView(scanStatusView);
 
-        libraryHeading = text("GAME LIBRARY  ·  0", 12, COLOR_MUTED);
+        libraryHeading = text(getString(R.string.library_heading, 0), 12, COLOR_MUTED);
         libraryHeading.setTypeface(Typeface.MONOSPACE);
         libraryHeading.setLetterSpacing(0.08f);
         LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(
@@ -245,7 +248,7 @@ public final class MainActivity extends Activity {
         panelParams.topMargin = dp(10);
         page.addView(libraryPanel, panelParams);
 
-        TextView nativeStatus = text(NativeBridge.nativeStatus(), 11, COLOR_DIM);
+        TextView nativeStatus = text(localizeNativeStatus(), 11, COLOR_DIM);
         nativeStatus.setTypeface(Typeface.MONOSPACE);
         nativeStatus.setPadding(0, dp(26), 0, 0);
         page.addView(nativeStatus);
@@ -273,7 +276,7 @@ public final class MainActivity extends Activity {
         }
         String name = displayName(uri);
         if (!isSupportedGameFile(name)) {
-            Toast.makeText(this, "Choose an .iso, .xiso, or .xbe file.", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, getString(R.string.toast_choose_supported), Toast.LENGTH_LONG).show();
             return;
         }
         try {
@@ -286,7 +289,7 @@ public final class MainActivity extends Activity {
 
     private void startInspection(Uri uri, String name) {
         if (scanInProgress) {
-            Toast.makeText(this, "Still inspecting a file. Try again in a moment.", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, getString(R.string.toast_inspection_busy), Toast.LENGTH_SHORT).show();
             return;
         }
         scanInProgress = true;
@@ -294,7 +297,7 @@ public final class MainActivity extends Activity {
             addGameButton.setEnabled(false);
         }
         if (scanStatusView != null) {
-            scanStatusView.setText("Inspecting  " + name + " …");
+            scanStatusView.setText(getString(R.string.scan_inspecting, name));
             scanStatusView.setVisibility(View.VISIBLE);
         }
         final String uriString = uri.toString();
@@ -313,7 +316,7 @@ public final class MainActivity extends Activity {
                     scanStatusView.setVisibility(View.GONE);
                 }
                 LibraryEntry entry = LibraryEntry.fromInspect(
-                        uriString, displayName, System.currentTimeMillis(), json);
+                        this, uriString, displayName, System.currentTimeMillis(), json);
                 int existingIndex = -1;
                 for (int i = 0; i < library.size(); i++) {
                     if (library.get(i).uri.equals(uriString)) {
@@ -328,8 +331,8 @@ public final class MainActivity extends Activity {
                 saveLibrary();
                 renderLibrary();
                 String message = entry.ok
-                        ? "Inspected " + entry.displayTitle()
-                        : "Inspection failed for " + displayName;
+                        ? getString(R.string.toast_inspected, entry.displayTitle())
+                        : getString(R.string.toast_inspection_failed, displayName);
                 Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
             });
         });
@@ -338,12 +341,12 @@ public final class MainActivity extends Activity {
     private String inspectUri(Uri uri, String name) {
         try (ParcelFileDescriptor descriptor = getContentResolver().openFileDescriptor(uri, "r")) {
             if (descriptor == null) {
-                return errorJson(name, "The document provider did not return a file descriptor.");
+                return errorJson(name, getString(R.string.error_no_descriptor));
             }
             long statSize = descriptor.getStatSize();
             String result = NativeBridge.nativeInspectFd(descriptor.getFd(), statSize, name);
             if (result == null || result.isEmpty()) {
-                return errorJson(name, "Native inspection returned no data.");
+                return errorJson(name, getString(R.string.error_native_no_data));
             }
             return result;
         } catch (Exception e) {
@@ -355,18 +358,18 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private static String errorJson(String name, String message) {
+    private String errorJson(String name, String message) {
         try {
             JSONObject object = new JSONObject();
             object.put("ok", false);
             object.put("format", "ERR");
             object.put("displayName", name);
             object.put("fileSize", 0L);
-            object.put("status", "Inspection failed");
-            object.put("error", message == null ? "Unknown error" : message);
+            object.put("status", getString(R.string.status_inspection_failed));
+            object.put("error", message == null ? getString(R.string.error_unknown) : message);
             return object.toString();
         } catch (JSONException e) {
-            return "{\"ok\":false,\"format\":\"ERR\",\"status\":\"Inspection failed\",\"error\":\"Unknown error\"}";
+            return "{\"ok\":false,\"format\":\"ERR\"}";
         }
     }
 
@@ -376,17 +379,17 @@ public final class MainActivity extends Activity {
         }
         libraryPanel.removeAllViews();
         if (libraryHeading != null) {
-            libraryHeading.setText("GAME LIBRARY  ·  " + library.size());
+            libraryHeading.setText(getString(R.string.library_heading, library.size()));
         }
         if (library.isEmpty()) {
             LinearLayout empty = new LinearLayout(this);
             empty.setOrientation(LinearLayout.VERTICAL);
             empty.setPadding(dp(18), dp(22), dp(18), dp(22));
             empty.setBackground(rounded(COLOR_PANEL, COLOR_PANEL_BORDER, 16, 1));
-            TextView headline = text("No games yet", 16, COLOR_TEXT);
+            TextView headline = text(getString(R.string.empty_headline), 16, COLOR_TEXT);
             headline.setTypeface(Typeface.DEFAULT_BOLD);
             empty.addView(headline);
-            TextView hint = text("Add an .xbe or disc image and CAIRNX will read its title, Title ID, sections, and directory listing.", 13, COLOR_MUTED);
+            TextView hint = text(getString(R.string.empty_hint), 13, COLOR_MUTED);
             hint.setPadding(0, dp(6), 0, 0);
             empty.addView(hint);
             libraryPanel.addView(empty, matchWrap());
@@ -435,7 +438,7 @@ public final class MainActivity extends Activity {
         body.addView(title);
 
         String titleId = (entry.titleId == null || entry.titleId.isEmpty()) ? "--------" : entry.titleId;
-        TextView meta = text("TITLE ID " + titleId + "   ·   " + formatBytes(entry.fileSize), 12, COLOR_MUTED);
+        TextView meta = text(getString(R.string.card_title_id, titleId, formatBytes(entry.fileSize)), 12, COLOR_MUTED);
         meta.setTypeface(Typeface.MONOSPACE);
         meta.setPadding(0, dp(4), 0, 0);
         body.addView(meta);
@@ -447,7 +450,9 @@ public final class MainActivity extends Activity {
 
         boolean partial = entry.ok && entry.error != null && !entry.error.isEmpty();
         int statusColor = !entry.ok ? COLOR_ERROR : (partial ? COLOR_WARNING : COLOR_SUCCESS);
-        String statusLabel = !entry.ok ? "✕  Parse failed" : (partial ? "!  Partial" : "✓  Ready");
+        String statusLabel = !entry.ok
+                ? getString(R.string.chip_parse_failed)
+                : (partial ? getString(R.string.chip_partial) : getString(R.string.chip_ready));
         TextView chip = text(statusLabel, 11, statusColor);
         chip.setTypeface(Typeface.DEFAULT_BOLD);
         chip.setPadding(dp(8), dp(3), dp(8), dp(3));
@@ -457,12 +462,12 @@ public final class MainActivity extends Activity {
         StringBuilder details = new StringBuilder();
         if (entry.ok) {
             if ("XISO".equals(format) || "ISO".equals(format)) {
-                details.append("  ·  ").append(entry.fileCount)
-                        .append(entry.fileCount == 1 ? " file" : " files");
+                details.append("  ·  ").append(getResources().getQuantityString(
+                        R.plurals.files_count, entry.fileCount, entry.fileCount));
             }
             if (entry.sections > 0) {
-                details.append("  ·  ").append(entry.sections)
-                        .append(entry.sections == 1 ? " section" : " sections");
+                details.append("  ·  ").append(getResources().getQuantityString(
+                        R.plurals.sections_count, entry.sections, entry.sections));
             }
         }
         if (details.length() > 0) {
@@ -482,7 +487,7 @@ public final class MainActivity extends Activity {
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setPadding(0, dp(9), 0, 0);
 
-        TextView reinspect = text("Re-inspect", 12, COLOR_TEXT);
+        TextView reinspect = text(getString(R.string.action_reinspect), 12, COLOR_TEXT);
         reinspect.setTypeface(Typeface.DEFAULT_BOLD);
         reinspect.setPadding(dp(10), dp(5), dp(10), dp(5));
         reinspect.setBackground(rounded(Color.rgb(45, 58, 86), COLOR_PANEL_BORDER, 8, 1));
@@ -490,7 +495,7 @@ public final class MainActivity extends Activity {
         reinspect.setOnClickListener(view -> startInspection(Uri.parse(entry.uri), entry.displayName));
         actions.addView(reinspect);
 
-        TextView remove = text("Remove", 12, COLOR_ERROR);
+        TextView remove = text(getString(R.string.action_remove), 12, COLOR_ERROR);
         remove.setTypeface(Typeface.DEFAULT_BOLD);
         remove.setPadding(dp(10), dp(5), dp(10), dp(5));
         remove.setBackground(rounded(tint(COLOR_ERROR, 30), tint(COLOR_ERROR, 80), 8, 1));
@@ -508,33 +513,34 @@ public final class MainActivity extends Activity {
         String format = entry.format == null ? "ERR" : entry.format;
         JSONObject inspect = parseObject(entry.inspectJson);
         StringBuilder message = new StringBuilder();
-        message.append("File: ").append(entry.displayName).append('\n');
-        message.append("Format: ").append(format).append('\n');
+        message.append(getString(R.string.dialog_line_file, entry.displayName));
+        message.append(getString(R.string.dialog_line_format, format));
         String statusText = (entry.status == null || entry.status.isEmpty())
-                ? (entry.ok ? "Parsed" : "Failed")
-                : entry.status;
-        message.append("Status: ").append(statusText).append('\n');
+                ? getString(entry.ok ? R.string.dialog_status_parsed : R.string.dialog_status_failed)
+                : localizeStatus(entry.status);
+        message.append(getString(R.string.dialog_line_status, statusText));
         if (entry.error != null && !entry.error.isEmpty()) {
-            message.append("Detail: ").append(entry.error).append('\n');
+            message.append(getString(R.string.dialog_line_detail, entry.error));
         }
-        message.append("Size: ").append(formatBytes(entry.fileSize))
-                .append(" (").append(entry.fileSize).append(" bytes)\n");
+        message.append(getString(R.string.dialog_line_size, formatBytes(entry.fileSize), entry.fileSize));
 
         if (inspect != null) {
             String title = inspect.optString("title", "");
             if (!title.isEmpty()) {
-                message.append("Title: ").append(title).append('\n');
+                message.append(getString(R.string.dialog_line_title, title));
             }
             String titleId = inspect.optString("titleId", "");
             if (!titleId.isEmpty()) {
-                message.append("Title ID: ").append(titleId).append('\n');
+                message.append(getString(R.string.dialog_line_title_id, titleId));
             }
             if (inspect.optBoolean("hasXbe", false)) {
-                message.append("Base address: ").append(hex32(inspect.optLong("baseAddress", 0L))).append('\n');
-                message.append("Entry point: ").append(hex32(inspect.optLong("entryPoint", 0L))).append('\n');
-                message.append("Kernel thunk: ").append(hex32(inspect.optLong("kernelThunk", 0L))).append('\n');
-                message.append("Build: ").append(inspect.optBoolean("isDebug", false) ? "Debug (XDK)" : "Retail").append('\n');
-                message.append("Sections (").append(inspect.optInt("sections", 0)).append("):\n");
+                message.append(getString(R.string.dialog_line_base_address, hex32(inspect.optLong("baseAddress", 0L))));
+                message.append(getString(R.string.dialog_line_entry_point, hex32(inspect.optLong("entryPoint", 0L))));
+                message.append(getString(R.string.dialog_line_kernel_thunk, hex32(inspect.optLong("kernelThunk", 0L))));
+                String buildLabel = getString(inspect.optBoolean("isDebug", false)
+                        ? R.string.dialog_build_debug : R.string.dialog_build_retail);
+                message.append(getString(R.string.dialog_line_build, buildLabel));
+                message.append(getString(R.string.dialog_sections_header, inspect.optInt("sections", 0)));
                 JSONArray sectionList = inspect.optJSONArray("sectionList");
                 if (sectionList != null) {
                     int limit = Math.min(sectionList.length(), 12);
@@ -545,25 +551,27 @@ public final class MainActivity extends Activity {
                         }
                         String sectionName = section.optString("name", "");
                         if (sectionName.isEmpty()) {
-                            sectionName = "(unnamed)";
+                            sectionName = getString(R.string.dialog_section_unnamed);
                         }
-                        message.append("  ").append(i + 1).append(". ").append(sectionName)
-                                .append("  VA ").append(hex32(section.optLong("vaddr", 0L)))
-                                .append("  size ").append(hex32(section.optLong("vsize", 0L)))
-                                .append("  flags ").append(hex32(section.optLong("flags", 0L)))
-                                .append('\n');
+                        message.append(getString(R.string.dialog_section_line,
+                                i + 1,
+                                sectionName,
+                                hex32(section.optLong("vaddr", 0L)),
+                                hex32(section.optLong("vsize", 0L)),
+                                hex32(section.optLong("flags", 0L))));
                     }
                     if (sectionList.length() > limit) {
-                        message.append("  … ").append(sectionList.length() - limit).append(" more\n");
+                        message.append(getString(R.string.dialog_section_more, sectionList.length() - limit));
                     }
                 }
             }
             if ("XISO".equals(format)) {
-                message.append("Partition offset: ").append(hex32(inspect.optLong("partitionOffset", 0L))).append('\n');
-                message.append("Root directory: sector ").append(inspect.optLong("rootSector", 0L))
-                        .append(", ").append(inspect.optLong("rootSize", 0L)).append(" bytes\n");
-                message.append("Files: ").append(inspect.optInt("fileCount", 0))
-                        .append("   Directories: ").append(inspect.optInt("directoryCount", 0)).append('\n');
+                message.append(getString(R.string.dialog_line_partition_offset,
+                        hex32(inspect.optLong("partitionOffset", 0L))));
+                message.append(getString(R.string.dialog_line_root_directory,
+                        inspect.optLong("rootSector", 0L), inspect.optLong("rootSize", 0L)));
+                message.append(getString(R.string.dialog_line_files_dirs,
+                        inspect.optInt("fileCount", 0), inspect.optInt("directoryCount", 0)));
                 JSONArray files = inspect.optJSONArray("files");
                 if (files != null && files.length() > 0) {
                     StringBuilder fileLine = new StringBuilder();
@@ -577,31 +585,71 @@ public final class MainActivity extends Activity {
                     if (files.length() > limit) {
                         fileLine.append(", …");
                     }
-                    message.append("Root files: ").append(fileLine).append('\n');
+                    message.append(getString(R.string.dialog_line_root_files, fileLine));
                 }
                 if (inspect.optBoolean("defaultXbeFound", false)) {
-                    message.append("default.xbe: offset ")
-                            .append(hex32(inspect.optLong("defaultXbeOffset", 0L)))
-                            .append(", ").append(inspect.optLong("defaultXbeSize", 0L)).append(" bytes\n");
+                    message.append(getString(R.string.dialog_line_default_xbe,
+                            hex32(inspect.optLong("defaultXbeOffset", 0L)),
+                            inspect.optLong("defaultXbeSize", 0L)));
                     String defaultError = inspect.optString("defaultXbeError", "");
                     if (!defaultError.isEmpty()) {
-                        message.append("default.xbe issue: ").append(defaultError).append('\n');
+                        message.append(getString(R.string.dialog_line_default_xbe_issue, defaultError));
                     }
                 } else {
-                    message.append("default.xbe: not found\n");
+                    message.append(getString(R.string.dialog_line_default_xbe_missing));
                 }
             }
         }
-        message.append('\n').append("Phase 2 notice: the x86 interpreter and Xbox kernel HLE are not implemented yet. This build only inspects game files.");
+        message.append(getString(R.string.dialog_phase2_notice));
 
         new AlertDialog.Builder(this)
                 .setTitle(entry.displayTitle())
                 .setMessage(message.toString())
-                .setPositiveButton("Re-inspect", (dialog, which) ->
+                .setPositiveButton(R.string.action_reinspect, (dialog, which) ->
                         startInspection(Uri.parse(entry.uri), entry.displayName))
-                .setNeutralButton("Remove", (dialog, which) -> removeEntry(entry))
-                .setNegativeButton("Close", null)
+                .setNeutralButton(R.string.action_remove, (dialog, which) -> removeEntry(entry))
+                .setNegativeButton(R.string.action_close, null)
                 .show();
+    }
+
+    private String localizeStatus(String status) {
+        if (status == null) {
+            return "";
+        }
+        switch (status) {
+            case "XBE parsed":
+                return getString(R.string.native_status_xbe_parsed);
+            case "XISO parsed":
+                return getString(R.string.native_status_xiso_parsed);
+            case "XISO parsed; default.xbe not found":
+                return getString(R.string.native_status_xiso_no_default);
+            case "XISO parsed; default.xbe unreadable":
+                return getString(R.string.native_status_xiso_unreadable);
+            case "Not an XDVDFS Xbox disc image":
+                return getString(R.string.native_status_not_xdvdfs);
+            case "Parse failed":
+                return getString(R.string.native_status_parse_failed);
+            case "Unsupported file":
+                return getString(R.string.native_status_unsupported);
+            case "Cannot read file":
+                return getString(R.string.native_status_cannot_read);
+            case "Inspection failed":
+                return getString(R.string.status_inspection_failed);
+            default:
+                return status;
+        }
+    }
+
+    private String localizeNativeStatus() {
+        String raw = NativeBridge.nativeStatus();
+        if (raw == null) {
+            return "";
+        }
+        Matcher matcher = Pattern.compile("Cairn native core (\\S+) loaded").matcher(raw);
+        if (matcher.find()) {
+            return getString(R.string.native_status, matcher.group(1));
+        }
+        return raw;
     }
 
     private void removeEntry(LibraryEntry entry) {
@@ -613,7 +661,7 @@ public final class MainActivity extends Activity {
         }
         saveLibrary();
         renderLibrary();
-        Toast.makeText(this, "Removed " + entry.displayTitle(), Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, getString(R.string.toast_removed, entry.displayTitle()), Toast.LENGTH_SHORT).show();
     }
 
     private void loadLibrary() {
@@ -629,7 +677,7 @@ public final class MainActivity extends Activity {
                 if (object == null) {
                     continue;
                 }
-                LibraryEntry entry = LibraryEntry.fromStored(object);
+                LibraryEntry entry = LibraryEntry.fromStored(this, object);
                 if (entry.uri != null && !entry.uri.isEmpty()) {
                     library.add(entry);
                 }
@@ -661,7 +709,7 @@ public final class MainActivity extends Activity {
             // Fall back to the provider URI if its metadata is unavailable.
         }
         String lastSegment = uri.getLastPathSegment();
-        return lastSegment == null ? "Selected game file" : lastSegment;
+        return lastSegment == null ? getString(R.string.fallback_selected_file) : lastSegment;
     }
 
     private boolean isSupportedGameFile(String name) {
@@ -693,9 +741,9 @@ public final class MainActivity extends Activity {
         return COLOR_ERROR;
     }
 
-    private static String formatBytes(long bytes) {
+    private String formatBytes(long bytes) {
         if (bytes < 0) {
-            return "Unknown size";
+            return getString(R.string.size_unknown);
         }
         if (bytes < 1024L) {
             return bytes + " B";

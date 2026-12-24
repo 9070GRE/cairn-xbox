@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">"CAIRNX"</string>
+
+    <!-- Header -->
+    <string name="brand">"CAIRNX  /  XBOX ライブラリ"</string>
+    <string name="subtitle">"初代 Xbox エミュレーター  ·  低スペック Android 専用"</string>
+    <string name="screen_title">"ゲームライブラリ"</string>
+    <string name="screen_intro">"Xbox の実行ファイルまたはディスクイメージを追加します。CAIRNX はファイルヘッダーを読み取って内容を表示する低スペック Android 向けエミュレーターです。"</string>
+    <string name="add_game_file">"＋   ゲームファイルを追加"</string>
+    <string name="supported_types">"XBE 実行ファイル   •   XISO ディスクイメージ   •   ISO ディスクダンプ"</string>
+    <string name="library_heading">"ゲームライブラリ  ·  %1$d"</string>
+    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。Xbox の起動は未実装です。"</string>
+
+    <!-- Empty state -->
+    <string name="empty_headline">"ゲームはまだありません"</string>
+    <string name="empty_hint">".xbe またはディスクイメージを追加すると、CAIRNX がタイトル、タイトル ID、セクション、ディレクトリ一覧を読み取ります。"</string>
+
+    <!-- Scanning and toasts -->
+    <string name="toast_choose_supported">".iso、.xiso、または .xbe ファイルを選択してください。"</string>
+    <string name="toast_inspection_busy">"まだファイルを検査中です。少し待ってから再試行してください。"</string>
+    <string name="scan_inspecting">"検査中  %1$s …"</string>
+    <string name="toast_inspected">"検査完了: %1$s"</string>
+    <string name="toast_inspection_failed">"検査失敗: %1$s"</string>
+    <string name="toast_removed">"削除しました: %1$s"</string>
+
+    <!-- Errors stored in inspection results -->
+    <string name="error_no_descriptor">"ドキュメントプロバイダーがファイル記述子を返しませんでした。"</string>
+    <string name="error_native_no_data">"ネイティブ検査がデータを返しませんでした。"</string>
+    <string name="error_unknown">"不明なエラー"</string>
+    <string name="error_invalid_result">"無効な検査結果"</string>
+    <string name="status_inspection_failed">"検査失敗"</string>
+
+    <!-- Game card -->
+    <string name="card_title_id">"タイトル ID %1$s   ·   %2$s"</string>
+    <string name="chip_parse_failed">"✕  解析失敗"</string>
+    <string name="chip_partial">"!  一部成功"</string>
+    <string name="chip_ready">"✓  準備完了"</string>
+    <plurals name="files_count">
+        <item quantity="other">"%1$d ファイル"</item>
+    </plurals>
+    <plurals name="sections_count">
+        <item quantity="other">"%1$d セクション"</item>
+    </plurals>
+    <string name="action_reinspect">"再検査"</string>
+    <string name="action_remove">"削除"</string>
+    <string name="action_close">"閉じる"</string>
+
+    <!-- Detail dialog -->
+    <string name="dialog_line_file">"ファイル: %1$s\n"</string>
+    <string name="dialog_line_format">"形式: %1$s\n"</string>
+    <string name="dialog_line_status">"状態: %1$s\n"</string>
+    <string name="dialog_line_detail">"詳細: %1$s\n"</string>
+    <string name="dialog_line_size">"サイズ: %1$s (%2$d バイト)\n"</string>
+    <string name="dialog_line_title">"タイトル: %1$s\n"</string>
+    <string name="dialog_line_title_id">"タイトル ID: %1$s\n"</string>
+    <string name="dialog_line_base_address">"ベースアドレス: %1$s\n"</string>
+    <string name="dialog_line_entry_point">"エントリポイント: %1$s\n"</string>
+    <string name="dialog_line_kernel_thunk">"カーネルサンク: %1$s\n"</string>
+    <string name="dialog_line_build">"ビルド: %1$s\n"</string>
+    <string name="dialog_build_debug">"デバッグ (XDK)"</string>
+    <string name="dialog_build_retail">"リテール"</string>
+    <string name="dialog_sections_header">"セクション (%1$d):\n"</string>
+    <string name="dialog_section_line">"  %1$d. %2$s  VA %3$s  サイズ %4$s  フラグ %5$s\n"</string>
+    <string name="dialog_section_unnamed">"(名前なし)"</string>
+    <string name="dialog_section_more">"  … 他 %1$d 件\n"</string>
+    <string name="dialog_line_partition_offset">"パーティションオフセット: %1$s\n"</string>
+    <string name="dialog_line_root_directory">"ルートディレクトリ: セクター %1$d、%2$d バイト\n"</string>
+    <string name="dialog_line_files_dirs">"ファイル: %1$d   ディレクトリ: %2$d\n"</string>
+    <string name="dialog_line_root_files">"ルートファイル: %1$s\n"</string>
+    <string name="dialog_line_default_xbe">"default.xbe: オフセット %1$s、%2$d バイト\n"</string>
+    <string name="dialog_line_default_xbe_issue">"default.xbe の問題: %1$s\n"</string>
+    <string name="dialog_line_default_xbe_missing">"default.xbe: 見つかりません\n"</string>
+    <string name="dialog_status_parsed">"解析済み"</string>
+    <string name="dialog_status_failed">"失敗"</string>
+    <string name="dialog_phase2_notice">"\nフェーズ 2 の案内: x86 インタープリターと Xbox カーネル HLE はまだ実装されていません。このビルドはゲームファイルを検査するだけです。"</string>
+
+    <!-- Fallbacks -->
+    <string name="fallback_selected_file">"選択されたゲームファイル"</string>
+    <string name="size_unknown">"サイズ不明"</string>
+
+    <!-- Native inspection status values -->
+    <string name="native_status_xbe_parsed">"XBE 解析済み"</string>
+    <string name="native_status_xiso_parsed">"XISO 解析済み"</string>
+    <string name="native_status_xiso_no_default">"XISO 解析済み; default.xbe なし"</string>
+    <string name="native_status_xiso_unreadable">"XISO 解析済み; default.xbe を読み取れません"</string>
+    <string name="native_status_not_xdvdfs">"XDVDFS の Xbox ディスクイメージではありません"</string>
+    <string name="native_status_parse_failed">"解析失敗"</string>
+    <string name="native_status_unsupported">"未対応のファイル"</string>
+    <string name="native_status_cannot_read">"ファイルを読み取れません"</string>
+</resources>

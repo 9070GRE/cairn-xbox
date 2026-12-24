@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">"CAIRNX"</string>
+
+    <!-- Header -->
+    <string name="brand">"CAIRNX  /  XBOX 라이브러리"</string>
+    <string name="subtitle">"저사양 안드로이드 전용 초대 Xbox 에뮬레이터"</string>
+    <string name="screen_title">"게임 라이브러리"</string>
+    <string name="screen_intro">"Xbox 실행 파일이나 디스크 이미지를 추가하세요. CAIRNX는 파일 헤더를 읽어 찾은 내용을 보여 주는 저사양 안드로이드 에뮬레이터입니다."</string>
+    <string name="add_game_file">"＋   게임 파일 추가"</string>
+    <string name="supported_types">"XBE 실행 파일   •   XISO 디스크 이미지   •   ISO 디스크 덤프"</string>
+    <string name="library_heading">"게임 라이브러리  ·  %1$d"</string>
+    <string name="native_status">"Cairn 네이티브 코어 %1$s 로드됨; Xbox 부팅은 아직 구현되지 않았습니다."</string>
+
+    <!-- Empty state -->
+    <string name="empty_headline">"아직 게임이 없습니다"</string>
+    <string name="empty_hint">".xbe 또는 디스크 이미지를 추가하면 CAIRNX가 제목, 타이틀 ID, 섹션, 디렉터리 목록을 읽습니다."</string>
+
+    <!-- Scanning and toasts -->
+    <string name="toast_choose_supported">".iso, .xiso 또는 .xbe 파일을 선택하세요."</string>
+    <string name="toast_inspection_busy">"아직 파일을 검사하는 중입니다. 잠시 후 다시 시도하세요."</string>
+    <string name="scan_inspecting">"검사 중  %1$s …"</string>
+    <string name="toast_inspected">"검사 완료: %1$s"</string>
+    <string name="toast_inspection_failed">"검사 실패: %1$s"</string>
+    <string name="toast_removed">"삭제됨: %1$s"</string>
+
+    <!-- Errors stored in inspection results -->
+    <string name="error_no_descriptor">"문서 제공자가 파일 디스크립터를 반환하지 않았습니다."</string>
+    <string name="error_native_no_data">"네이티브 검사가 데이터를 반환하지 않았습니다."</string>
+    <string name="error_unknown">"알 수 없는 오류"</string>
+    <string name="error_invalid_result">"잘못된 검사 결과"</string>
+    <string name="status_inspection_failed">"검사 실패"</string>
+
+    <!-- Game card -->
+    <string name="card_title_id">"타이틀 ID %1$s   ·   %2$s"</string>
+    <string name="chip_parse_failed">"✕  파싱 실패"</string>
+    <string name="chip_partial">"!  부분 성공"</string>
+    <string name="chip_ready">"✓  준비됨"</string>
+    <plurals name="files_count">
+        <item quantity="other">"%1$d개 파일"</item>
+    </plurals>
+    <plurals name="sections_count">
+        <item quantity="other">"%1$d개 섹션"</item>
+    </plurals>
+    <string name="action_reinspect">"다시 검사"</string>
+    <string name="action_remove">"삭제"</string>
+    <string name="action_close">"닫기"</string>
+
+    <!-- Detail dialog -->
+    <string name="dialog_line_file">"파일: %1$s\n"</string>
+    <string name="dialog_line_format">"형식: %1$s\n"</string>
+    <string name="dialog_line_status">"상태: %1$s\n"</string>
+    <string name="dialog_line_detail">"상세: %1$s\n"</string>
+    <string name="dialog_line_size">"크기: %1$s (%2$d 바이트)\n"</string>
+    <string name="dialog_line_title">"제목: %1$s\n"</string>
+    <string name="dialog_line_title_id">"타이틀 ID: %1$s\n"</string>
+    <string name="dialog_line_base_address">"기본 주소: %1$s\n"</string>
+    <string name="dialog_line_entry_point">"진입점: %1$s\n"</string>
+    <string name="dialog_line_kernel_thunk">"커널 썽크: %1$s\n"</string>
+    <string name="dialog_line_build">"빌드: %1$s\n"</string>
+    <string name="dialog_build_debug">"디버그 (XDK)"</string>
+    <string name="dialog_build_retail">"리테일"</string>
+    <string name="dialog_sections_header">"섹션 (%1$d):\n"</string>
+    <string name="dialog_section_line">"  %1$d. %2$s  VA %3$s  크기 %4$s  플래그 %5$s\n"</string>
+    <string name="dialog_section_unnamed">"(이름 없음)"</string>
+    <string name="dialog_section_more">"  … %1$d개 더\n"</string>
+    <string name="dialog_line_partition_offset">"파티션 오프셋: %1$s\n"</string>
+    <string name="dialog_line_root_directory">"루트 디렉터리: 섹터 %1$d, %2$d 바이트\n"</string>
+    <string name="dialog_line_files_dirs">"파일: %1$d   디렉터리: %2$d\n"</string>
+    <string name="dialog_line_root_files">"루트 파일: %1$s\n"</string>
+    <string name="dialog_line_default_xbe">"default.xbe: 오프셋 %1$s, %2$d 바이트\n"</string>
+    <string name="dialog_line_default_xbe_issue">"default.xbe 문제: %1$s\n"</string>
+    <string name="dialog_line_default_xbe_missing">"default.xbe: 없음\n"</string>
+    <string name="dialog_status_parsed">"파싱됨"</string>
+    <string name="dialog_status_failed">"실패"</string>
+    <string name="dialog_phase2_notice">"\n2단계 안내: x86 인터프리터와 Xbox 커널 HLE는 아직 구현되지 않았습니다. 이 빌드는 게임 파일만 검사합니다."</string>
+
+    <!-- Fallbacks -->
+    <string name="fallback_selected_file">"선택한 게임 파일"</string>
+    <string name="size_unknown">"알 수 없는 크기"</string>
+
+    <!-- Native inspection status values -->
+    <string name="native_status_xbe_parsed">"XBE 파싱됨"</string>
+    <string name="native_status_xiso_parsed">"XISO 파싱됨"</string>
+    <string name="native_status_xiso_no_default">"XISO 파싱됨; default.xbe 없음"</string>
+    <string name="native_status_xiso_unreadable">"XISO 파싱됨; default.xbe를 읽을 수 없음"</string>
+    <string name="native_status_not_xdvdfs">"XDVDFS Xbox 디스크 이미지가 아님"</string>
+    <string name="native_status_parse_failed">"파싱 실패"</string>
+    <string name="native_status_unsupported">"지원하지 않는 파일"</string>
+    <string name="native_status_cannot_read">"파일을 읽을 수 없음"</string>
+</resources>

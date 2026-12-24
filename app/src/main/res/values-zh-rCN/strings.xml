@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">"CAIRNX"</string>
+
+    <!-- Header -->
+    <string name="brand">"CAIRNX  /  XBOX 游戏库"</string>
+    <string name="subtitle">"初代 Xbox 模拟器  ·  低配安卓专用"</string>
+    <string name="screen_title">"游戏库"</string>
+    <string name="screen_intro">"添加 Xbox 可执行文件或光盘映像。CAIRNX 是一款低配安卓模拟器，会读取文件头并显示找到的内容。"</string>
+    <string name="add_game_file">"＋   添加游戏文件"</string>
+    <string name="supported_types">"XBE 可执行文件   •   XISO 光盘映像   •   ISO 光盘转储"</string>
+    <string name="library_heading">"游戏库  ·  %1$d"</string>
+    <string name="native_status">"Cairn 原生核心 %1$s 已加载；尚未实现 Xbox 启动。"</string>
+
+    <!-- Empty state -->
+    <string name="empty_headline">"还没有游戏"</string>
+    <string name="empty_hint">"添加 .xbe 或光盘映像，CAIRNX 会读取其标题、Title ID、区段和目录列表。"</string>
+
+    <!-- Scanning and toasts -->
+    <string name="toast_choose_supported">"请选择 .iso、.xiso 或 .xbe 文件。"</string>
+    <string name="toast_inspection_busy">"正在检查文件，请稍后再试。"</string>
+    <string name="scan_inspecting">"正在检查  %1$s …"</string>
+    <string name="toast_inspected">"已检查 %1$s"</string>
+    <string name="toast_inspection_failed">"检查失败：%1$s"</string>
+    <string name="toast_removed">"已移除 %1$s"</string>
+
+    <!-- Errors stored in inspection results -->
+    <string name="error_no_descriptor">"文档提供程序未返回文件描述符。"</string>
+    <string name="error_native_no_data">"原生检查未返回数据。"</string>
+    <string name="error_unknown">"未知错误"</string>
+    <string name="error_invalid_result">"无效的检查结果"</string>
+    <string name="status_inspection_failed">"检查失败"</string>
+
+    <!-- Game card -->
+    <string name="card_title_id">"标题 ID %1$s   ·   %2$s"</string>
+    <string name="chip_parse_failed">"✕  解析失败"</string>
+    <string name="chip_partial">"!  部分成功"</string>
+    <string name="chip_ready">"✓  就绪"</string>
+    <plurals name="files_count">
+        <item quantity="other">"%1$d 个文件"</item>
+    </plurals>
+    <plurals name="sections_count">
+        <item quantity="other">"%1$d 个区段"</item>
+    </plurals>
+    <string name="action_reinspect">"重新检查"</string>
+    <string name="action_remove">"移除"</string>
+    <string name="action_close">"关闭"</string>
+
+    <!-- Detail dialog -->
+    <string name="dialog_line_file">"文件：%1$s\n"</string>
+    <string name="dialog_line_format">"格式：%1$s\n"</string>
+    <string name="dialog_line_status">"状态：%1$s\n"</string>
+    <string name="dialog_line_detail">"详情：%1$s\n"</string>
+    <string name="dialog_line_size">"大小：%1$s（%2$d 字节）\n"</string>
+    <string name="dialog_line_title">"标题：%1$s\n"</string>
+    <string name="dialog_line_title_id">"标题 ID：%1$s\n"</string>
+    <string name="dialog_line_base_address">"基址：%1$s\n"</string>
+    <string name="dialog_line_entry_point">"入口点：%1$s\n"</string>
+    <string name="dialog_line_kernel_thunk">"内核跳转：%1$s\n"</string>
+    <string name="dialog_line_build">"构建：%1$s\n"</string>
+    <string name="dialog_build_debug">"调试版 (XDK)"</string>
+    <string name="dialog_build_retail">"零售版"</string>
+    <string name="dialog_sections_header">"区段 (%1$d)：\n"</string>
+    <string name="dialog_section_line">"  %1$d. %2$s  虚拟地址 %3$s  大小 %4$s  标志 %5$s\n"</string>
+    <string name="dialog_section_unnamed">"（未命名）"</string>
+    <string name="dialog_section_more">"  … 还有 %1$d 个\n"</string>
+    <string name="dialog_line_partition_offset">"分区偏移：%1$s\n"</string>
+    <string name="dialog_line_root_directory">"根目录：扇区 %1$d，%2$d 字节\n"</string>
+    <string name="dialog_line_files_dirs">"文件：%1$d   目录：%2$d\n"</string>
+    <string name="dialog_line_root_files">"根目录文件：%1$s\n"</string>
+    <string name="dialog_line_default_xbe">"default.xbe：偏移 %1$s，%2$d 字节\n"</string>
+    <string name="dialog_line_default_xbe_issue">"default.xbe 问题：%1$s\n"</string>
+    <string name="dialog_line_default_xbe_missing">"default.xbe：未找到\n"</string>
+    <string name="dialog_status_parsed">"已解析"</string>
+    <string name="dialog_status_failed">"失败"</string>
+    <string name="dialog_phase2_notice">"\n第二阶段说明：x86 解释器和 Xbox 内核 HLE 尚未实现，此版本仅检查游戏文件。"</string>
+
+    <!-- Fallbacks -->
+    <string name="fallback_selected_file">"所选的游戏文件"</string>
+    <string name="size_unknown">"大小未知"</string>
+
+    <!-- Native inspection status values -->
+    <string name="native_status_xbe_parsed">"XBE 已解析"</string>
+    <string name="native_status_xiso_parsed">"XISO 已解析"</string>
+    <string name="native_status_xiso_no_default">"XISO 已解析；未找到 default.xbe"</string>
+    <string name="native_status_xiso_unreadable">"XISO 已解析；无法读取 default.xbe"</string>
+    <string name="native_status_not_xdvdfs">"不是 XDVDFS Xbox 光盘映像"</string>
+    <string name="native_status_parse_failed">"解析失败"</string>
+    <string name="native_status_unsupported">"不支持的文件"</string>
+    <string name="native_status_cannot_read">"无法读取文件"</string>
+</resources>
