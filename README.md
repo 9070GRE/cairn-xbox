@@ -1,10 +1,69 @@
 # CAIRNX
 
+[![Tested on Galaxy A15](https://img.shields.io/badge/tested%20on-Galaxy%20A15%20(SM--A155N)-3DDC84?logo=android&logoColor=white)](#tested-device)
+[![Low-End Android](https://img.shields.io/badge/target-low--end%20Android-brightgreen)](#what-works-now)
+[![Original Xbox](https://img.shields.io/badge/platform-original%20Xbox-107C10?logo=xbox&logoColor=white)](#what-works-now)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Languages: EN / KO / ZH / JA](https://img.shields.io/badge/languages-EN%20%7C%20KO%20%7C%20ZH%20%7C%20JA-orange)](#supported-languages)
+[![Status: Phase 2 · v0.1.0-dev](https://img.shields.io/badge/status-phase%202%20%C2%B7%20v0.1.0--dev-yellow)](#what-works-now)
+
 CAIRNX (the native core and CLI keep the name `cairn`) is an experimental original Xbox emulator project built exclusively for low-end Android devices — budget phones with limited RAM, modest CPUs, and no dedicated emulation hardware. The app is designed around a lightweight game library and APK installation.
 
-> **Status:** phase 2 implemented. The Android app has a game library with metadata cards, a SAF file picker, a JNI bridge, and a **▶ Run (Phase 2 HLE)** button with a log console. The native core can inspect `.xbe` executables and `.xiso`/XDVDFS disc images, load an XBE into the 64 MiB guest RAM, run it with a 32-bit x86 interpreter, and service Xbox kernel thunk calls through a minimal BIOS-less HLE kernel. Display, controller input, and audio are not implemented yet; no full game compatibility is claimed.
+> **Status:** phase 2 implemented (`v0.1.0-dev` pre-release). The Android app has a game library with metadata cards, a SAF file picker, a JNI bridge, and a **▶ Run (Phase 2 HLE)** button with a log console. The native core can inspect `.xbe` executables and `.xiso`/XDVDFS disc images, load an XBE into the 64 MiB guest RAM, run it with a 32-bit x86 interpreter, and service Xbox kernel thunk calls through a minimal BIOS-less HLE kernel. Display, controller input, and audio are not implemented yet; no full game compatibility is claimed.
 
-## Build and install the APK
+## Downloads & Install (APK)
+
+Prebuilt debug APKs are published on the [Releases page](https://github.com/9070GRE/cairn-xbox/releases).
+
+**Current pre-release:** [`v0.1.0-dev` — CAIRNX-v0.1.0-dev-debug.apk](https://github.com/9070GRE/cairn-xbox/releases/tag/v0.1.0-dev)
+
+1. On your Android phone, open the release page and download **`CAIRNX-v0.1.0-dev-debug.apk`**.
+2. Tap the downloaded file (from the notification shade or your file manager) to start the install.
+3. If Android blocks the install, allow **Install unknown apps** for the browser or file manager you are using, then go back and tap the APK again.
+4. When updating from an older CAIRNX APK, try installing over it first. Development builds are signed with a throwaway debug key that can differ between CI builds, so if Android reports **"App not installed"**, uninstall the old CAIRNX and install the new APK again.
+
+> [!NOTE]
+> Release builds are debug-signed development APKs, not Play Store builds. No Xbox firmware, BIOS, or game files are included — you supply your own `.xbe` / `.xiso` files from the in-app file picker.
+
+## Tested Device
+
+| Item | Details |
+|---|---|
+| Device | Samsung Galaxy A15 (SM-A155N) |
+| SoC | MediaTek Helio G99 (2× Cortex-A76 + 6× Cortex-A55) |
+| RAM | 6 GB |
+| Storage | 128 GB |
+| Android | Android 17 · One UI 9 |
+| Verification | Phase 0/1 APK installed and launched on device — app start, dark game-card library UI, SAF file picker, and Korean UI confirmed. Phase 2 APK (`v0.1.0-dev`) is verified by CI builds, static APK checks, and 430 synthetic core test checks; real retail game boot is not supported yet. |
+
+## Supported Languages
+
+English · 한국어 (Korean) · 简体中文 (Simplified Chinese) · 日本語 (Japanese) — the UI follows the device language automatically.
+
+## What Works Now
+
+**Implemented (phases 0–2):**
+
+- **Android app (`CAIRNX`)** — dark game-card library, Storage Access Framework picker with persistent URI permissions, metadata inspection per file, recent-file list, and a **▶ Run (Phase 2 HLE)** detail dialog with a scrollable log console.
+- **File inspection (`cairn --inspect`)** — `.xbe` files report Title ID, title name, entry point, kernel thunk address, and sections; `.xiso`/XDVDFS images report the partition offset, root directory listing, and the embedded `default.xbe` metadata.
+- **XBE loader and 32-bit x86 interpreter** — maps headers and sections into 64 MiB guest RAM, patches the kernel thunk table to HLE trampolines, sets up a 1 MiB stack, and executes 32-bit x86 code with ModR/M + SIB decoding, ALU/flags, branches, stack, shifts, string ops, and safe stops for unimplemented opcodes, memory faults, and step limits.
+- **Minimal BIOS-less Xbox kernel HLE** — `DbgPrint` formatting, `HalReturnToFirmware`, contiguous/pool/virtual memory allocation, events, system time/tick count, and `RtlInitAnsiString`.
+- **Synthetic boot tests** — a hand-assembled "Hello from CAIRNX!" XBE (standalone and inside an XISO) boots to `halted` with the expected `DbgPrint` output and EAX result.
+- **CLI (`cairn`)** — `--help`, `--version`, `--inspect <path>`, and `--run <path> [--max-steps N]`.
+
+**Not implemented yet (no retail game boot):** graphics/SurfaceView frame output, virtual and physical controller input, audio output, full disc/filesystem devices, and a translated CPU block path. Real retail Xbox games are not expected to boot in `v0.1.0-dev`.
+
+## Roadmap
+
+- [x] **Phase 0 — project foundation:** portable CMake project, Android NDK target, checked guest RAM, APK packaging, CI pipeline
+- [x] **Phase 1 — machine core:** XBE/XISO parsers, SAF file picker, game library UI
+- [x] **Phase 2 — execution core:** XBE loader, x86 interpreter, minimal HLE kernel, app run button and log console
+- [ ] **Phase 3 — display and input:** graphics frame output, virtual touch Xbox controller (ON/OFF toggle in the menu) plus physical controller support, translucent Xbox-logo quick menu, audio output
+- [ ] **Phase 4 — low-end optimization:** translated x86 blocks, shader cache, and device profiling on low-end hardware
+
+See the [detailed roadmap](docs/roadmap.md) and [architecture notes](docs/architecture.md).
+
+## Build and install the APK (from source)
 
 Open the project in Android Studio with JDK 17, Android SDK platform 37, Android NDK 28.2.13676358, and CMake 3.22.1. The project pins Android Gradle Plugin 9.5.0 and Gradle 9.6.0.
 
