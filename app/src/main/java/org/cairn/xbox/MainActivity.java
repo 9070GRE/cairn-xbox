@@ -194,12 +194,17 @@ public final class MainActivity extends Activity {
         brand.setLetterSpacing(0.14f);
         page.addView(brand);
 
+        TextView subtitle = text("Original Xbox Emulator  ·  Low-End Android", 12, COLOR_ACCENT);
+        subtitle.setTypeface(Typeface.DEFAULT_BOLD);
+        subtitle.setPadding(0, dp(6), 0, 0);
+        page.addView(subtitle);
+
         TextView title = text("Game library", 30, COLOR_TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setPadding(0, dp(10), 0, dp(4));
         page.addView(title);
 
-        page.addView(text("Add an Xbox executable or disc image. CAIRNX reads the file header and shows what it found.", 14, COLOR_MUTED));
+        page.addView(text("Add an Xbox executable or disc image. CAIRNX is a low-end Android emulator that reads the file header and shows what it found.", 14, COLOR_MUTED));
 
         addGameButton = new Button(this);
         addGameButton.setText("＋   Add game file");

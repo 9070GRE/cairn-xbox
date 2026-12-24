@@ -1,6 +1,6 @@
-# Cairn Xbox
+# CAIRNX
 
-Cairn is an experimental original Xbox emulator project built for low-end Android devices. The app is designed around a game library and APK installation.
+CAIRNX (the native core and CLI keep the name `cairn`) is an experimental original Xbox emulator project built exclusively for low-end Android devices — budget phones with limited RAM, modest CPUs, and no dedicated emulation hardware. The app is designed around a lightweight game library and APK installation.
 
 > **Status:** early scaffold. The Android app has a game library with metadata cards, a SAF file picker, and a JNI bridge to the native parsers. The native core can inspect `.xbe` executables and `.xiso`/XDVDFS disc images. It does not boot Xbox software or run games yet.
 
