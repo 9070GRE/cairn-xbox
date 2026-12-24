@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   添加游戏文件"</string>
     <string name="supported_types">"XBE 可执行文件   •   XISO 光盘映像   •   ISO 光盘转储"</string>
     <string name="library_heading">"游戏库  ·  %1$d"</string>
-    <string name="native_status">"Cairn 原生核心 %1$s 已加载；尚未实现 Xbox 启动。"</string>
+    <string name="native_status">"Cairn 原生核心 %1$s 已加载；第二阶段 x86 解释器和 HLE 内核已就绪。"</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"还没有游戏"</string>
@@ -73,7 +73,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe：未找到\n"</string>
     <string name="dialog_status_parsed">"已解析"</string>
     <string name="dialog_status_failed">"失败"</string>
-    <string name="dialog_phase2_notice">"\n第二阶段说明：x86 解释器和 Xbox 内核 HLE 尚未实现，此版本仅检查游戏文件。"</string>
+    <string name="dialog_phase2_notice">"\n第二阶段说明：XBE 加载器、x86 解释器和最小 Xbox 内核 HLE 已可用。画面、控制器输入和音频计划在第三阶段实现。"</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"所选的游戏文件"</string>
@@ -88,4 +88,29 @@
     <string name="native_status_parse_failed">"解析失败"</string>
     <string name="native_status_unsupported">"不支持的文件"</string>
     <string name="native_status_cannot_read">"无法读取文件"</string>
+
+    <!-- 第二阶段运行日志控制台 -->
+    <string name="action_run">"▶ 运行（第2阶段 HLE）"</string>
+    <string name="run_console_title">"运行日志"</string>
+    <string name="run_running">"正在运行  %1$s …"</string>
+    <string name="run_line_reason">"退出原因：%1$s\n"</string>
+    <string name="run_line_steps">"步数：%1$d / %2$d\n"</string>
+    <string name="run_line_registers">"EIP：%1$s   EAX：%2$s\n"</string>
+    <string name="run_line_entry_esp">"入口点：%1$s   ESP：%2$s → %3$s\n"</string>
+    <string name="run_line_kernel">"内核调用：%1$d   导入：%2$d\n"</string>
+    <string name="run_line_error">"错误：%1$s\n"</string>
+    <string name="run_logs_header">"日志 (%1$d)：\n"</string>
+    <string name="run_no_logs">"  （没有日志）\n"</string>
+    <string name="run_logs_dropped">"  … 省略 %1$d 行\n"</string>
+    <string name="run_reason_halted">"正常停止 (halted)"</string>
+    <string name="run_reason_returned_from_entry">"从入口返回 (returned_from_entry)"</string>
+    <string name="run_reason_step_limit">"达到步数上限 (step_limit)"</string>
+    <string name="run_reason_unimplemented_opcode">"未实现的操作码 (unimplemented_opcode)"</string>
+    <string name="run_reason_invalid_instruction">"无效指令 (invalid_instruction)"</string>
+    <string name="run_reason_memory_fault">"内存访问错误 (memory_fault)"</string>
+    <string name="run_reason_stack_overflow">"栈溢出 (stack_overflow)"</string>
+    <string name="run_reason_unimplemented_kernel_call">"未实现的内核 ordinal (unimplemented_kernel_call)"</string>
+    <string name="run_reason_breakpoint">"断点 (breakpoint)"</string>
+    <string name="run_reason_load_error">"加载失败 (load_error)"</string>
+    <string name="run_reason_error">"未知错误 (error)"</string>
 </resources>

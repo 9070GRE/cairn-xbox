@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   ゲームファイルを追加"</string>
     <string name="supported_types">"XBE 実行ファイル   •   XISO ディスクイメージ   •   ISO ディスクダンプ"</string>
     <string name="library_heading">"ゲームライブラリ  ·  %1$d"</string>
-    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。Xbox の起動は未実装です。"</string>
+    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。フェーズ2の x86 インタープリターと HLE カーネルの準備ができました。"</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"ゲームはまだありません"</string>
@@ -73,7 +73,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: 見つかりません\n"</string>
     <string name="dialog_status_parsed">"解析済み"</string>
     <string name="dialog_status_failed">"失敗"</string>
-    <string name="dialog_phase2_notice">"\nフェーズ 2 の案内: x86 インタープリターと Xbox カーネル HLE はまだ実装されていません。このビルドはゲームファイルを検査するだけです。"</string>
+    <string name="dialog_phase2_notice">"\nフェーズ 2 の案内: XBE ローダー、x86 インタープリター、最小限の Xbox カーネル HLE が利用できます。画面・コントローラー入力・オーディオはフェーズ 3 で実装予定です。"</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"選択されたゲームファイル"</string>
@@ -88,4 +88,29 @@
     <string name="native_status_parse_failed">"解析失敗"</string>
     <string name="native_status_unsupported">"未対応のファイル"</string>
     <string name="native_status_cannot_read">"ファイルを読み取れません"</string>
+
+    <!-- フェーズ 2 実行ログコンソール -->
+    <string name="action_run">"▶ 実行（フェーズ2 HLE）"</string>
+    <string name="run_console_title">"実行ログ"</string>
+    <string name="run_running">"実行中  %1$s …"</string>
+    <string name="run_line_reason">"終了理由: %1$s\n"</string>
+    <string name="run_line_steps">"ステップ: %1$d / %2$d\n"</string>
+    <string name="run_line_registers">"EIP: %1$s   EAX: %2$s\n"</string>
+    <string name="run_line_entry_esp">"エントリポイント: %1$s   ESP: %2$s → %3$s\n"</string>
+    <string name="run_line_kernel">"カーネル呼び出し: %1$d   インポート: %2$d\n"</string>
+    <string name="run_line_error">"エラー: %1$s\n"</string>
+    <string name="run_logs_header">"ログ (%1$d):\n"</string>
+    <string name="run_no_logs">"  (ログなし)\n"</string>
+    <string name="run_logs_dropped">"  … %1$d 行省略\n"</string>
+    <string name="run_reason_halted">"正常終了 (halted)"</string>
+    <string name="run_reason_returned_from_entry">"エントリポイントから返却 (returned_from_entry)"</string>
+    <string name="run_reason_step_limit">"ステップ上限到達 (step_limit)"</string>
+    <string name="run_reason_unimplemented_opcode">"未実装オペコード (unimplemented_opcode)"</string>
+    <string name="run_reason_invalid_instruction">"無効な命令 (invalid_instruction)"</string>
+    <string name="run_reason_memory_fault">"メモリアクセス違反 (memory_fault)"</string>
+    <string name="run_reason_stack_overflow">"スタックオーバーフロー (stack_overflow)"</string>
+    <string name="run_reason_unimplemented_kernel_call">"未実装カーネル ordinal (unimplemented_kernel_call)"</string>
+    <string name="run_reason_breakpoint">"ブレークポイント (breakpoint)"</string>
+    <string name="run_reason_load_error">"ロード失敗 (load_error)"</string>
+    <string name="run_reason_error">"不明なエラー (error)"</string>
 </resources>

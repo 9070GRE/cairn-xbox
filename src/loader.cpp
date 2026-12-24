@@ -1,0 +1,338 @@
+#include "cairn/loader.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdio>
+#include <memory>
+#include <span>
+#include <string>
+
+#include "cairn/xiso.hpp"
+
+namespace cairn {
+
+namespace {
+
+constexpr std::uint32_t kMaxHeaderSize = 1U * 1024U * 1024U;
+constexpr std::uint32_t kMaxKernelThunkEntries = 1024U;
+constexpr std::uint32_t kHeapAlignment = 0x10000U;  // 64 KiB
+
+std::string hex32(std::uint32_t value) {
+    char buffer[16] = {};
+    std::snprintf(buffer, sizeof(buffer), "0x%08X", static_cast<unsigned int>(value));
+    return std::string(buffer);
+}
+
+bool endsWithIgnoreCase(const std::string& value, const char* suffix) {
+    const std::size_t suffixLength = std::char_traits<char>::length(suffix);
+    if (value.size() < suffixLength) {
+        return false;
+    }
+    const std::size_t start = value.size() - suffixLength;
+    for (std::size_t i = 0; i < suffixLength; ++i) {
+        unsigned char a = static_cast<unsigned char>(value[start + i]);
+        unsigned char b = static_cast<unsigned char>(suffix[i]);
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<unsigned char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<unsigned char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool readGuestU32(const GuestMemory& memory, std::uint32_t address, std::uint32_t& out) {
+    std::array<std::byte, 4> bytes{};
+    if (!memory.read(address, std::span<std::byte>(bytes.data(), bytes.size()))) {
+        return false;
+    }
+    out = static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[0])) |
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[1])) << 8) |
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[2])) << 16) |
+          (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[3])) << 24);
+    return true;
+}
+
+bool writeGuestU32(GuestMemory& memory, std::uint32_t address, std::uint32_t value) {
+    std::array<std::byte, 4> bytes{};
+    bytes[0] = static_cast<std::byte>(value & 0xFFU);
+    bytes[1] = static_cast<std::byte>((value >> 8) & 0xFFU);
+    bytes[2] = static_cast<std::byte>((value >> 16) & 0xFFU);
+    bytes[3] = static_cast<std::byte>((value >> 24) & 0xFFU);
+    return memory.write(address, std::span<const std::byte>(bytes.data(), bytes.size()));
+}
+
+bool writeZeros(GuestMemory& memory, std::uint32_t address, std::uint32_t length, std::string& error) {
+    if (length == 0) {
+        return true;
+    }
+    const std::array<std::byte, 256> zeros{};
+    std::uint32_t written = 0;
+    while (written < length) {
+        const std::uint32_t chunk = std::min<std::uint32_t>(length - written, static_cast<std::uint32_t>(zeros.size()));
+        if (!memory.write(address + written, std::span<const std::byte>(zeros.data(), chunk))) {
+            error = "guest memory zero-fill out of bounds at " + hex32(address + written);
+            return false;
+        }
+        written += chunk;
+    }
+    return true;
+}
+
+bool copyRange(const ByteReader& reader,
+               std::uint64_t fileOffset,
+               GuestMemory& memory,
+               std::uint32_t address,
+               std::uint32_t length,
+               std::string& error) {
+    if (length == 0) {
+        return true;
+    }
+    constexpr std::uint32_t kChunkSize = 4096U;
+    std::array<std::byte, kChunkSize> buffer{};
+    std::uint32_t copied = 0;
+    while (copied < length) {
+        const std::uint32_t chunk = std::min<std::uint32_t>(length - copied, kChunkSize);
+        if (fileOffset > reader.size() || reader.size() - fileOffset < chunk ||
+            !reader.readExact(fileOffset, std::span<std::byte>(buffer.data(), chunk))) {
+            error = "failed to read XBE data at file offset 0x" + hex32(static_cast<std::uint32_t>(fileOffset));
+            return false;
+        }
+        if (!memory.write(address + copied, std::span<const std::byte>(buffer.data(), chunk))) {
+            error = "guest memory write out of bounds at " + hex32(address + copied);
+            return false;
+        }
+        fileOffset += chunk;
+        copied += chunk;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool loadXbeImage(const ByteReader& reader,
+                  const std::string& displayName,
+                  GuestMemory& memory,
+                  LoadedImage& out,
+                  std::string& error) {
+    out = LoadedImage{};
+    error.clear();
+
+    if (memory.size() < kGuestRamSize) {
+        error = "guest RAM is smaller than the required 64 MiB";
+        return false;
+    }
+
+    std::uint32_t magic = 0;
+    const bool hasXbeMagic = reader.size() >= 4 && reader.readU32LE(0, magic) && magic == kXbeMagic;
+    const bool isXbeName = endsWithIgnoreCase(displayName, ".xbe");
+
+    std::unique_ptr<SliceReader> xbeSlice;
+    const ByteReader* xbe = &reader;
+
+    if (!hasXbeMagic && !isXbeName) {
+        // Not an XBE by magic or name: try an XDVDFS disc image and use its
+        // default.xbe. A .xbe name is left to parseXbe for a direct error.
+        XisoInfo xiso;
+        std::string xisoError;
+        if (!parseXiso(reader, xiso, xisoError)) {
+            error = "unsupported game file: " + xisoError;
+            return false;
+        }
+        if (!xiso.hasDefaultXbe) {
+            error = "disc image does not contain default.xbe";
+            return false;
+        }
+        if (!xiso.defaultXbeParsed) {
+            error = xiso.defaultXbeError.empty() ? std::string("default.xbe could not be parsed")
+                                                 : xiso.defaultXbeError;
+            return false;
+        }
+        out.fromXiso = true;
+        out.xbeOffset = xiso.defaultXbeOffset;
+        out.xbeSize = xiso.defaultXbeSize;
+        out.format = "XISO";
+        xbeSlice = std::make_unique<SliceReader>(reader, xiso.defaultXbeOffset, xiso.defaultXbeSize);
+        xbe = xbeSlice.get();
+    } else {
+        out.fromXiso = false;
+        out.xbeOffset = 0;
+        out.xbeSize = reader.size();
+        out.format = "XBE";
+    }
+
+    XbeInfo info;
+    std::string parseError;
+    if (!parseXbe(*xbe, info, parseError)) {
+        error = "XBE parse failed: " + parseError;
+        return false;
+    }
+
+    const std::uint32_t base = info.baseAddress;
+    if (info.sizeOfHeaders < 0x178U || info.sizeOfHeaders > kMaxHeaderSize) {
+        error = "invalid XBE header size: " + std::to_string(info.sizeOfHeaders) + " bytes";
+        return false;
+    }
+    if (info.sizeOfHeaders > xbe->size()) {
+        error = "XBE headers extend past the end of the file";
+        return false;
+    }
+    const std::uint64_t headerEnd = static_cast<std::uint64_t>(base) + info.sizeOfHeaders;
+    if (headerEnd > kTrampolineBase) {
+        error = "XBE headers overlap the reserved runtime region (end " +
+                hex32(static_cast<std::uint32_t>(headerEnd)) + ")";
+        return false;
+    }
+
+    std::uint64_t maxEnd = headerEnd;
+    for (std::size_t i = 0; i < info.sections.size(); ++i) {
+        const XbeSection& section = info.sections[i];
+        const std::uint64_t virtualEnd =
+            static_cast<std::uint64_t>(section.virtualAddress) + section.virtualSize;
+        if (virtualEnd > kTrampolineBase) {
+            error = "section " + std::to_string(i) +
+                    " overlaps the reserved runtime region (virtual end " +
+                    hex32(static_cast<std::uint32_t>(std::min<std::uint64_t>(virtualEnd, 0xFFFFFFFFULL))) + ")";
+            return false;
+        }
+        if (section.rawSize > 0) {
+            const std::uint64_t rawEnd =
+                static_cast<std::uint64_t>(section.rawAddress) + section.rawSize;
+            if (section.rawAddress >= xbe->size() || rawEnd > xbe->size()) {
+                error = "section " + std::to_string(i) + " raw data extends past the end of the file";
+                return false;
+            }
+        }
+        if (virtualEnd > maxEnd) {
+            maxEnd = virtualEnd;
+        }
+    }
+
+    // Map headers at the image base address.
+    if (!copyRange(*xbe, 0, memory, base, info.sizeOfHeaders, error)) {
+        return false;
+    }
+
+    // Map every section raw data into its virtual range and zero-fill the
+    // remaining virtual tail so later loads of smaller data stay deterministic.
+    for (std::size_t i = 0; i < info.sections.size(); ++i) {
+        const XbeSection& section = info.sections[i];
+        const std::uint32_t copySize = std::min(section.rawSize, section.virtualSize);
+        if (copySize > 0) {
+            if (!copyRange(*xbe, section.rawAddress, memory, section.virtualAddress, copySize, error)) {
+                return false;
+            }
+        }
+        const std::uint32_t tailSize = section.virtualSize - copySize;
+        if (!writeZeros(memory, section.virtualAddress + copySize, tailSize, error)) {
+            return false;
+        }
+    }
+
+    // Entry point must land inside an executable section that was mapped.
+    bool entryIsExecutable = false;
+    for (const XbeSection& section : info.sections) {
+        if ((section.flags & kXbeSectionFlagExecutable) == 0) {
+            continue;
+        }
+        const std::uint64_t start = section.virtualAddress;
+        const std::uint64_t end = start + section.virtualSize;
+        if (static_cast<std::uint64_t>(info.entryPoint) >= start &&
+            static_cast<std::uint64_t>(info.entryPoint) < end) {
+            entryIsExecutable = true;
+            break;
+        }
+    }
+    if (!entryIsExecutable) {
+        error = "entry point " + hex32(info.entryPoint) + " is not inside an executable section";
+        return false;
+    }
+
+    // Patch the kernel thunk table: each nonzero entry is 0x80000000 | ordinal
+    // and is replaced with a unique HLE trampoline address.
+    if (info.kernelThunkAddress != 0) {
+        const std::uint32_t thunkTable = info.kernelThunkAddress;
+        if (thunkTable >= kTrampolineBase) {
+            error = "kernel thunk table address " + hex32(thunkTable) + " is outside guest image memory";
+            return false;
+        }
+        bool terminated = false;
+        for (std::uint32_t i = 0; i < kMaxKernelThunkEntries; ++i) {
+            const std::uint64_t slot64 = static_cast<std::uint64_t>(thunkTable) + static_cast<std::uint64_t>(i) * 4U;
+            if (slot64 + 4U > kTrampolineBase) {
+                error = "kernel thunk table runs into the reserved runtime region";
+                return false;
+            }
+            const std::uint32_t slot = static_cast<std::uint32_t>(slot64);
+            std::uint32_t entry = 0;
+            if (!readGuestU32(memory, slot, entry)) {
+                error = "kernel thunk table entry at " + hex32(slot) + " is outside guest memory";
+                return false;
+            }
+            if (entry == 0) {
+                terminated = true;
+                break;
+            }
+            if ((entry & 0x80000000U) == 0) {
+                error = "invalid kernel thunk entry " + hex32(entry) + " at " + hex32(slot);
+                return false;
+            }
+            const std::uint32_t ordinal = entry & 0x7FFFFFFFU;
+            if (ordinal == 0 || ordinal >= kMaxKernelOrdinal) {
+                error = "kernel ordinal out of range: " + std::to_string(ordinal) + " at " + hex32(slot);
+                return false;
+            }
+            const std::uint32_t trampoline = kernelTrampolineAddress(ordinal);
+            if (!writeGuestU32(memory, slot, trampoline)) {
+                error = "failed to patch kernel thunk slot at " + hex32(slot);
+                return false;
+            }
+            // Marker bytes for the trampoline slot (INT 0x2E; RET). The
+            // interpreter dispatches by address before fetching these bytes.
+            const std::array<std::byte, 2> marker{std::byte{0xCD}, std::byte{0x2E}};
+            if (!memory.write(trampoline, std::span<const std::byte>(marker.data(), marker.size()))) {
+                error = "failed to write HLE trampoline at " + hex32(trampoline);
+                return false;
+            }
+            out.kernelImports.push_back(KernelImport{ordinal, slot, trampoline});
+        }
+        if (!terminated) {
+            error = "kernel thunk table is not zero-terminated within " +
+                    std::to_string(kMaxKernelThunkEntries) + " entries";
+            return false;
+        }
+    }
+
+    // Reserve the 1 MiB stack and place the host return sentinel at the initial
+    // 16-byte-aligned ESP so a RET from the entry point stops cleanly.
+    out.stackBottom = kStackBottom;
+    out.stackTop = kStackTop;
+    out.initialEsp = kInitialEsp;
+    if (!writeGuestU32(memory, out.initialEsp, kHostExitAddress)) {
+        error = "failed to prepare the initial stack frame";
+        return false;
+    }
+
+    // Place the HLE heap between the loaded image and the trampoline region.
+    const std::uint64_t alignedHeap = (maxEnd + kHeapAlignment - 1ULL) & ~static_cast<std::uint64_t>(kHeapAlignment - 1ULL);
+    if (alignedHeap >= kTrampolineBase) {
+        error = "XBE image leaves no room for the HLE heap";
+        return false;
+    }
+    const std::uint32_t heapBase =
+        alignedHeap < static_cast<std::uint64_t>(kHeapAlignment) ? kHeapAlignment
+                                                                 : static_cast<std::uint32_t>(alignedHeap);
+    out.heapBase = heapBase;
+    out.heapLimit = kTrampolineBase;
+    out.imageEnd = static_cast<std::uint32_t>(maxEnd);
+    out.entryPoint = info.entryPoint;
+    out.info = std::move(info);
+    return true;
+}
+
+}  // namespace cairn

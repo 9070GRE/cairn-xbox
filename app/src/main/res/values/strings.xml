@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   Add game file"</string>
     <string name="supported_types">"XBE executable   •   XISO disc image   •   ISO disc dump"</string>
     <string name="library_heading">"GAME LIBRARY  ·  %1$d"</string>
-    <string name="native_status">"Cairn native core %1$s loaded; Xbox boot is not implemented."</string>
+    <string name="native_status">"Cairn native core %1$s loaded; phase 2 x86 interpreter and HLE kernel ready."</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"No games yet"</string>
@@ -75,7 +75,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: not found\n"</string>
     <string name="dialog_status_parsed">"Parsed"</string>
     <string name="dialog_status_failed">"Failed"</string>
-    <string name="dialog_phase2_notice">"\nPhase 2 notice: the x86 interpreter and Xbox kernel HLE are not implemented yet. This build only inspects game files."</string>
+    <string name="dialog_phase2_notice">"\nPhase 2: the XBE loader, x86 interpreter, and minimal Xbox kernel HLE are available. Display, controller input, and audio are planned for phase 3."</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"Selected game file"</string>
@@ -90,4 +90,29 @@
     <string name="native_status_parse_failed">"Parse failed"</string>
     <string name="native_status_unsupported">"Unsupported file"</string>
     <string name="native_status_cannot_read">"Cannot read file"</string>
+
+    <!-- Phase 2 run console -->
+    <string name="action_run">"▶ Run (Phase 2 HLE)"</string>
+    <string name="run_console_title">"Run console"</string>
+    <string name="run_running">"Running  %1$s …"</string>
+    <string name="run_line_reason">"Exit reason: %1$s\n"</string>
+    <string name="run_line_steps">"Steps: %1$d / %2$d\n"</string>
+    <string name="run_line_registers">"EIP: %1$s   EAX: %2$s\n"</string>
+    <string name="run_line_entry_esp">"Entry point: %1$s   ESP: %2$s → %3$s\n"</string>
+    <string name="run_line_kernel">"Kernel calls: %1$d   Imports: %2$d\n"</string>
+    <string name="run_line_error">"Error: %1$s\n"</string>
+    <string name="run_logs_header">"Logs (%1$d):\n"</string>
+    <string name="run_no_logs">"  (no log lines)\n"</string>
+    <string name="run_logs_dropped">"  … %1$d lines omitted\n"</string>
+    <string name="run_reason_halted">"Clean halt (halted)"</string>
+    <string name="run_reason_returned_from_entry">"Returned from entry (returned_from_entry)"</string>
+    <string name="run_reason_step_limit">"Step limit reached (step_limit)"</string>
+    <string name="run_reason_unimplemented_opcode">"Unimplemented opcode (unimplemented_opcode)"</string>
+    <string name="run_reason_invalid_instruction">"Invalid instruction (invalid_instruction)"</string>
+    <string name="run_reason_memory_fault">"Memory access fault (memory_fault)"</string>
+    <string name="run_reason_stack_overflow">"Stack overflow (stack_overflow)"</string>
+    <string name="run_reason_unimplemented_kernel_call">"Unimplemented kernel ordinal (unimplemented_kernel_call)"</string>
+    <string name="run_reason_breakpoint">"Breakpoint (breakpoint)"</string>
+    <string name="run_reason_load_error">"Load failed (load_error)"</string>
+    <string name="run_reason_error">"Unknown error (error)"</string>
 </resources>

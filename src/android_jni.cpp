@@ -5,6 +5,7 @@
 
 #include "cairn/inspect.hpp"
 #include "cairn/reader.hpp"
+#include "cairn/runtime.hpp"
 
 #ifndef CAIRN_VERSION
 #define CAIRN_VERSION "0.1.0-dev"
@@ -29,7 +30,8 @@ std::string jstringToStd(JNIEnv* env, jstring value) {
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_cairn_xbox_NativeBridge_nativeStatus(JNIEnv* env, jclass /* clazz */) {
-    const std::string status = "Cairn native core " CAIRN_VERSION " loaded; Xbox boot is not implemented.";
+    const std::string status =
+        "Cairn native core " CAIRN_VERSION " loaded; phase 2 x86 interpreter and HLE kernel ready.";
     return env->NewStringUTF(status.c_str());
 }
 
@@ -56,6 +58,40 @@ Java_org_cairn_xbox_NativeBridge_nativeInspectFd(JNIEnv* env,
         result.error = "Failed to duplicate or stat the file descriptor";
     } else {
         result = cairn::inspectGameFile(reader, name);
+    }
+
+    const std::string json = cairn::toJson(result);
+    return env->NewStringUTF(json.c_str());
+}
+
+// Loads and runs an .xbe or .xiso/.iso game file from an open descriptor with
+// the phase-2 x86 interpreter and minimal HLE kernel, returning a JSON run
+// result including logs, exit reason, steps, EIP/EAX, and any error message.
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeRunFd(JNIEnv* env,
+                                             jclass /* clazz */,
+                                             jint fd,
+                                             jlong fileSize,
+                                             jstring displayName,
+                                             jint maxSteps) {
+    const std::string name = jstringToStd(env, displayName);
+    const std::uint64_t fallbackSize =
+        fileSize > 0 ? static_cast<std::uint64_t>(fileSize) : 0ULL;
+
+    cairn::FdReader reader(static_cast<int>(fd), fallbackSize);
+    cairn::RunResult result;
+    if (!reader.isOpen()) {
+        result.ok = false;
+        result.loaded = false;
+        result.halted = false;
+        result.format = "ERR";
+        result.displayName = name;
+        result.exitReason = "load_error";
+        result.error = "Failed to duplicate or stat the file descriptor";
+    } else {
+        const std::uint64_t stepBudget =
+            maxSteps > 0 ? static_cast<std::uint64_t>(maxSteps) : 0ULL;
+        result = cairn::runFromReader(reader, name, stepBudget);
     }
 
     const std::string json = cairn::toJson(result);

@@ -40,6 +40,7 @@ import java.util.regex.Pattern;
 
 public final class MainActivity extends Activity {
     private static final int REQUEST_GAME_FILE = 1;
+    private static final int RUN_MAX_STEPS = 2_000_000;
     private static final String PREFS_NAME = "cairn_library";
     private static final String LIBRARY_KEY = "library_entries_v1";
 
@@ -602,14 +603,245 @@ public final class MainActivity extends Activity {
         }
         message.append(getString(R.string.dialog_phase2_notice));
 
-        new AlertDialog.Builder(this)
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), dp(4));
+
+        ScrollView messageScroll = new ScrollView(this);
+        TextView messageView = text(message.toString(), 14, COLOR_TEXT);
+        messageView.setLineSpacing(0f, 1.15f);
+        messageScroll.addView(messageView);
+        int messageHeight = (int) (getResources().getDisplayMetrics().heightPixels * 0.48f);
+        messageHeight = Math.max(dp(160), Math.min(messageHeight, dp(420)));
+        box.addView(messageScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, messageHeight));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setPadding(0, dp(8), 0, 0);
+
+        Button runButton = new Button(this);
+        runButton.setText(getString(R.string.action_run));
+        runButton.setAllCaps(false);
+        runButton.setTextColor(Color.WHITE);
+        runButton.setTextSize(13);
+        runButton.setTypeface(Typeface.DEFAULT_BOLD);
+        runButton.setPadding(dp(12), 0, dp(12), 0);
+        runButton.setBackground(rounded(COLOR_ACCENT, 0, 10, 0));
+        runButton.setBackgroundTintList(null);
+        actions.addView(runButton, new LinearLayout.LayoutParams(0, dp(42), 1f));
+
+        TextView reinspect = text(getString(R.string.action_reinspect), 12, COLOR_TEXT);
+        reinspect.setTypeface(Typeface.DEFAULT_BOLD);
+        reinspect.setGravity(Gravity.CENTER);
+        reinspect.setPadding(dp(10), dp(10), dp(10), dp(10));
+        reinspect.setBackground(rounded(Color.rgb(45, 58, 86), COLOR_PANEL_BORDER, 10, 1));
+        LinearLayout.LayoutParams reinspectParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(42));
+        reinspectParams.leftMargin = dp(8);
+        actions.addView(reinspect, reinspectParams);
+
+        TextView remove = text(getString(R.string.action_remove), 12, COLOR_ERROR);
+        remove.setTypeface(Typeface.DEFAULT_BOLD);
+        remove.setGravity(Gravity.CENTER);
+        remove.setPadding(dp(10), dp(10), dp(10), dp(10));
+        remove.setBackground(rounded(tint(COLOR_ERROR, 30), tint(COLOR_ERROR, 80), 10, 1));
+        LinearLayout.LayoutParams removeParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(42));
+        removeParams.leftMargin = dp(8);
+        actions.addView(remove, removeParams);
+
+        box.addView(actions, matchWrap());
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(entry.displayTitle())
-                .setMessage(message.toString())
-                .setPositiveButton(R.string.action_reinspect, (dialog, which) ->
-                        startInspection(Uri.parse(entry.uri), entry.displayName))
-                .setNeutralButton(R.string.action_remove, (dialog, which) -> removeEntry(entry))
+                .setView(box)
                 .setNegativeButton(R.string.action_close, null)
-                .show();
+                .create();
+        runButton.setOnClickListener(view -> {
+            dialog.dismiss();
+            startRun(entry);
+        });
+        reinspect.setOnClickListener(view -> {
+            dialog.dismiss();
+            startInspection(Uri.parse(entry.uri), entry.displayName);
+        });
+        remove.setOnClickListener(view -> {
+            dialog.dismiss();
+            removeEntry(entry);
+        });
+        dialog.show();
+    }
+
+    private void startRun(LibraryEntry entry) {
+        if (scanInProgress) {
+            Toast.makeText(this, getString(R.string.toast_inspection_busy), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        scanInProgress = true;
+        if (addGameButton != null) {
+            addGameButton.setEnabled(false);
+        }
+        if (scanStatusView != null) {
+            scanStatusView.setText(getString(R.string.run_running, entry.displayTitle()));
+            scanStatusView.setVisibility(View.VISIBLE);
+        }
+        final Uri uri = Uri.parse(entry.uri);
+        final String displayName = entry.displayName;
+        executor.execute(() -> {
+            final String json = runUri(uri, displayName);
+            runOnUiThread(() -> {
+                scanInProgress = false;
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                if (addGameButton != null) {
+                    addGameButton.setEnabled(true);
+                }
+                if (scanStatusView != null) {
+                    scanStatusView.setVisibility(View.GONE);
+                }
+                showRunResultDialog(entry, json);
+            });
+        });
+    }
+
+    private String runUri(Uri uri, String name) {
+        try (ParcelFileDescriptor descriptor = getContentResolver().openFileDescriptor(uri, "r")) {
+            if (descriptor == null) {
+                return runErrorJson(name, getString(R.string.error_no_descriptor));
+            }
+            long statSize = descriptor.getStatSize();
+            String result = NativeBridge.nativeRunFd(descriptor.getFd(), statSize, name, RUN_MAX_STEPS);
+            if (result == null || result.isEmpty()) {
+                return runErrorJson(name, getString(R.string.error_native_no_data));
+            }
+            return result;
+        } catch (Exception e) {
+            String detail = e.getMessage();
+            if (detail == null || detail.isEmpty()) {
+                detail = e.getClass().getSimpleName();
+            }
+            return runErrorJson(name, detail);
+        }
+    }
+
+    private String runErrorJson(String name, String message) {
+        try {
+            JSONObject object = new JSONObject();
+            object.put("ok", false);
+            object.put("loaded", false);
+            object.put("halted", false);
+            object.put("format", "ERR");
+            object.put("displayName", name);
+            object.put("exitReason", "load_error");
+            object.put("steps", 0L);
+            object.put("maxSteps", 0L);
+            object.put("eip", 0L);
+            object.put("eax", 0L);
+            object.put("entryPoint", 0L);
+            object.put("initialEsp", 0L);
+            object.put("finalEsp", 0L);
+            object.put("kernelCalls", 0L);
+            object.put("kernelImports", 0L);
+            object.put("logsDropped", 0L);
+            object.put("error", message == null ? getString(R.string.error_unknown) : message);
+            object.put("logs", new JSONArray());
+            return object.toString();
+        } catch (JSONException e) {
+            return "{\"ok\":false,\"exitReason\":\"load_error\"}";
+        }
+    }
+
+    private void showRunResultDialog(LibraryEntry entry, String runJson) {
+        JSONObject result = parseObject(runJson);
+        StringBuilder console = new StringBuilder();
+        if (result == null) {
+            console.append(getString(R.string.run_line_error, getString(R.string.error_invalid_result)));
+        } else {
+            String reason = result.optString("exitReason", "error");
+            console.append(getString(R.string.run_line_reason, localizeExitReason(reason)));
+            console.append(getString(R.string.run_line_steps,
+                    result.optLong("steps", 0L), result.optLong("maxSteps", 0L)));
+            console.append(getString(R.string.run_line_registers,
+                    hex32(result.optLong("eip", 0L)), hex32(result.optLong("eax", 0L))));
+            console.append(getString(R.string.run_line_entry_esp,
+                    hex32(result.optLong("entryPoint", 0L)),
+                    hex32(result.optLong("initialEsp", 0L)),
+                    hex32(result.optLong("finalEsp", 0L))));
+            console.append(getString(R.string.run_line_kernel,
+                    result.optLong("kernelCalls", 0L), result.optLong("kernelImports", 0L)));
+            String error = result.optString("error", "");
+            if (!error.isEmpty()) {
+                console.append(getString(R.string.run_line_error, error));
+            }
+            JSONArray logs = result.optJSONArray("logs");
+            int logCount = logs == null ? 0 : logs.length();
+            console.append("\n");
+            console.append(getString(R.string.run_logs_header, logCount));
+            if (logCount == 0) {
+                console.append(getString(R.string.run_no_logs));
+            } else {
+                for (int i = 0; i < logCount; i++) {
+                    console.append(logs.optString(i, ""));
+                    console.append("\n");
+                }
+            }
+            int dropped = result.optInt("logsDropped", 0);
+            if (dropped > 0) {
+                console.append(getString(R.string.run_logs_dropped, dropped));
+            }
+        }
+        TextView consoleView = text(console.toString(), 12, COLOR_TEXT);
+        consoleView.setTypeface(Typeface.MONOSPACE);
+        consoleView.setTextIsSelectable(true);
+        consoleView.setPadding(dp(18), dp(14), dp(18), dp(14));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(COLOR_BACKGROUND);
+        scroll.addView(consoleView);
+        int height = (int) (getResources().getDisplayMetrics().heightPixels * 0.58f);
+        height = Math.max(dp(180), Math.min(height, dp(520)));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.run_console_title) + "  ·  " + entry.displayTitle())
+                .setView(scroll)
+                .setPositiveButton(R.string.action_close, null)
+                .create();
+        dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setLayout(LinearLayout.LayoutParams.MATCH_PARENT, height);
+        }
+    }
+
+    private String localizeExitReason(String reason) {
+        if (reason == null) {
+            return "";
+        }
+        switch (reason) {
+            case "halted":
+                return getString(R.string.run_reason_halted);
+            case "returned_from_entry":
+                return getString(R.string.run_reason_returned_from_entry);
+            case "step_limit":
+                return getString(R.string.run_reason_step_limit);
+            case "unimplemented_opcode":
+                return getString(R.string.run_reason_unimplemented_opcode);
+            case "invalid_instruction":
+                return getString(R.string.run_reason_invalid_instruction);
+            case "memory_fault":
+                return getString(R.string.run_reason_memory_fault);
+            case "stack_overflow":
+                return getString(R.string.run_reason_stack_overflow);
+            case "unimplemented_kernel_call":
+                return getString(R.string.run_reason_unimplemented_kernel_call);
+            case "breakpoint":
+                return getString(R.string.run_reason_breakpoint);
+            case "load_error":
+                return getString(R.string.run_reason_load_error);
+            default:
+                return getString(R.string.run_reason_error);
+        }
     }
 
     private String localizeStatus(String status) {

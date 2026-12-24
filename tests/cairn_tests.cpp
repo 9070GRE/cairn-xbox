@@ -5,13 +5,18 @@
 #include <cstring>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cairn/guest_memory.hpp"
 #include "cairn/inspect.hpp"
+#include "cairn/kernel_hle.hpp"
+#include "cairn/loader.hpp"
 #include "cairn/reader.hpp"
+#include "cairn/runtime.hpp"
 #include "cairn/xbe.hpp"
 #include "cairn/xiso.hpp"
+#include "cairn/x86.hpp"
 
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -127,6 +132,262 @@ std::vector<std::byte> buildXbe(const XbeOptions& options = {}) {
     writeSection(0, 0x00000007U, 0x00011000U, 0x2000U, 0x1000U, 0x2000U, options.baseAddress + 0x3E0U);
     writeSection(1, 0x00000003U, 0x00013000U, 0x1000U, 0x3000U, 0x1000U, options.baseAddress + 0x3F0U);
     return data;
+}
+
+class CodeBuilder {
+public:
+    std::vector<std::byte> bytes;
+    [[nodiscard]] std::size_t pos() const { return bytes.size(); }
+    void emit8(std::uint8_t value) { bytes.push_back(static_cast<std::byte>(value)); }
+    void emit16(std::uint16_t value) {
+        emit8(static_cast<std::uint8_t>(value & 0xFFU));
+        emit8(static_cast<std::uint8_t>((value >> 8) & 0xFFU));
+    }
+    void emit32(std::uint32_t value) {
+        emit16(static_cast<std::uint16_t>(value & 0xFFFFU));
+        emit16(static_cast<std::uint16_t>((value >> 16) & 0xFFFFU));
+    }
+    void emitBytes(std::initializer_list<int> list) {
+        for (int value : list) {
+            emit8(static_cast<std::uint8_t>(value));
+        }
+    }
+    void patch8(std::size_t offset, std::int8_t value) {
+        bytes[offset] = static_cast<std::byte>(static_cast<std::uint8_t>(value));
+    }
+    void patch32(std::size_t offset, std::uint32_t value) { writeU32(bytes, offset, value); }
+};
+
+constexpr std::uint32_t kHelloStringVa = 0x13000U;
+constexpr std::uint32_t kFmtStringVa = 0x13040U;
+constexpr std::uint32_t kFmt2StringVa = 0x13080U;
+constexpr std::uint32_t kStr2Va = 0x130C0U;
+
+std::vector<std::byte> buildRunnableXbe(
+    const std::vector<std::byte>& code,
+    const std::vector<std::uint32_t>& ordinals,
+    const std::vector<std::pair<std::uint32_t, std::string>>& strings) {
+    std::vector<std::byte> data = buildXbe();
+    const std::size_t codeOffset = 0x1200;  // VA 0x11200
+    const std::size_t tableOffset = 0x2000;  // VA 0x12000
+    const std::size_t codeCapacity = tableOffset - codeOffset;
+    const std::size_t copySize = std::min(code.size(), codeCapacity);
+    if (copySize > 0) {
+        std::memcpy(data.data() + codeOffset, code.data(), copySize);
+    }
+    for (std::size_t i = 0; i < ordinals.size(); ++i) {
+        writeU32(data, tableOffset + i * 4, 0x80000000U | ordinals[i]);
+    }
+    writeU32(data, tableOffset + ordinals.size() * 4, 0U);
+    for (const auto& entry : strings) {
+        const std::uint32_t va = entry.first;
+        const std::string& text = entry.second;
+        if (va < 0x13000U || va >= 0x14000U) {
+            continue;
+        }
+        const std::size_t offset = 0x3000 + (va - 0x13000U);
+        if (offset + text.size() + 1 > data.size()) {
+            continue;
+        }
+        std::memcpy(data.data() + offset, text.data(), text.size());
+        data[offset + text.size()] = std::byte{0};
+    }
+    return data;
+}
+
+std::vector<std::byte> buildHelloProgram() {
+    CodeBuilder b;
+    // DbgPrint("Hello from CAIRNX!\n");
+    b.emit8(0x68);
+    b.emit32(kHelloStringVa);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12000);
+    b.emitBytes({0x83, 0xC4, 0x04});  // add esp, 4 (cdecl cleanup)
+    // ptr = MmAllocateContiguousMemory(256)
+    b.emit8(0x68);
+    b.emit32(256);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12004);
+    b.emitBytes({0x89, 0xC6});  // mov esi, eax
+    // [esi] = 0xDEADBEEF; eax = [esi]; cmp eax, 0xDEADBEEF; jne fail
+    b.emitBytes({0xC7, 0x06});
+    b.emit32(0xDEADBEEFU);
+    b.emitBytes({0x8B, 0x06});
+    b.emit8(0x3D);
+    b.emit32(0xDEADBEEFU);
+    b.emit8(0x75);
+    const std::size_t jne1 = b.pos();
+    b.emit8(0);
+    // byte [esi+4] = 0x5A; movzx ecx, byte [esi+4]; cmp ecx, 0x5A; jne fail
+    b.emitBytes({0xC6, 0x46, 0x04, 0x5A});
+    b.emitBytes({0x0F, 0xB6, 0x4E, 0x04});
+    b.emitBytes({0x83, 0xF9, 0x5A});
+    b.emit8(0x75);
+    const std::size_t jne2 = b.pos();
+    b.emit8(0);
+    // sum 1..10
+    b.emitBytes({0x31, 0xC0});  // xor eax, eax
+    b.emit8(0xB9);
+    b.emit32(10);  // mov ecx, 10
+    const std::size_t loopStart = b.pos();
+    b.emitBytes({0x01, 0xC8});  // add eax, ecx
+    b.emit8(0x49);  // dec ecx
+    b.emit8(0x75);
+    const std::size_t jnzOffset = b.pos();
+    b.emit8(0);
+    const auto relLoop = static_cast<std::int8_t>(
+        static_cast<std::ptrdiff_t>(loopStart) - static_cast<std::ptrdiff_t>(jnzOffset + 1));
+    b.patch8(jnzOffset, relLoop);
+    b.emitBytes({0x89, 0xC3});  // mov ebx, eax
+    // DbgPrint("alloc ok, sum=%d (0x%X) 100%%\n", ebx, ebx)
+    b.emit8(0x53);
+    b.emit8(0x53);
+    b.emit8(0x68);
+    b.emit32(kFmtStringVa);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12000);
+    b.emitBytes({0x83, 0xC4, 0x0C});  // add esp, 12
+    // DbgPrint(fmt2, "cairn", -5, 4000000000, 0x1A2B, 0xCDEF)
+    b.emit8(0x68);
+    b.emit32(0x0000CDEFU);
+    b.emit8(0x68);
+    b.emit32(0x00001A2BU);
+    b.emit8(0x68);
+    b.emit32(4000000000U);
+    b.emit8(0x68);
+    b.emit32(0xFFFFFFFBU);
+    b.emit8(0x68);
+    b.emit32(kStr2Va);
+    b.emit8(0x68);
+    b.emit32(kFmt2StringVa);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12000);
+    b.emitBytes({0x83, 0xC4, 0x18});  // add esp, 24
+    // MmFreeContiguousMemory(esi) - stdcall, the HLE pops the argument.
+    b.emit8(0x56);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12008);
+    // eax = ebx; HalReturnToFirmware(0)
+    b.emitBytes({0x89, 0xD8});
+    b.emitBytes({0x6A, 0x00});
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x1200C);
+    b.emit8(0xF4);
+    // fail:
+    const std::size_t failLabel = b.pos();
+    b.patch8(jne1, static_cast<std::int8_t>(static_cast<std::ptrdiff_t>(failLabel) - static_cast<std::ptrdiff_t>(jne1 + 1)));
+    b.patch8(jne2, static_cast<std::int8_t>(static_cast<std::ptrdiff_t>(failLabel) - static_cast<std::ptrdiff_t>(jne2 + 1)));
+    b.emit8(0xB8);
+    b.emit32(0x0BAD0F00U);
+    b.emitBytes({0x6A, 0x00});
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x1200C);
+    b.emit8(0xF4);
+    return b.bytes;
+}
+
+std::uint8_t guestRead8(const GuestMemory& memory, std::uint32_t address) {
+    std::byte byte{};
+    if (!memory.read(address, std::span<std::byte>(&byte, 1))) {
+        return 0;
+    }
+    return std::to_integer<std::uint8_t>(byte);
+}
+
+std::uint16_t guestRead16(const GuestMemory& memory, std::uint32_t address) {
+    std::array<std::byte, 2> bytes{};
+    if (!memory.read(address, std::span<std::byte>(bytes.data(), bytes.size()))) {
+        return 0;
+    }
+    return static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(bytes[0])) |
+           static_cast<std::uint16_t>(static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(bytes[1])) << 8);
+}
+
+bool putGuest32(GuestMemory& memory, std::uint32_t address, std::uint32_t value) {
+    std::array<std::byte, 4> bytes{};
+    bytes[0] = static_cast<std::byte>(value & 0xFFU);
+    bytes[1] = static_cast<std::byte>((value >> 8) & 0xFFU);
+    bytes[2] = static_cast<std::byte>((value >> 16) & 0xFFU);
+    bytes[3] = static_cast<std::byte>((value >> 24) & 0xFFU);
+    return memory.write(address, std::span<const std::byte>(bytes.data(), bytes.size()));
+}
+
+std::uint32_t guestRead32(const GuestMemory& memory, std::uint32_t address) {
+    std::array<std::byte, 4> bytes{};
+    if (!memory.read(address, std::span<std::byte>(bytes.data(), bytes.size()))) {
+        return 0;
+    }
+    return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[0])) |
+           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[1])) << 8) |
+           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[2])) << 16) |
+           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(bytes[3])) << 24);
+}
+
+std::string guestReadString(const GuestMemory& memory, std::uint32_t address, std::size_t length) {
+    std::string out;
+    for (std::size_t i = 0; i < length; ++i) {
+        out.push_back(static_cast<char>(guestRead8(memory, address + static_cast<std::uint32_t>(i))));
+    }
+    return out;
+}
+
+std::vector<std::byte> bytesOfString(const std::string& text) {
+    std::vector<std::byte> out;
+    out.reserve(text.size());
+    for (const char ch : text) {
+        out.push_back(static_cast<std::byte>(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+bool logEquals(const RunResult& result, const std::string& expected) {
+    for (const std::string& line : result.logs) {
+        if (line == expected) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool logContains(const RunResult& result, const std::string& needle) {
+    for (const std::string& line : result.logs) {
+        if (line.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+CpuState makeDirectState() {
+    CpuState state;
+    state.eip = 0x1000U;
+    state.esp = kInitialEsp;
+    state.eflags = 0x00000202U;
+    return state;
+}
+
+bool loadDirectCode(GuestMemory& memory, const std::vector<std::byte>& code) {
+    return memory.write(0x1000U, std::span<const std::byte>(code.data(), code.size()));
+}
+
+bool runDirect(GuestMemory& memory, CpuState& state, std::string& error) {
+    X86Interpreter cpu(memory, state, CpuLimits{kStackBottom, kStackTop, true});
+    for (int i = 0; i < 2000; ++i) {
+        if (state.eip == kHostExitAddress) {
+            return true;
+        }
+        std::string stepError;
+        const ExitReason reason = cpu.step(stepError);
+        if (reason == ExitReason::Halted) {
+            return true;
+        }
+        if (reason != ExitReason::None) {
+            error = stepError;
+            return false;
+        }
+    }
+    error = "direct run exceeded safety loop";
+    return false;
 }
 
 struct XisoOptions {
@@ -643,6 +904,692 @@ void testGuestMemory() {
     CHECK(!memory.read(4094, std::span<std::byte>(dest.data(), dest.size())));
 }
 
+void testLoaderAndHelloRun() {
+    const std::vector<std::byte> code = buildHelloProgram();
+    const std::vector<std::byte> xbeBytes = buildRunnableXbe(
+        code, {8, 165, 171, 49},
+        {{kHelloStringVa, "Hello from CAIRNX!\n"},
+         {kFmtStringVa, "alloc ok, sum=%d (0x%X) 100%%\n"},
+         {kFmt2StringVa, "vals: %s|%d|%u|%x|%X|%%\n"},
+         {kStr2Va, "cairn"}});
+    {
+        const MemoryReader reader(spanOf(xbeBytes));
+        GuestMemory memory;
+        LoadedImage image;
+        std::string error;
+        CHECK(loadXbeImage(reader, "hello.xbe", memory, image, error));
+        CHECK(error.empty());
+        CHECK(image.format == "XBE");
+        CHECK(!image.fromXiso);
+        CHECK(image.info.titleName == "Test Game");
+        CHECK(image.entryPoint == 0x11200U);
+        CHECK(image.initialEsp == kInitialEsp);
+        CHECK((image.initialEsp % 16U) == 0U);
+        CHECK(image.stackTop - image.stackBottom == 1024U * 1024U);
+        CHECK(image.heapBase >= 0x14000U);
+        CHECK(image.heapLimit == kTrampolineBase);
+        CHECK(image.kernelImports.size() == 4U);
+        CHECK(image.kernelImports[0].ordinal == 8U);
+        CHECK(image.kernelImports[1].ordinal == 165U);
+        CHECK(image.kernelImports[2].ordinal == 171U);
+        CHECK(image.kernelImports[3].ordinal == 49U);
+        for (const KernelImport& entry : image.kernelImports) {
+            CHECK(entry.trampolineAddress == kernelTrampolineAddress(entry.ordinal));
+            CHECK(guestRead32(memory, entry.thunkAddress) == entry.trampolineAddress);
+        }
+        CHECK(guestRead32(memory, image.initialEsp) == kHostExitAddress);
+        CHECK(guestReadString(memory, kHelloStringVa, 19) == "Hello from CAIRNX!\n");
+        std::array<std::byte, 1> entryByte{};
+        CHECK(memory.read(0x11200U, std::span<std::byte>(entryByte.data(), entryByte.size())));
+        CHECK(entryByte[0] == std::byte{0x68});
+        CHECK(guestRead32(memory, 0x12000U) == kernelTrampolineAddress(8));
+    }
+    {
+        const MemoryReader reader(spanOf(xbeBytes));
+        const RunResult result = runFromReader(reader, "hello.xbe", 100000);
+        CHECK(result.ok);
+        CHECK(result.loaded);
+        CHECK(result.halted);
+        CHECK(result.format == "XBE");
+        CHECK(result.title == "Test Game");
+        CHECK(result.titleId == "4E4D5832");
+        CHECK(result.exitReason == "halted");
+        CHECK(result.error.empty());
+        CHECK(result.eax == 55U);
+        CHECK(result.steps > 0);
+        CHECK(result.kernelImports == 4U);
+        CHECK(result.kernelCalls >= 5U);
+        CHECK(logEquals(result, "Hello from CAIRNX!"));
+        CHECK(logEquals(result, "alloc ok, sum=55 (0x37) 100%"));
+        CHECK(logEquals(result, "vals: cairn|-5|4000000000|1a2b|CDEF|%"));
+        CHECK(logContains(result, "[HLE] MmAllocateContiguousMemory(256) -> 0x"));
+        CHECK(logContains(result, "[HLE] HalReturnToFirmware(routine=0)"));
+        const std::string json = toJson(result);
+        CHECK(hasSubstring(json, "\"halted\":true"));
+        CHECK(hasSubstring(json, "\"exitReason\":\"halted\""));
+        CHECK(hasSubstring(json, "\"eax\":55"));
+        CHECK(hasSubstring(json, "\"logs\":["));
+        const std::string text = toText(result);
+        CHECK(hasSubstring(text, "Exit reason: halted"));
+        CHECK(hasSubstring(text, "Hello from CAIRNX!"));
+    }
+    {
+        const std::vector<std::byte> image = buildXisoImage(XisoOptions{}, xbeBytes);
+        const MemoryReader reader(spanOf(image));
+        const RunResult result = runFromReader(reader, "game.iso", 100000);
+        CHECK(result.ok);
+        CHECK(result.loaded);
+        CHECK(result.halted);
+        CHECK(result.format == "XISO");
+        CHECK(result.exitReason == "halted");
+        CHECK(result.eax == 55U);
+        CHECK(result.kernelImports == 4U);
+        CHECK(logEquals(result, "Hello from CAIRNX!"));
+        CHECK(logEquals(result, "vals: cairn|-5|4000000000|1a2b|CDEF|%"));
+    }
+}
+
+void testRunSafety() {
+    {
+        CodeBuilder b;
+        b.emitBytes({0xD6, 0xF4});
+        const std::vector<std::byte> bytes = buildRunnableXbe(b.bytes, {}, {});
+        const MemoryReader reader(spanOf(bytes));
+        const RunResult result = runFromReader(reader, "badop.xbe", 1000);
+        CHECK(result.loaded);
+        CHECK(!result.halted);
+        CHECK(result.exitReason == "unimplemented_opcode");
+        CHECK(hasSubstring(result.error, "unimplemented opcode 0xD6"));
+        CHECK(result.eip == 0x11200U);
+        CHECK(result.steps == 1U);
+    }
+    {
+        CodeBuilder b;
+        b.emitBytes({0xEB, 0xFE});
+        const std::vector<std::byte> bytes = buildRunnableXbe(b.bytes, {}, {});
+        const MemoryReader reader(spanOf(bytes));
+        const RunResult result = runFromReader(reader, "loop.xbe", 500);
+        CHECK(result.loaded);
+        CHECK(!result.halted);
+        CHECK(result.exitReason == "step_limit");
+        CHECK(result.steps == 500U);
+        CHECK(result.eip == 0x11200U);
+        CHECK(hasSubstring(result.error, "step limit"));
+    }
+    {
+        CodeBuilder b;
+        b.emitBytes({0xFF, 0x15});
+        b.emit32(0x12000);
+        b.emit8(0xF4);
+        const std::vector<std::byte> bytes = buildRunnableXbe(b.bytes, {300}, {});
+        const MemoryReader reader(spanOf(bytes));
+        const RunResult result = runFromReader(reader, "unimpl.xbe", 1000);
+        CHECK(result.loaded);
+        CHECK(!result.halted);
+        CHECK(result.exitReason == "unimplemented_kernel_call");
+        CHECK(result.kernelImports == 1U);
+        CHECK(result.eip == kernelTrampolineAddress(300));
+        CHECK(logEquals(result, "[HLE] unimplemented ordinal 300"));
+        CHECK(hasSubstring(result.error, "300"));
+    }
+    {
+        CodeBuilder b;
+        b.emitBytes({0x8B, 0x05});
+        b.emit32(0x7FFFFFF0U);
+        b.emit8(0xF4);
+        const std::vector<std::byte> bytes = buildRunnableXbe(b.bytes, {}, {});
+        const MemoryReader reader(spanOf(bytes));
+        const RunResult result = runFromReader(reader, "oob.xbe", 1000);
+        CHECK(result.loaded);
+        CHECK(result.exitReason == "memory_fault");
+        CHECK(hasSubstring(result.error, "out of bounds"));
+        CHECK(result.eip == 0x11200U);
+    }
+    {
+        CodeBuilder b;
+        b.emit8(0xB8);
+        b.emit32(kStackBottom);
+        b.emitBytes({0x89, 0xC4});
+        b.emit8(0x50);
+        b.emit8(0xF4);
+        const std::vector<std::byte> bytes = buildRunnableXbe(b.bytes, {}, {});
+        const MemoryReader reader(spanOf(bytes));
+        const RunResult result = runFromReader(reader, "stack.xbe", 1000);
+        CHECK(result.loaded);
+        CHECK(result.exitReason == "stack_overflow");
+        CHECK(hasSubstring(result.error, "stack overflow"));
+        CHECK(result.eip == 0x11207U);
+    }
+    {
+        CodeBuilder b;
+        b.emitBytes({0x90, 0xC3});
+        const std::vector<std::byte> bytes = buildRunnableXbe(b.bytes, {}, {});
+        const MemoryReader reader(spanOf(bytes));
+        const RunResult result = runFromReader(reader, "ret.xbe", 1000);
+        CHECK(result.halted);
+        CHECK(result.exitReason == "returned_from_entry");
+        CHECK(result.eip == kHostExitAddress);
+        CHECK(result.steps == 2U);
+    }
+    {
+        CodeBuilder b;
+        b.emit8(0xF4);
+        const std::vector<std::byte> bytes = buildRunnableXbe(b.bytes, {}, {});
+        const MemoryReader reader(spanOf(bytes));
+        const RunResult result = runFromReader(reader, "hlt.xbe", 1000);
+        CHECK(result.halted);
+        CHECK(result.exitReason == "halted");
+        CHECK(result.eip == 0x11201U);
+        CHECK(result.steps == 1U);
+    }
+    {
+        std::vector<std::byte> bytes = buildRunnableXbe(buildHelloProgram(), {8}, {});
+        bytes.resize(0x100);
+        const MemoryReader reader(spanOf(bytes));
+        const RunResult result = runFromReader(reader, "tiny.xbe", 1000);
+        CHECK(!result.ok);
+        CHECK(!result.loaded);
+        CHECK(result.exitReason == "load_error");
+        CHECK(!result.error.empty());
+    }
+}
+
+void testCpuInstructions() {
+    // ALU operations, flags, and INC/DEC preserving CF.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emit8(0xB8); b.emit32(10);
+        b.emit8(0xBB); b.emit32(3);
+        b.emitBytes({0x01, 0xD8});  // add eax, ebx -> 13
+        b.emitBytes({0x29, 0xD8});  // sub eax, ebx -> 10
+        b.emitBytes({0x83, 0xF8, 0x0A});  // cmp eax, 10 -> ZF=1, CF=0
+        b.emit8(0x40);  // inc eax -> 11, CF preserved 0
+        b.emit8(0x48);  // dec eax -> 10
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(state.eax == 10U);
+        CHECK(state.ebx == 3U);
+        CHECK(!state.flag(cpu_flags::CF));
+        CHECK(!state.flag(cpu_flags::ZF));
+        CHECK(!state.flag(cpu_flags::SF));
+        CHECK(!state.flag(cpu_flags::OF));
+        CHECK(state.flag(cpu_flags::PF));  // 10 = 0b1010, even parity
+    }
+    // Shifts, sign extension, CDQ, MOVZX/MOVSX, and LEA with SIB/scale/disp8.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emit8(0xB8); b.emit32(0xFFFFFFF0U);  // mov eax, -16
+        b.emitBytes({0xC1, 0xF8, 0x02});       // sar eax, 2 -> 0xFFFFFFFC
+        b.emit8(0x99);                          // cdq -> edx = 0xFFFFFFFF
+        b.emitBytes({0x89, 0xD6});              // mov esi, edx
+        b.emit8(0xB9); b.emit32(3);            // mov ecx, 3
+        b.emitBytes({0xD3, 0xE0});              // shl eax, cl -> 0xFFFFFFE0, CF=1
+        b.emitBytes({0x0F, 0xB6, 0xD8});        // movzx ebx, al -> 0xE0
+        b.emitBytes({0x0F, 0xBE, 0xC8});        // movsx ecx, al -> 0xFFFFFFE0
+        b.emitBytes({0x8D, 0x54, 0x8B, 0x08});  // lea edx, [ebx + ecx*4 + 8]
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(state.eax == 0xFFFFFFE0U);
+        CHECK(state.esi == 0xFFFFFFFFU);
+        CHECK(state.ebx == 0x000000E0U);
+        CHECK(state.ecx == 0xFFFFFFE0U);
+        CHECK(state.edx == 0x00000068U);
+        CHECK(state.flag(cpu_flags::CF));
+        CHECK(state.flag(cpu_flags::SF));
+    }
+    // IMUL forms.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emit8(0xB8); b.emit32(7);
+        b.emit8(0xB9); b.emit32(0xFFFFFFFEU);  // -2
+        b.emitBytes({0x0F, 0xAF, 0xC1});       // imul eax, ecx -> -14
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(state.eax == 0xFFFFFFF2U);
+        CHECK(!state.flag(cpu_flags::CF));
+        CHECK(!state.flag(cpu_flags::OF));
+    }
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emit8(0xB8); b.emit32(0x40000000U);
+        b.emitBytes({0x69, 0xC0}); b.emit32(4);  // imul eax, eax, 4 -> overflow
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(state.eax == 0U);
+        CHECK(state.flag(cpu_flags::CF));
+        CHECK(state.flag(cpu_flags::OF));
+    }
+    // PUSHAD / POPAD round-trip including the original ESP slot.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emit8(0xB8); b.emit32(0x11111111U);
+        b.emit8(0xB9); b.emit32(0x33333333U);
+        b.emit8(0xBA); b.emit32(0x44444444U);
+        b.emit8(0xBB); b.emit32(0x22222222U);
+        b.emit8(0xBE); b.emit32(0x55555555U);
+        b.emit8(0xBF); b.emit32(0x66666666U);
+        b.emit8(0xBD); b.emit32(0x77777777U);
+        b.emit8(0x60);  // pushad
+        b.emitBytes({0x31, 0xC0});  // xor eax, eax
+        b.emitBytes({0x31, 0xC9});  // xor ecx, ecx
+        b.emitBytes({0x31, 0xD2});  // xor edx, edx
+        b.emitBytes({0x31, 0xDB});  // xor ebx, ebx
+        b.emitBytes({0x31, 0xF6});  // xor esi, esi
+        b.emitBytes({0x31, 0xFF});  // xor edi, edi
+        b.emit8(0x61);  // popad
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(state.eax == 0x11111111U);
+        CHECK(state.ecx == 0x33333333U);
+        CHECK(state.edx == 0x44444444U);
+        CHECK(state.ebx == 0x22222222U);
+        CHECK(state.esi == 0x55555555U);
+        CHECK(state.edi == 0x66666666U);
+        CHECK(state.ebp == 0x77777777U);
+        CHECK(state.esp == kInitialEsp);
+    }
+    // CALL rel32 / RET.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emit8(0xE8);
+        const std::size_t relOffset = b.pos();
+        b.emit32(0);
+        b.emit8(0xF4);  // 0x1005 hlt
+        while (b.pos() < 0x10) {
+            b.emit8(0x90);
+        }
+        const std::size_t target = b.pos();  // 0x1010
+        b.patch32(relOffset, static_cast<std::uint32_t>(target - 5U));
+        b.emit8(0xB8); b.emit32(0x12345678U);
+        b.emit8(0xC3);  // ret
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(state.eax == 0x12345678U);
+        CHECK(state.esp == kInitialEsp);
+        CHECK(state.eip == 0x1006U);
+    }
+    // Indirect CALL r/m32 and JMP r/m32.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emit8(0xB8); b.emit32(0x1010U);
+        b.emitBytes({0xFF, 0xD0});  // call eax
+        b.emit8(0xF4);
+        while (b.pos() < 0x10) {
+            b.emit8(0x90);
+        }
+        b.emit8(0xBB); b.emit32(0x55U);
+        b.emit8(0xC3);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(state.ebx == 0x55U);
+        CHECK(state.esp == kInitialEsp);
+    }
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emit8(0xB8); b.emit32(0x1010U);
+        b.emitBytes({0xFF, 0xE0});  // jmp eax
+        b.emit8(0xF4);
+        while (b.pos() < 0x10) {
+            b.emit8(0x90);
+        }
+        b.emit8(0xB9); b.emit32(0x77U);
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(state.ecx == 0x77U);
+    }
+    // LEAVE.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        const std::array<std::byte, 4> sentinel = {
+            std::byte{0xBE}, std::byte{0xBA}, std::byte{0xFE}, std::byte{0xCA}};
+        CHECK(memory.write(kInitialEsp, std::span<const std::byte>(sentinel.data(), sentinel.size())));
+        CodeBuilder b;
+        b.emitBytes({0x89, 0xE5});              // mov ebp, esp
+        b.emitBytes({0x83, 0xEC, 0x10});        // sub esp, 16
+        b.emitBytes({0xC7, 0x45, 0xFC}); b.emit32(0xCAFEBABEU);  // mov [ebp-4], imm
+        b.emit8(0xC9);                           // leave
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(state.ebp == 0xCAFEBABEU);
+        CHECK(state.esp == kInitialEsp + 4U);
+        CHECK(guestRead32(memory, kInitialEsp - 4U) == 0xCAFEBABEU);
+    }
+    // REP MOVSB with CLD.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        const std::string source = "ABCD";
+        const std::vector<std::byte> srcBytes = bytesOfString(source);
+        CHECK(memory.write(0x2000U, std::span<const std::byte>(srcBytes.data(), srcBytes.size())));
+        CodeBuilder b;
+        b.emit8(0xFC);  // cld
+        b.emit8(0xBE); b.emit32(0x2000U);
+        b.emit8(0xBF); b.emit32(0x3000U);
+        b.emit8(0xB9); b.emit32(4);
+        b.emitBytes({0xF3, 0xA4});  // rep movsb
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(guestReadString(memory, 0x3000U, 4) == "ABCD");
+        CHECK(state.esi == 0x2004U);
+        CHECK(state.edi == 0x3004U);
+        CHECK(state.ecx == 0U);
+    }
+    // REP STOSD.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emit8(0xFC);
+        b.emit8(0xBF); b.emit32(0x3100U);
+        b.emit8(0xB8); b.emit32(0x11223344U);
+        b.emit8(0xB9); b.emit32(3);
+        b.emitBytes({0xF3, 0xAB});  // rep stosd
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(guestRead32(memory, 0x3100U) == 0x11223344U);
+        CHECK(guestRead32(memory, 0x3104U) == 0x11223344U);
+        CHECK(guestRead32(memory, 0x3108U) == 0x11223344U);
+        CHECK(state.edi == 0x310CU);
+        CHECK(state.ecx == 0U);
+    }
+    // STD + REP MOVSB backwards, then CLD.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        const std::string source = "ABCD";
+        const std::vector<std::byte> srcBytes = bytesOfString(source);
+        CHECK(memory.write(0x2000U, std::span<const std::byte>(srcBytes.data(), srcBytes.size())));
+        CodeBuilder b;
+        b.emit8(0xFD);  // std
+        b.emit8(0xBE); b.emit32(0x2003U);
+        b.emit8(0xBF); b.emit32(0x3203U);
+        b.emit8(0xB9); b.emit32(4);
+        b.emitBytes({0xF3, 0xA4});  // rep movsb (down)
+        b.emit8(0xFC);  // cld
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(guestReadString(memory, 0x3200U, 4) == "ABCD");
+        CHECK(state.esi == 0x1FFFU);
+        CHECK(state.edi == 0x31FFU);
+        CHECK(!state.flag(cpu_flags::DF));
+    }
+}
+
+void testCpuConditionalJumps() {
+    GuestMemory memory;
+    CpuState state = makeDirectState();
+    CodeBuilder b;
+    b.emitBytes({0x31, 0xD2});  // xor edx, edx (success marker)
+    b.emitBytes({0x31, 0xF6});  // xor esi, esi (not-taken counter)
+    auto emitJccSkipBad = [&b](std::uint8_t cc, std::uint32_t badValue) {
+        b.emit8(static_cast<std::uint8_t>(0x70U + cc));
+        b.emit8(0x05);  // skip next 5-byte mov edx, imm32
+        b.emit8(0xBA);
+        b.emit32(badValue);
+    };
+    b.emit8(0xB8); b.emit32(5);
+    b.emitBytes({0x83, 0xF8, 0x05});  // cmp eax, 5 -> ZF=1
+    emitJccSkipBad(0x4, 0xBAD00001U);  // JE
+    b.emit8(0xBB); b.emit32(1);
+    b.emitBytes({0x83, 0xFB, 0x02});  // cmp ebx, 2 -> ZF=0 CF=1
+    emitJccSkipBad(0x5, 0xBAD00002U);  // JNE
+    b.emit8(0xBB); b.emit32(0xFFFFFFFFU);
+    b.emitBytes({0x83, 0xFB, 0x00});  // cmp ebx, 0 -> SF=1 OF=0
+    emitJccSkipBad(0xC, 0xBAD00003U);  // JL
+    emitJccSkipBad(0xE, 0xBAD00004U);  // JLE
+    b.emit8(0xBB); b.emit32(2);
+    b.emitBytes({0x83, 0xFB, 0x01});  // 2 > 1
+    emitJccSkipBad(0xF, 0xBAD00005U);  // JG
+    emitJccSkipBad(0xD, 0xBAD00006U);  // JGE
+    b.emit8(0xBB); b.emit32(1);
+    b.emitBytes({0x83, 0xFB, 0x02});  // 1 < 2 unsigned
+    emitJccSkipBad(0x2, 0xBAD00007U);  // JB
+    b.emit8(0xBB); b.emit32(2);
+    b.emitBytes({0x83, 0xFB, 0x02});
+    emitJccSkipBad(0x6, 0xBAD00008U);  // JBE
+    b.emit8(0xBB); b.emit32(3);
+    b.emitBytes({0x83, 0xFB, 0x02});
+    emitJccSkipBad(0x7, 0xBAD00009U);  // JA
+    emitJccSkipBad(0x3, 0xBAD0000AU);  // JAE
+    b.emit8(0xBB); b.emit32(0xFFFFFFFFU);
+    b.emitBytes({0x83, 0xFB, 0x00});
+    emitJccSkipBad(0x8, 0xBAD0000BU);  // JS
+    b.emit8(0xBB); b.emit32(1);
+    b.emitBytes({0x83, 0xFB, 0x00});
+    emitJccSkipBad(0x9, 0xBAD0000CU);  // JNS
+    // JE rel32 taken
+    b.emit8(0xB8); b.emit32(5);
+    b.emitBytes({0x83, 0xF8, 0x05});
+    b.emitBytes({0x0F, 0x84});
+    b.emit32(5);  // skip next mov edx, imm32
+    b.emit8(0xBA);
+    b.emit32(0xBAD0000DU);
+    // JNE not taken when ZF=1: inc esi executes -> esi=1
+    b.emit8(0xB8); b.emit32(5);
+    b.emitBytes({0x83, 0xF8, 0x05});
+    b.emitBytes({0x75, 0x01, 0x46});  // jne +1 ; inc esi
+    // JE not taken when ZF=0: inc esi executes -> esi=2
+    b.emit8(0xBB); b.emit32(1);
+    b.emitBytes({0x83, 0xFB, 0x02});
+    b.emitBytes({0x74, 0x01, 0x46});  // je +1 ; inc esi
+    b.emit8(0xF4);
+    CHECK(loadDirectCode(memory, b.bytes));
+    std::string error;
+    CHECK(runDirect(memory, state, error));
+    CHECK(error.empty());
+    CHECK(state.edx == 0U);
+    CHECK(state.esi == 2U);
+}
+
+void testKernelHleStubs() {
+    GuestMemory memory;
+    CpuState cpu;
+    KernelHle hle(memory, cpu, 0x20000U, kTrampolineBase, 64);
+    constexpr std::uint32_t kFrameBase = 0x03FFFFE0U;
+    auto setArgs = [&cpu, &memory](std::initializer_list<std::uint32_t> args) {
+        cpu.esp = kFrameBase;
+        cpu.eip = 0x03E00000U + 8U * kTrampolineStride;
+        putGuest32(memory, cpu.esp, 0x00001000U);  // return address
+        std::size_t index = 0;
+        for (std::uint32_t value : args) {
+            putGuest32(memory, cpu.esp + 4U + static_cast<std::uint32_t>(index) * 4U, value);
+            ++index;
+        }
+    };
+
+    // ExAllocatePool / ExFreePool.
+    setArgs({64});
+    auto result = hle.dispatch(kOrdinalExAllocatePool);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint32_t poolAddr = cpu.eax;
+    CHECK(poolAddr >= 0x20000U);
+    CHECK(poolAddr < kTrampolineBase);
+    CHECK(cpu.eip == 0x00001000U);
+    CHECK(cpu.esp == kFrameBase + 8U);
+    CHECK(hle.activeAllocations() == 1U);
+    CHECK(guestRead32(memory, poolAddr) == 0U);
+    setArgs({poolAddr});
+    result = hle.dispatch(kOrdinalExFreePool);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(hle.activeAllocations() == 0U);
+
+    // ExAllocatePoolWithTag + MmAllocateContiguousMemoryEx + frees.
+    setArgs({32, 0x31474154U});
+    result = hle.dispatch(kOrdinalExAllocatePoolWithTag);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint32_t taggedAddr = cpu.eax;
+    CHECK(taggedAddr >= 0x20000U);
+    setArgs({4096, 0x20000U, 0x30000U, 0x1000U, 0U});
+    result = hle.dispatch(kOrdinalMmAllocateContiguousMemoryEx);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint32_t contigAddr = cpu.eax;
+    CHECK(contigAddr >= 0x20000U);
+    CHECK(contigAddr + 4096U <= 0x30000U);
+    CHECK((contigAddr % 0x1000U) == 0U);
+    CHECK(cpu.esp == kFrameBase + 24U);
+    setArgs({contigAddr});
+    result = hle.dispatch(kOrdinalMmFreeContiguousMemory);
+    CHECK(result.exit == ExitReason::None);
+    setArgs({taggedAddr});
+    result = hle.dispatch(kOrdinalExFreePool);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(hle.activeAllocations() == 0U);
+
+    // NtAllocateVirtualMemory / NtFreeVirtualMemory.
+    CHECK(putGuest32(memory, 0x1100U, 0U));
+    CHECK(putGuest32(memory, 0x1104U, 0x1234U));
+    setArgs({0x1100U, 0U, 0x1104U, 0x1000U, 4U});
+    result = hle.dispatch(kOrdinalNtAllocateVirtualMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    const std::uint32_t virtualBase = guestRead32(memory, 0x1100U);
+    CHECK(virtualBase >= 0x20000U);
+    CHECK((virtualBase % 0x1000U) == 0U);
+    CHECK(guestRead32(memory, 0x1104U) == 0x2000U);
+    setArgs({0x1100U, 0x1104U, 0x8000U});
+    result = hle.dispatch(kOrdinalNtFreeVirtualMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(guestRead32(memory, 0x1100U) == 0U);
+    CHECK(hle.activeAllocations() == 0U);
+
+    // RtlInitAnsiString.
+    const std::vector<std::byte> hiBytes = bytesOfString("Hi");
+    CHECK(memory.write(0x1300U, std::span<const std::byte>(hiBytes.data(), hiBytes.size())));
+    CHECK(putGuest32(memory, 0x1302U, 0U));
+    setArgs({0x1310U, 0x1300U});
+    result = hle.dispatch(kOrdinalRtlInitAnsiString);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(guestRead16(memory, 0x1310U) == 2U);
+    CHECK(guestRead16(memory, 0x1312U) == 3U);
+    CHECK(guestRead32(memory, 0x1314U) == 0x1300U);
+    CHECK(cpu.esp == kFrameBase + 12U);
+
+    // Event stubs.
+    setArgs({0x1400U, 0U, 1U});
+    result = hle.dispatch(kOrdinalKeInitializeEvent);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.esp == kFrameBase + 16U);
+    setArgs({0x1400U, 0U, 0U});
+    result = hle.dispatch(kOrdinalKeSetEvent);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 1U);  // previously signaled
+    setArgs({0x1400U, 0U, 0U, 0U, 0U});
+    result = hle.dispatch(kOrdinalKeWaitForSingleObject);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(cpu.esp == kFrameBase + 24U);
+
+    // KeQuerySystemTime monotonic.
+    setArgs({0x1500U});
+    result = hle.dispatch(kOrdinalKeQuerySystemTime);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint64_t time1 = static_cast<std::uint64_t>(guestRead32(memory, 0x1500U)) |
+                               (static_cast<std::uint64_t>(guestRead32(memory, 0x1504U)) << 32);
+    setArgs({0x1500U});
+    result = hle.dispatch(kOrdinalKeQuerySystemTime);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint64_t time2 = static_cast<std::uint64_t>(guestRead32(memory, 0x1500U)) |
+                               (static_cast<std::uint64_t>(guestRead32(memory, 0x1504U)) << 32);
+    CHECK(time1 > 0U);
+    CHECK(time2 > time1);
+
+    // KeTickCount monotonic stub.
+    setArgs({});
+    result = hle.dispatch(kOrdinalKeTickCount);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint32_t tick1 = cpu.eax;
+    setArgs({});
+    result = hle.dispatch(kOrdinalKeTickCount);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint32_t tick2 = cpu.eax;
+    CHECK(tick1 > 0U);
+    CHECK(tick2 > tick1);
+
+    // Unimplemented ordinal reports safely and logs the exact line.
+    setArgs({});
+    result = hle.dispatch(300U);
+    CHECK(result.exit == ExitReason::UnimplementedKernelCall);
+    CHECK(hasSubstring(result.error, "300"));
+    bool found = false;
+    for (const std::string& line : hle.logs()) {
+        if (line == "[HLE] unimplemented ordinal 300") {
+            found = true;
+        }
+    }
+    CHECK(found);
+
+    // Log line cap drops excess lines without growing unbounded.
+    GuestMemory smallMemory;
+    CpuState smallCpu;
+    KernelHle capped(smallMemory, smallCpu, 0x20000U, kTrampolineBase, 1);
+    for (int i = 0; i < 3; ++i) {
+        smallCpu.esp = kFrameBase;
+        smallCpu.eip = 0x03E00000U + 8U * kTrampolineStride;
+        putGuest32(smallMemory, smallCpu.esp, 0x1000U);
+        putGuest32(smallMemory, smallCpu.esp + 4U, 0U);
+        putGuest32(smallMemory, smallCpu.esp + 8U, 0U);
+        putGuest32(smallMemory, smallCpu.esp + 12U, 0U);
+        putGuest32(smallMemory, smallCpu.esp + 16U, 0U);
+        putGuest32(smallMemory, smallCpu.esp + 20U, 0U);
+        const KernelHle::DispatchResult r = capped.dispatch(kOrdinalKeWaitForSingleObject);
+        CHECK(r.exit == ExitReason::None);
+    }
+    CHECK(capped.logs().size() == 1U);
+    CHECK(capped.droppedLogs() == 2U);
+}
+
 }  // namespace
 
 int main() {
@@ -657,6 +1604,11 @@ int main() {
     testXisoMalformed();
     testInspectAndJson();
     testGuestMemory();
+    testLoaderAndHelloRun();
+    testRunSafety();
+    testCpuInstructions();
+    testCpuConditionalJumps();
+    testKernelHleStubs();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

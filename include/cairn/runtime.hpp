@@ -1,0 +1,56 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "cairn/kernel_hle.hpp"
+#include "cairn/loader.hpp"
+#include "cairn/reader.hpp"
+#include "cairn/x86.hpp"
+
+namespace cairn {
+
+inline constexpr std::uint64_t kDefaultMaxSteps = 2000000ULL;
+inline constexpr std::uint64_t kHardMaxSteps = 50000000ULL;
+
+struct RunResult {
+    bool ok = false;      // image loaded (execution may still stop abnormally)
+    bool loaded = false;
+    bool halted = false;  // clean stop: HLT, HalReturnToFirmware, or RET to host
+    std::string format;   // "XBE", "XISO", or "ERR"
+    std::string displayName;
+    std::string title;
+    std::string titleId;
+    std::string exitReason = "error";
+    std::uint64_t steps = 0;
+    std::uint64_t maxSteps = 0;
+    std::uint32_t eip = 0;
+    std::uint32_t eax = 0;
+    std::uint32_t entryPoint = 0;
+    std::uint32_t initialEsp = 0;
+    std::uint32_t finalEsp = 0;
+    std::uint32_t sectionsLoaded = 0;
+    std::uint32_t kernelImports = 0;
+    std::uint32_t kernelCalls = 0;
+    std::uint32_t heapBase = 0;
+    std::uint32_t heapLimit = 0;
+    std::uint32_t logsDropped = 0;
+    std::string error;
+    std::vector<std::string> logs;
+};
+
+// Auto-detects .xbe vs .xiso/.iso, loads the image into a fresh 64 MiB guest
+// RAM, runs the phase-2 interpreter with the minimal HLE kernel up to maxSteps,
+// and returns a self-contained result. Never throws: failures become LoadError.
+[[nodiscard]] RunResult runFromReader(const ByteReader& reader,
+                                      const std::string& displayName,
+                                      std::uint64_t maxSteps = kDefaultMaxSteps);
+
+// Dependency-free JSON serialization (manually escaped) for the JNI bridge.
+[[nodiscard]] std::string toJson(const RunResult& result);
+
+// Human-readable summary for the desktop CLI.
+[[nodiscard]] std::string toText(const RunResult& result);
+
+}  // namespace cairn

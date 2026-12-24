@@ -8,6 +8,10 @@ add_library(cairn_core STATIC
     src/xbe.cpp
     src/xiso.cpp
     src/inspect.cpp
+    src/loader.cpp
+    src/x86.cpp
+    src/kernel_hle.cpp
+    src/runtime.cpp
 )
 
 target_include_directories(cairn_core PUBLIC include)
