@@ -189,7 +189,7 @@ public final class MainActivity extends Activity {
         page.setPadding(dp(20), dp(26), dp(20), dp(28));
         scrollView.addView(page);
 
-        TextView brand = text("CAIRN  /  XBOX LIBRARY", 11, COLOR_MUTED);
+        TextView brand = text("CAIRNX  /  XBOX LIBRARY", 11, COLOR_MUTED);
         brand.setTypeface(Typeface.MONOSPACE);
         brand.setLetterSpacing(0.14f);
         page.addView(brand);
@@ -199,7 +199,7 @@ public final class MainActivity extends Activity {
         title.setPadding(0, dp(10), 0, dp(4));
         page.addView(title);
 
-        page.addView(text("Add an Xbox executable or disc image. Cairn reads the file header and shows what it found.", 14, COLOR_MUTED));
+        page.addView(text("Add an Xbox executable or disc image. CAIRNX reads the file header and shows what it found.", 14, COLOR_MUTED));
 
         addGameButton = new Button(this);
         addGameButton.setText("＋   Add game file");
@@ -381,7 +381,7 @@ public final class MainActivity extends Activity {
             TextView headline = text("No games yet", 16, COLOR_TEXT);
             headline.setTypeface(Typeface.DEFAULT_BOLD);
             empty.addView(headline);
-            TextView hint = text("Add an .xbe or disc image and Cairn will read its title, Title ID, sections, and directory listing.", 13, COLOR_MUTED);
+            TextView hint = text("Add an .xbe or disc image and CAIRNX will read its title, Title ID, sections, and directory listing.", 13, COLOR_MUTED);
             hint.setPadding(0, dp(6), 0, 0);
             empty.addView(hint);
             libraryPanel.addView(empty, matchWrap());
