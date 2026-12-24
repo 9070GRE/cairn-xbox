@@ -50,7 +50,8 @@ void appendEscaped(std::string& out, const std::string& value) {
 
 RunResult runFromReader(const ByteReader& reader,
                         const std::string& displayName,
-                        std::uint64_t maxSteps) {
+                        std::uint64_t maxSteps,
+                        RunProgress* progress) {
     RunResult result;
     result.displayName = displayName;
     if (maxSteps == 0) {
@@ -61,6 +62,20 @@ RunResult runFromReader(const ByteReader& reader,
     }
     result.maxSteps = maxSteps;
     result.format = "ERR";
+    if (progress != nullptr) {
+        progress->steps.store(0);
+        progress->eip.store(0);
+        progress->eax.store(0);
+        progress->running.store(true);
+    }
+    struct ProgressFinish {
+        RunProgress* progress;
+        ~ProgressFinish() {
+            if (progress != nullptr) {
+                progress->running.store(false);
+            }
+        }
+    } progressFinish{progress};
 
     try {
         GuestMemory memory(kGuestRamSize);
@@ -104,6 +119,11 @@ RunResult runFromReader(const ByteReader& reader,
         std::string error;
         std::uint64_t steps = 0;
         while (true) {
+            if (progress != nullptr && (steps & 511ULL) == 0ULL) {
+                progress->steps.store(steps);
+                progress->eip.store(cpu.eip);
+                progress->eax.store(cpu.eax);
+            }
             if (cpu.eip == kHostExitAddress) {
                 reason = ExitReason::ReturnedFromEntry;
                 break;
@@ -137,6 +157,11 @@ RunResult runFromReader(const ByteReader& reader,
         result.steps = steps;
         result.eip = cpu.eip;
         result.eax = cpu.eax;
+        if (progress != nullptr) {
+            progress->steps.store(steps);
+            progress->eip.store(cpu.eip);
+            progress->eax.store(cpu.eax);
+        }
         result.finalEsp = cpu.esp;
         result.kernelCalls = static_cast<std::uint32_t>(hle.kernelCalls());
         result.exitReason = exitReasonToString(reason);

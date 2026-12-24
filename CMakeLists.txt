@@ -12,6 +12,8 @@ add_library(cairn_core STATIC
     src/x86.cpp
     src/kernel_hle.cpp
     src/runtime.cpp
+    src/input.cpp
+    src/display.cpp
 )
 
 target_include_directories(cairn_core PUBLIC include)

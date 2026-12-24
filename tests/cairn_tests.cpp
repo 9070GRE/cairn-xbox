@@ -5,10 +5,13 @@
 #include <cstring>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include "cairn/display.hpp"
 #include "cairn/guest_memory.hpp"
+#include "cairn/input.hpp"
 #include "cairn/inspect.hpp"
 #include "cairn/kernel_hle.hpp"
 #include "cairn/loader.hpp"
@@ -1590,6 +1593,501 @@ void testKernelHleStubs() {
     CHECK(capped.droppedLogs() == 2U);
 }
 
+void testInputState() {
+    // Defaults are neutral.
+    XboxGamepadState neutral;
+    CHECK(neutral.empty());
+    CHECK(neutral.buttons == 0U);
+    CHECK(neutral.lt == 0 && neutral.rt == 0);
+    CHECK(neutral.lx == 0 && neutral.ly == 0 && neutral.rx == 0 && neutral.ry == 0);
+    CHECK(!neutral.hasButton(kPadA));
+    CHECK(gamepadSummary(neutral) == "none");
+
+    InputState input;
+    CHECK(input.getState() == neutral);
+    CHECK(input.summary() == "none");
+
+    // Round-trip a mixed state with buttons, triggers, and sticks.
+    XboxGamepadState pressed;
+    pressed.buttons = kPadA | kPadY | kPadUp | kPadStart | kPadBlack | kPadLeftStick;
+    pressed.lt = 120;
+    pressed.rt = 250;
+    pressed.lx = 12000;
+    pressed.ly = -8000;
+    pressed.rx = -32768;
+    pressed.ry = 32767;
+    input.setState(pressed);
+    const XboxGamepadState stored = input.getState();
+    CHECK(stored == pressed);
+    CHECK(stored.hasButton(kPadA));
+    CHECK(stored.hasButton(kPadY));
+    CHECK(!stored.hasButton(kPadB));
+    CHECK(stored.lt == 120);
+    CHECK(stored.ry == 32767);
+    CHECK(gamepadSummary(stored) == input.summary());
+    const std::string summary = input.summary();
+    CHECK(summary.find("UP") != std::string::npos);
+    CHECK(summary.find("A") != std::string::npos);
+    CHECK(summary.find("Y") != std::string::npos);
+    CHECK(summary.find("START") != std::string::npos);
+    CHECK(summary.find("BLACK") != std::string::npos);
+    CHECK(summary.find("LSTICK") != std::string::npos);
+    CHECK(summary.find("LT=120") != std::string::npos);
+    CHECK(summary.find("RT=250") != std::string::npos);
+    CHECK(summary.find("L=(12000,-8000)") != std::string::npos);
+    CHECK(summary.find("R=(-32768,32767)") != std::string::npos);
+
+    // Out-of-range values are clamped and unknown button bits are stripped.
+    XboxGamepadState wild;
+    wild.buttons = 0xFFFFFFFFu;
+    wild.lt = 300;
+    wild.rt = -25;
+    wild.lx = 40000;
+    wild.ly = -40000;
+    wild.rx = 999999;
+    wild.ry = -999999;
+    input.setState(wild);
+    const XboxGamepadState clamped = input.getState();
+    CHECK(clamped.buttons == kXboxButtonAll);
+    CHECK(clamped.lt == 255);
+    CHECK(clamped.rt == 0);
+    CHECK(clamped.lx == 32767);
+    CHECK(clamped.ly == -32768);
+    CHECK(clamped.rx == 32767);
+    CHECK(clamped.ry == -32768);
+    CHECK((clamped.buttons & ~kXboxButtonAll) == 0U);
+
+    XboxGamepadState lower;
+    lower.buttons = 0xFFFFFFFFu;
+    lower.lt = -1;
+    lower.rt = 999;
+    lower.lx = -40000;
+    input.setState(lower);
+    const XboxGamepadState clampedLow = input.getState();
+    CHECK(clampedLow.lt == 0);
+    CHECK(clampedLow.rt == 255);
+    CHECK(clampedLow.lx == -32768);
+
+    // Reset clears everything back to neutral.
+    input.reset();
+    CHECK(input.getState() == neutral);
+    CHECK(input.summary() == "none");
+
+    // Summary lists only active fields and normalizes its input first.
+    XboxGamepadState small;
+    small.buttons = kPadB;
+    small.rt = 999;
+    CHECK(gamepadSummary(small) == "B RT=255");
+    XboxGamepadState diag;
+    diag.buttons = kPadLeft | kPadDown;
+    CHECK(gamepadSummary(diag) == "DOWN LEFT");
+    XboxGamepadState stickOnly;
+    stickOnly.ly = 500;
+    CHECK(gamepadSummary(stickOnly) == "L=(0,500)");
+    CHECK(gamepadSummary(stickOnly) != "none");
+
+    // Operator helpers.
+    XboxGamepadState a;
+    XboxGamepadState b;
+    CHECK(a == b);
+    CHECK(!(a != b));
+    b.buttons = kPadX;
+    CHECK(a != b);
+    CHECK(!(a == b));
+
+    // normalize() is idempotent.
+    XboxGamepadState normalized = clamped;
+    normalized.normalize();
+    CHECK(normalized == clamped);
+
+    // Concurrent set/get must always produce a complete normalized snapshot.
+    InputState shared;
+    std::thread writer([&shared]() {
+        XboxGamepadState state;
+        state.buttons = kPadA | kPadB;
+        state.lt = 200;
+        state.lx = -1000;
+        for (int i = 0; i < 2000; ++i) {
+            shared.setState(state);
+        }
+    });
+    bool snapshotsValid = true;
+    for (int i = 0; i < 2000; ++i) {
+        const XboxGamepadState snapshot = shared.getState();
+        if ((snapshot.buttons != 0U && snapshot.buttons != (kPadA | kPadB)) ||
+            (snapshot.lt != 0 && snapshot.lt != 200) || snapshot.lx > 0 ||
+            snapshot.lx < -1000) {
+            snapshotsValid = false;
+        }
+    }
+    writer.join();
+    CHECK(snapshotsValid);
+    const XboxGamepadState finalState = shared.getState();
+    CHECK(finalState.buttons == (kPadA | kPadB));
+    CHECK(finalState.lt == 200);
+    CHECK(finalState.lx == -1000);
+}
+
+void testFramebuffer() {
+    Framebuffer fb;
+    CHECK(fb.width() == 640);
+    CHECK(fb.height() == 480);
+    CHECK(fb.stridePixels() == 640U);
+    CHECK(fb.pitchBytes() == 640U * 4U);
+    CHECK(fb.pixelCount() == 640U * 480U);
+    CHECK(fb.data() != nullptr);
+
+    // Clear fills every pixel and getPixel is bounds checked.
+    fb.clear(0xFF112233u);
+    CHECK(fb.getPixel(0, 0) == 0xFF112233u);
+    CHECK(fb.getPixel(639, 479) == 0xFF112233u);
+    CHECK(fb.getPixel(320, 240) == 0xFF112233u);
+    CHECK(fb.getPixel(-1, 0) == 0u);
+    CHECK(fb.getPixel(0, -1) == 0u);
+    CHECK(fb.getPixel(640, 0) == 0u);
+    CHECK(fb.getPixel(0, 480) == 0u);
+    fb.setPixel(-5, 10, 0xFFFFFFFFu);
+    fb.setPixel(640, 10, 0xFFFFFFFFu);
+    fb.setPixel(10, -1, 0xFFFFFFFFu);
+    fb.setPixel(10, 480, 0xFFFFFFFFu);
+    CHECK(fb.getPixel(0, 0) == 0xFF112233u);
+    fb.setPixel(5, 6, 0xFF445566u);
+    CHECK(fb.getPixel(5, 6) == 0xFF445566u);
+
+    // fillRect inside, clipped, out of bounds, and non-positive size.
+    fb.clear(0xFF000000u);
+    fb.fillRect(10, 20, 4, 3, 0xFFFF0000u);
+    CHECK(fb.getPixel(10, 20) == 0xFFFF0000u);
+    CHECK(fb.getPixel(13, 22) == 0xFFFF0000u);
+    CHECK(fb.getPixel(14, 22) == 0xFF000000u);
+    CHECK(fb.getPixel(13, 23) == 0xFF000000u);
+    CHECK(fb.getPixel(9, 20) == 0xFF000000u);
+    fb.fillRect(-5, -5, 8, 8, 0xFF00FF00u);
+    CHECK(fb.getPixel(0, 0) == 0xFF00FF00u);
+    CHECK(fb.getPixel(2, 2) == 0xFF00FF00u);
+    CHECK(fb.getPixel(3, 3) == 0xFF000000u);
+    fb.fillRect(638, 478, 100, 100, 0xFF0000FFu);
+    CHECK(fb.getPixel(639, 479) == 0xFF0000FFu);
+    CHECK(fb.getPixel(637, 479) == 0xFF000000u);
+    fb.fillRect(100, 100, 0, 10, 0xFFFFFFFFu);
+    fb.fillRect(100, 100, 10, -3, 0xFFFFFFFFu);
+    fb.fillRect(1000, 1000, 10, 10, 0xFFFFFFFFu);
+    CHECK(fb.getPixel(100, 100) == 0xFF000000u);
+
+    // drawRect only paints the border.
+    fb.clear(0xFF000000u);
+    fb.drawRect(20, 30, 5, 4, 0xFFABCDEFu);
+    CHECK(fb.getPixel(20, 30) == 0xFFABCDEFu);
+    CHECK(fb.getPixel(24, 30) == 0xFFABCDEFu);
+    CHECK(fb.getPixel(20, 33) == 0xFFABCDEFu);
+    CHECK(fb.getPixel(24, 33) == 0xFFABCDEFu);
+    CHECK(fb.getPixel(22, 31) == 0xFF000000u);
+    fb.drawRect(20, 30, 0, 4, 0xFFFFFFFFu);
+    fb.drawRect(20, 30, 5, -1, 0xFFFFFFFFu);
+    CHECK(fb.getPixel(22, 31) == 0xFF000000u);
+
+    // drawLine: horizontal, vertical, diagonal, clipping, and fully outside.
+    fb.clear(0xFF000000u);
+    fb.drawLine(0, 5, 9, 5, 0xFF111111u);
+    for (int x = 0; x <= 9; ++x) {
+        CHECK(fb.getPixel(x, 5) == 0xFF111111u);
+    }
+    CHECK(fb.getPixel(10, 5) == 0xFF000000u);
+    fb.clear(0xFF000000u);
+    fb.drawLine(7, 10, 7, 14, 0xFF222222u);
+    for (int y = 10; y <= 14; ++y) {
+        CHECK(fb.getPixel(7, y) == 0xFF222222u);
+    }
+    fb.clear(0xFF000000u);
+    fb.drawLine(0, 0, 4, 4, 0xFF333333u);
+    for (int i = 0; i <= 4; ++i) {
+        CHECK(fb.getPixel(i, i) == 0xFF333333u);
+    }
+    fb.clear(0xFF000000u);
+    fb.drawLine(-1000, -1000, -500, -500, 0xFF444444u);
+    CHECK(fb.getPixel(0, 0) == 0xFF000000u);
+    fb.drawLine(-5, 0, 4, 0, 0xFF555555u);
+    CHECK(fb.getPixel(0, 0) == 0xFF555555u);
+    CHECK(fb.getPixel(4, 0) == 0xFF555555u);
+    CHECK(fb.getPixel(5, 0) == 0xFF000000u);
+    fb.clear(0xFF000000u);
+    fb.drawLine(1000000, 1000000, 2000000, 1000000, 0xFF666666u);
+    CHECK(fb.getPixel(0, 0) == 0xFF000000u);
+
+    // drawCircle: filled, outline, clipping, and degenerate radius.
+    fb.clear(0xFF000000u);
+    fb.drawCircle(50, 50, 10, 0xFF777777u, true);
+    CHECK(fb.getPixel(50, 50) == 0xFF777777u);
+    CHECK(fb.getPixel(60, 50) == 0xFF777777u);
+    CHECK(fb.getPixel(61, 50) == 0xFF000000u);
+    CHECK(fb.getPixel(50, 60) == 0xFF777777u);
+    CHECK(fb.getPixel(50, 61) == 0xFF000000u);
+    fb.clear(0xFF000000u);
+    fb.drawCircle(50, 50, 10, 0xFF888888u, false);
+    CHECK(fb.getPixel(50, 50) == 0xFF000000u);
+    CHECK(fb.getPixel(60, 50) == 0xFF888888u);
+    CHECK(fb.getPixel(57, 43) == 0xFF888888u);
+    CHECK(fb.getPixel(50, 39) == 0xFF000000u);
+    fb.clear(0xFF000000u);
+    fb.drawCircle(0, 0, 20, 0xFF999999u, true);
+    CHECK(fb.getPixel(0, 0) == 0xFF999999u);
+    CHECK(fb.getPixel(20, 0) == 0xFF999999u);
+    fb.drawCircle(2, 2, 0, 0xFFAAAAAAu, true);
+    CHECK(fb.getPixel(2, 2) == 0xFFAAAAAAu);
+    fb.drawCircle(3, 3, -1, 0xFFBBBBBBu, true);
+    CHECK(fb.getPixel(2, 2) == 0xFFAAAAAAu);
+    CHECK(fb.getPixel(3, 3) == 0xFF999999u);
+    fb.drawCircle(320, 240, 2000, 0xFFCCCCCCu, true);
+    CHECK(fb.getPixel(320, 240) == 0xFFCCCCCCu);
+    CHECK(fb.getPixel(0, 0) == 0xFFCCCCCCu);
+
+    // drawText stays inside the buffer.
+    fb.clear(0xFF000000u);
+    fb.drawText(10, 10, "A", 0xFFFFFFFFu, 2);
+    CHECK(fb.getPixel(0, 0) == 0xFF000000u);
+    int lit = 0;
+    for (int y = 10; y < 10 + 14; ++y) {
+        for (int x = 10; x < 10 + 10; ++x) {
+            if (fb.getPixel(x, y) == 0xFFFFFFFFu) {
+                ++lit;
+            }
+        }
+    }
+    CHECK(lit > 20);
+    fb.clear(0xFF000000u);
+    fb.drawText(-100, -100, "CAIRNX", 0xFFFFFFFFu, 1);
+    CHECK(fb.getPixel(0, 0) == 0xFF000000u);
+    fb.drawText(630, 470, "LONG STRING CLIPPED", 0xFFFFFFFFu, 3);
+    CHECK(fb.getPixel(639, 479) == 0xFF000000u || fb.getPixel(639, 479) == 0xFFFFFFFFu);
+    fb.drawText(10, 10, "line1\nline2", 0xFF123456u, 1);
+    CHECK(fb.getPixel(10, 10) != 0xFF000000u || fb.getPixel(11, 10) != 0xFF000000u);
+
+    // copyScaledTo: nearest-neighbour scaling with no allocation.
+    {
+        Framebuffer smallFb(2, 2);
+        smallFb.setPixel(0, 0, 0xFFFF0000u);
+        smallFb.setPixel(1, 0, 0xFF00FF00u);
+        smallFb.setPixel(0, 1, 0xFF0000FFu);
+        smallFb.setPixel(1, 1, 0xFFFFFFFFu);
+        std::array<std::uint32_t, 64> dst{};
+        smallFb.copyScaledTo(dst.data(), 8, 8);
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 8; ++x) {
+                const std::uint32_t expected = (x < 4) ? ((y < 4) ? 0xFFFF0000u : 0xFF0000FFu)
+                                                       : ((y < 4) ? 0xFF00FF00u : 0xFFFFFFFFu);
+                CHECK(dst[static_cast<std::size_t>(y) * 8 + x] == expected);
+            }
+        }
+        smallFb.copyScaledTo(nullptr, 4, 4);
+        smallFb.copyScaledTo(dst.data(), 0, 4);
+        smallFb.copyScaledTo(dst.data(), 4, -1);
+        CHECK(dst[0] == 0xFFFF0000u);
+    }
+    {
+        Framebuffer src(4, 4);
+        src.clear(0xFF010101u);
+        src.setPixel(0, 0, 0xFFAAAAAAu);
+        src.setPixel(3, 0, 0xFFBBBBBBu);
+        src.setPixel(0, 3, 0xFFCCCCCCu);
+        src.setPixel(3, 3, 0xFFDDDDDDu);
+        std::array<std::uint32_t, 16> dst{};
+        src.copyScaledTo(dst.data(), 2, 2);
+        CHECK(dst[0] == 0xFFAAAAAAu);
+        CHECK(dst[1] == 0xFF010101u);
+        CHECK(dst[2] == 0xFF010101u);
+        CHECK(dst[3] == 0xFF010101u);
+        src.copyScaledTo(dst.data(), 4, 4);
+        CHECK(dst[0] == 0xFFAAAAAAu);
+        CHECK(dst[3] == 0xFFBBBBBBu);
+        CHECK(dst[12] == 0xFFCCCCCCu);
+        CHECK(dst[15] == 0xFFDDDDDDu);
+    }
+}
+
+void testStatusFrame() {
+    Framebuffer fb;
+    StatusFrameInfo info;
+    info.running = true;
+    info.steps = 12345;
+    info.eip = 0x00011200u;
+    info.eax = 0x00000037u;
+    info.kernelCalls = 7;
+    info.title = "Test Game";
+    info.frameIndex = 42;
+    XboxGamepadState idle;
+
+    renderStatusFrame(fb, info, idle);
+    CHECK(fb.getPixel(639, 479) == 0xFF0B0F1Au);
+    CHECK(fb.getPixel(0, 0) == 0xFF111A2Cu);
+    CHECK(fb.getPixel(320, 43) == 0xFF7060FFu);
+    int nonBackground = 0;
+    bool allOpaque = true;
+    for (std::size_t i = 0; i < fb.pixelCount(); ++i) {
+        const std::uint32_t pixel = fb.data()[i];
+        if (pixel != 0xFF0B0F1Au) {
+            ++nonBackground;
+        }
+        if ((pixel >> 24) != 0xFFu) {
+            allOpaque = false;
+        }
+    }
+    CHECK(nonBackground > 20000);
+    CHECK(allOpaque);
+
+    // Deterministic for identical inputs.
+    std::vector<std::uint32_t> first(fb.data(), fb.data() + fb.pixelCount());
+    renderStatusFrame(fb, info, idle);
+    CHECK(std::equal(first.begin(), first.end(), fb.data()));
+
+    // A different frame index changes the header frame counter.
+    StatusFrameInfo otherFrame = info;
+    otherFrame.frameIndex = 43;
+    renderStatusFrame(fb, otherFrame, idle);
+    CHECK(!std::equal(first.begin(), first.end(), fb.data()));
+
+    // State label area changes between running and stopped.
+    StatusFrameInfo stopped = info;
+    stopped.running = false;
+    stopped.exitReason = "halted";
+    renderStatusFrame(fb, stopped, idle);
+    int stateRegionDiff = 0;
+    for (int y = 68; y < 86; ++y) {
+        for (int x = 128; x < 340; ++x) {
+            const std::size_t index = static_cast<std::size_t>(y) * 640 + x;
+            if (fb.data()[index] != first[index]) {
+                ++stateRegionDiff;
+            }
+        }
+    }
+    CHECK(stateRegionDiff > 30);
+
+    // Pressed face button A is drawn in full green; idle is dimmed.
+    renderStatusFrame(fb, info, idle);
+    const std::uint32_t idleA = fb.getPixel(512, 392);
+    CHECK(idleA != 0xFF3DDC97u);
+    XboxGamepadState pressed;
+    pressed.buttons = kPadA;
+    renderStatusFrame(fb, info, pressed);
+    CHECK(fb.getPixel(512, 392) == 0xFF3DDC97u);
+    CHECK(fb.getPixel(512, 392) != idleA);
+
+    // D-Pad up cell highlights green when pressed.
+    renderStatusFrame(fb, info, idle);
+    const std::uint32_t idleUp = fb.getPixel(100, 290);
+    CHECK(idleUp == 0xFF26324Au);
+    XboxGamepadState dpad;
+    dpad.buttons = kPadUp;
+    renderStatusFrame(fb, info, dpad);
+    CHECK(fb.getPixel(100, 290) == 0xFF3DDC97u);
+    CHECK(fb.getPixel(100, 290) != idleUp);
+
+    // Trigger bars fill with the accent color proportional to LT/RT.
+    renderStatusFrame(fb, info, idle);
+    CHECK(fb.getPixel(100, 226) == 0xFF0E1522u);
+    XboxGamepadState trigger;
+    trigger.lt = 255;
+    trigger.rt = 128;
+    renderStatusFrame(fb, info, trigger);
+    CHECK(fb.getPixel(100, 226) == 0xFF7060FFu);
+    CHECK(fb.getPixel(68 + 148, 226) == 0xFF7060FFu);
+    CHECK(fb.getPixel(374, 226) == 0xFF7060FFu);
+    CHECK(fb.getPixel(372 + 72, 226) == 0xFF7060FFu);
+    CHECK(fb.getPixel(372 + 75, 226) == 0xFF0E1522u);
+
+    // Left-stick thumb follows lx/ly inside the stick circle.
+    renderStatusFrame(fb, info, idle);
+    CHECK(fb.getPixel(270, 336) == 0xFF0E1522u);
+    XboxGamepadState stick;
+    stick.lx = 32767;
+    stick.ly = 0;
+    renderStatusFrame(fb, info, stick);
+    CHECK(fb.getPixel(270, 336) == 0xFF3DDC97u);
+    XboxGamepadState stickUp;
+    stickUp.ly = 32767;
+    renderStatusFrame(fb, info, stickUp);
+    CHECK(fb.getPixel(240, 336 - 30) == 0xFF3DDC97u);
+
+    // Black/White/Start/Back chips highlight when active.
+    renderStatusFrame(fb, info, idle);
+    const std::uint32_t idleChip = fb.getPixel(306, 280);
+    XboxGamepadState startBack;
+    startBack.buttons = kPadStart | kPadBack | kPadWhite | kPadBlack;
+    renderStatusFrame(fb, info, startBack);
+    CHECK(fb.getPixel(306, 280) != idleChip);
+
+    // Scalar info and RuntimeResult overloads draw the same frame.
+    RunResult result;
+    result.steps = info.steps;
+    result.eip = info.eip;
+    result.eax = info.eax;
+    result.kernelCalls = info.kernelCalls;
+    result.title = info.title;
+    result.exitReason = info.exitReason;
+    Framebuffer fromResult;
+    renderStatusFrame(fromResult, result, idle, info.frameIndex, info.running);
+    Framebuffer fromInfo;
+    renderStatusFrame(fromInfo, info, idle);
+    CHECK(std::equal(fromResult.data(), fromResult.data() + fromResult.pixelCount(),
+                     fromInfo.data()));
+
+    // Empty title and very long title both render safely.
+    StatusFrameInfo longTitle = info;
+    longTitle.title = std::string(200, 'A');
+    longTitle.exitReason = "returned_from_entry";
+    longTitle.running = false;
+    renderStatusFrame(fb, longTitle, idle);
+    CHECK(fb.getPixel(639, 479) == 0xFF0B0F1Au);
+    StatusFrameInfo emptyTitle = info;
+    emptyTitle.title.clear();
+    emptyTitle.running = false;
+    emptyTitle.exitReason.clear();
+    renderStatusFrame(fb, emptyTitle, idle);
+    CHECK(fb.getPixel(639, 479) == 0xFF0B0F1Au);
+
+    // Out-of-range gamepad values are normalized before drawing.
+    XboxGamepadState wild;
+    wild.lt = 9999;
+    wild.lx = -999999;
+    wild.buttons = 0xFFFFFFFFu;
+    renderStatusFrame(fb, info, wild);
+    CHECK(fb.getPixel(100, 226) == 0xFF7060FFu);
+}
+
+void testRunProgress() {
+    const std::vector<std::byte> code = buildHelloProgram();
+    const std::vector<std::byte> xbeBytes = buildRunnableXbe(
+        code, {8, 165, 171, 49},
+        {{kHelloStringVa, "Hello from CAIRNX!\n"},
+         {kFmtStringVa, "alloc ok, sum=%d (0x%X) 100%%\n"},
+         {kFmt2StringVa, "vals: %s|%d|%u|%x|%X|%%\n"},
+         {kStr2Va, "cairn"}});
+    {
+        const MemoryReader reader(spanOf(xbeBytes));
+        RunProgress progress;
+        CHECK(!progress.running.load());
+        CHECK(progress.steps.load() == 0U);
+        const RunResult result = runFromReader(reader, "hello.xbe", 100000, &progress);
+        CHECK(result.halted);
+        CHECK(!progress.running.load());
+        CHECK(progress.steps.load() == result.steps);
+        CHECK(progress.eip.load() == result.eip);
+        CHECK(progress.eax.load() == result.eax);
+        CHECK(progress.eax.load() == 55U);
+    }
+    {
+        // A failed load clears the running flag again.
+        const std::vector<std::byte> bad(64, std::byte{0});
+        const MemoryReader reader(spanOf(bad));
+        RunProgress progress;
+        progress.running.store(true);
+        progress.steps.store(99);
+        const RunResult result = runFromReader(reader, "bad.xbe", 1000, &progress);
+        CHECK(!result.ok);
+        CHECK(!progress.running.load());
+        CHECK(progress.steps.load() == 0U);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1609,6 +2107,10 @@ int main() {
     testCpuInstructions();
     testCpuConditionalJumps();
     testKernelHleStubs();
+    testInputState();
+    testFramebuffer();
+    testStatusFrame();
+    testRunProgress();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

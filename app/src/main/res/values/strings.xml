@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   Add game file"</string>
     <string name="supported_types">"XBE executable   •   XISO disc image   •   ISO disc dump"</string>
     <string name="library_heading">"GAME LIBRARY  ·  %1$d"</string>
-    <string name="native_status">"Cairn native core %1$s loaded; phase 2 x86 interpreter and HLE kernel ready."</string>
+    <string name="native_status">"Cairn native core %1$s loaded; phase 3 display, input backend, and virtual controller ready."</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"No games yet"</string>
@@ -75,7 +75,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: not found\n"</string>
     <string name="dialog_status_parsed">"Parsed"</string>
     <string name="dialog_status_failed">"Failed"</string>
-    <string name="dialog_phase2_notice">"\nPhase 2: the XBE loader, x86 interpreter, and minimal Xbox kernel HLE are available. Display, controller input, and audio are planned for phase 3."</string>
+    <string name="dialog_phase2_notice">"\nPhase 3: Run opens the 640×480 SurfaceView player with the virtual touch controller, physical USB/Bluetooth pad support, and a translucent CAIRNX quick menu. Commercial 3D graphics and audio are still the next step."</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"Selected game file"</string>
@@ -92,7 +92,7 @@
     <string name="native_status_cannot_read">"Cannot read file"</string>
 
     <!-- Phase 2 run console -->
-    <string name="action_run">"▶ Run (Phase 2 HLE)"</string>
+    <string name="action_run">"▶ Run"</string>
     <string name="run_console_title">"Run console"</string>
     <string name="run_running">"Running  %1$s …"</string>
     <string name="run_line_reason">"Exit reason: %1$s\n"</string>
@@ -115,4 +115,19 @@
     <string name="run_reason_breakpoint">"Breakpoint (breakpoint)"</string>
     <string name="run_reason_load_error">"Load failed (load_error)"</string>
     <string name="run_reason_error">"Unknown error (error)"</string>
+
+    <!-- Phase 3 player, virtual controller, and quick menu -->
+    <string name="quick_menu_open">"Quick menu"</string>
+    <string name="quick_menu_title">"CAIRNX quick menu"</string>
+    <string name="quick_menu_resume">"▶ Continue"</string>
+    <string name="quick_menu_virtual_on">"Virtual controller: ON"</string>
+    <string name="quick_menu_virtual_off">"Virtual controller: OFF"</string>
+    <string name="quick_menu_autohide_on">"Auto-hide on physical pad: ON"</string>
+    <string name="quick_menu_autohide_off">"Auto-hide on physical pad: OFF"</string>
+    <string name="quick_menu_logs">"View run log"</string>
+    <string name="quick_menu_exit">"Exit to library"</string>
+    <string name="hud_line_stats">"FPS %1$s  ·  STEPS %2$d"</string>
+    <string name="hud_line_regs">"EIP %1$s  EAX %2$s"</string>
+    <string name="hud_input_prefix">"INPUT: %1$s"</string>
+    <string name="hud_input_none">"none"</string>
 </resources>

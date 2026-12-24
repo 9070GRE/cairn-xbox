@@ -15,7 +15,8 @@ constexpr std::string_view kVersion = "cairn-xbox 0.1.0-dev";
 void print_help() {
     std::cout << kVersion << '\n'
               << "Experimental original Xbox emulator project.\n"
-              << "Phase 2: XBE loader, 32-bit x86 interpreter, minimal HLE kernel.\n\n"
+              << "Phase 2: XBE loader, 32-bit x86 interpreter, minimal HLE kernel.\n"
+              << "Phase 3 foundation: 640x480 framebuffer renderer and Xbox gamepad input state.\n\n"
               << "Usage: cairn [--help | --version | --inspect <path> | --run <path> [--max-steps N]]\n"
               << "  --inspect <path>     Parse an .xbe, .xiso, or .iso file and print metadata.\n"
               << "  --run <path>         Load and run an .xbe (or default.xbe inside .xiso/.iso).\n"

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -13,6 +14,15 @@ namespace cairn {
 
 inline constexpr std::uint64_t kDefaultMaxSteps = 2000000ULL;
 inline constexpr std::uint64_t kHardMaxSteps = 50000000ULL;
+
+// Lock-free snapshot of an in-progress run, polled by the Android render loop
+// so the status frame can show live steps/EIP/EAX while nativeRunFd works.
+struct RunProgress {
+    std::atomic<bool> running{false};
+    std::atomic<std::uint64_t> steps{0};
+    std::atomic<std::uint32_t> eip{0};
+    std::atomic<std::uint32_t> eax{0};
+};
 
 struct RunResult {
     bool ok = false;      // image loaded (execution may still stop abnormally)
@@ -45,7 +55,8 @@ struct RunResult {
 // and returns a self-contained result. Never throws: failures become LoadError.
 [[nodiscard]] RunResult runFromReader(const ByteReader& reader,
                                       const std::string& displayName,
-                                      std::uint64_t maxSteps = kDefaultMaxSteps);
+                                      std::uint64_t maxSteps = kDefaultMaxSteps,
+                                      RunProgress* progress = nullptr);
 
 // Dependency-free JSON serialization (manually escaped) for the JNI bridge.
 [[nodiscard]] std::string toJson(const RunResult& result);

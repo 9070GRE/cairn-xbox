@@ -24,7 +24,7 @@
 - [x] `cairn --run <path> [--max-steps N]` CLI and `NativeBridge.nativeRunFd` JNI entry point
 - [x] Android detail dialog **▶ Run (Phase 2 HLE)** button and scrollable run log console
 - [x] Synthetic "Hello from CAIRNX!" XBE/XISO boot tests and safe-stop tests (unimplemented opcode/ordinal, step limit, memory fault, stack overflow)
-- [ ] Phase 3: graphics/SurfaceView frame output, virtual Xbox controller, audio output
+- [ ] Phase 3b: guest-driven NV2A/D3D graphics output, audio output
 
 ## Phase 2b — Android library and APK
 
@@ -32,11 +32,24 @@
 - [x] Debug APK build path and device install instructions
 - [x] Game file picker and recent-file library screen
 - [x] Add game metadata and cover-art support using user-owned data
-- [ ] Add controller and touch input abstraction
-- [ ] Add frame pacing, audio output, and storage handling
+- [x] Add controller and touch input abstraction (virtual touch pad + physical USB/Bluetooth pads + shared native backend)
+- [x] Add frame pacing (30 fps SurfaceView loop) and the translucent CAIRNX quick menu
+- [ ] Add audio output and storage handling
 - [ ] Profile at least one low-end and one mid-range Android device
 
-## Phase 3 — compatibility and performance
+## Phase 3 — display and input foundation (implemented)
+
+- [x] `Framebuffer` 640×480 32-bit software framebuffer with clipping (clear/fillRect/drawRect/drawLine/drawCircle/drawText) and nearest-neighbour blit
+- [x] `renderStatusFrame` live diagnostic screen: engine state, steps, EIP/EAX, kernel calls and a schematic Xbox controller highlighting pressed buttons, trigger levels, and stick position
+- [x] `XboxGamepadState` / `InputState` thread-safe common input backend (button bitmask, LT/RT 0..255, sticks -32768..32767, clamping, summary)
+- [x] `PlayerActivity`: fullscreen `SurfaceView` 30 fps render loop, background `nativeRunFd` execution with live progress, top-left HUD, Physical `KeyEvent` / `MotionEvent` pad mapping with 0.15 deadzone, `InputDeviceListener` auto-hide
+- [x] `VirtualControllerView`: multi-touch pointer-ID tracking — D-Pad + left stick + LT/RT + A/B/X/Y (Xbox colors) + Black/White + Start/Back, haptic feedback
+- [x] Translucent CAIRNX logo quick-menu button: Continue, virtual controller ON/OFF, auto-hide on physical pad (both persisted in `SharedPreferences`), view run log, exit to library
+- [x] JNI additions: `nativeSetGamepadState`, `nativeResetInput`, `nativeGetGamepadSummary`, `nativeRenderTestFrame`, `nativeGetRunProgress`
+- [x] 4-language UI strings and phase-3 core tests (672 checks total)
+- [ ] Phase 3b: real guest-driven framebuffer (NV2A/D3D), audio output, full disc/filesystem devices
+
+## Phase 3b — compatibility and performance
 
 - [ ] Implement devices in dependency order based on boot traces
 - [ ] Establish a known-good compatibility workload supplied by each contributor
@@ -45,4 +58,4 @@
 
 ## Not a current promise
 
-Full original Xbox compatibility is a large research effort. No retail game compatibility, speed, or full boot support is claimed. The current APK can inspect, load, and execute an XBE with the phase-2 x86 interpreter and minimal HLE kernel (synthetic/test XBEs halt cleanly), but it has no graphics, controller, or audio devices yet.
+Full original Xbox compatibility is a large research effort. No retail game compatibility, speed, or full boot support is claimed. The current APK can inspect, load, and execute an XBE with the phase-2 x86 interpreter and minimal HLE kernel (synthetic/test XBEs halt cleanly), and the phase-3 player provides a 640×480 SurfaceView output loop plus a three-layer controller stack (virtual touch pad, physical USB/Bluetooth pads, shared input backend) and quick menu. Commercial 3D graphics (NV2A), audio, and storage devices are still future work; the 640×480 frame currently shows the live diagnostic status/controller screen rather than guest-rendered game graphics.

@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   ゲームファイルを追加"</string>
     <string name="supported_types">"XBE 実行ファイル   •   XISO ディスクイメージ   •   ISO ディスクダンプ"</string>
     <string name="library_heading">"ゲームライブラリ  ·  %1$d"</string>
-    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。フェーズ2の x86 インタープリターと HLE カーネルの準備ができました。"</string>
+    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。フェーズ3の画面・入力バックエンド・仮想コントローラーの準備ができました。"</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"ゲームはまだありません"</string>
@@ -73,7 +73,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: 見つかりません\n"</string>
     <string name="dialog_status_parsed">"解析済み"</string>
     <string name="dialog_status_failed">"失敗"</string>
-    <string name="dialog_phase2_notice">"\nフェーズ 2 の案内: XBE ローダー、x86 インタープリター、最小限の Xbox カーネル HLE が利用できます。画面・コントローラー入力・オーディオはフェーズ 3 で実装予定です。"</string>
+    <string name="dialog_phase2_notice">"\nフェーズ 3 の案内: 実行を押すと 640×480 の SurfaceView プレーヤーが開き、仮想タッチコントローラー、物理 USB/Bluetooth パッド対応、半透明の CAIRNX クイックメニューが使えます。市販ゲームの 3D グラフィックとオーディオは次の段階で実装予定です。"</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"選択されたゲームファイル"</string>
@@ -90,7 +90,7 @@
     <string name="native_status_cannot_read">"ファイルを読み取れません"</string>
 
     <!-- フェーズ 2 実行ログコンソール -->
-    <string name="action_run">"▶ 実行（フェーズ2 HLE）"</string>
+    <string name="action_run">"▶ 実行"</string>
     <string name="run_console_title">"実行ログ"</string>
     <string name="run_running">"実行中  %1$s …"</string>
     <string name="run_line_reason">"終了理由: %1$s\n"</string>
@@ -113,4 +113,19 @@
     <string name="run_reason_breakpoint">"ブレークポイント (breakpoint)"</string>
     <string name="run_reason_load_error">"ロード失敗 (load_error)"</string>
     <string name="run_reason_error">"不明なエラー (error)"</string>
+
+    <!-- フェーズ 3 プレーヤー・仮想コントローラー・クイックメニュー -->
+    <string name="quick_menu_open">"クイックメニュー"</string>
+    <string name="quick_menu_title">"CAIRNX クイックメニュー"</string>
+    <string name="quick_menu_resume">"▶ 続ける"</string>
+    <string name="quick_menu_virtual_on">"仮想コントローラー: オン"</string>
+    <string name="quick_menu_virtual_off">"仮想コントローラー: オフ"</string>
+    <string name="quick_menu_autohide_on">"物理パッド接続時に自動非表示: オン"</string>
+    <string name="quick_menu_autohide_off">"物理パッド接続時に自動非表示: オフ"</string>
+    <string name="quick_menu_logs">"実行ログを見る"</string>
+    <string name="quick_menu_exit">"ライブラリに戻る"</string>
+    <string name="hud_line_stats">"FPS %1$s  ·  ステップ %2$d"</string>
+    <string name="hud_line_regs">"EIP %1$s  EAX %2$s"</string>
+    <string name="hud_input_prefix">"入力: %1$s"</string>
+    <string name="hud_input_none">"なし"</string>
 </resources>

@@ -674,36 +674,12 @@ public final class MainActivity extends Activity {
     }
 
     private void startRun(LibraryEntry entry) {
-        if (scanInProgress) {
-            Toast.makeText(this, getString(R.string.toast_inspection_busy), Toast.LENGTH_SHORT).show();
-            return;
-        }
-        scanInProgress = true;
-        if (addGameButton != null) {
-            addGameButton.setEnabled(false);
-        }
-        if (scanStatusView != null) {
-            scanStatusView.setText(getString(R.string.run_running, entry.displayTitle()));
-            scanStatusView.setVisibility(View.VISIBLE);
-        }
-        final Uri uri = Uri.parse(entry.uri);
-        final String displayName = entry.displayName;
-        executor.execute(() -> {
-            final String json = runUri(uri, displayName);
-            runOnUiThread(() -> {
-                scanInProgress = false;
-                if (isFinishing() || isDestroyed()) {
-                    return;
-                }
-                if (addGameButton != null) {
-                    addGameButton.setEnabled(true);
-                }
-                if (scanStatusView != null) {
-                    scanStatusView.setVisibility(View.GONE);
-                }
-                showRunResultDialog(entry, json);
-            });
-        });
+        // Phase 3: the run button opens the SurfaceView player with the virtual
+        // controller, physical pad support, and the translucent quick menu.
+        Intent intent = new Intent(this, PlayerActivity.class);
+        intent.putExtra(PlayerActivity.EXTRA_URI, entry.uri);
+        intent.putExtra(PlayerActivity.EXTRA_NAME, entry.displayName);
+        startActivity(intent);
     }
 
     private String runUri(Uri uri, String name) {

@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   게임 파일 추가"</string>
     <string name="supported_types">"XBE 실행 파일   •   XISO 디스크 이미지   •   ISO 디스크 덤프"</string>
     <string name="library_heading">"게임 라이브러리  ·  %1$d"</string>
-    <string name="native_status">"Cairn 네이티브 코어 %1$s 로드됨; 2단계 x86 인터프리터와 HLE 커널 준비 완료."</string>
+    <string name="native_status">"Cairn 네이티브 코어 %1$s 로드됨; 3단계 화면·입력 백엔드·가상 컨트롤러 준비 완료."</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"아직 게임이 없습니다"</string>
@@ -73,7 +73,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: 없음\n"</string>
     <string name="dialog_status_parsed">"파싱됨"</string>
     <string name="dialog_status_failed">"실패"</string>
-    <string name="dialog_phase2_notice">"\n2단계 안내: XBE 로더, x86 인터프리터, 최소 Xbox 커널 HLE가 준비되었습니다. 화면·컨트롤러 입력·오디오는 3단계에서 구현됩니다."</string>
+    <string name="dialog_phase2_notice">"\n3단계 안내: 실행을 누르면 640×480 SurfaceView 플레이어가 열리며 가상 터치 컨트롤러, 물리 USB/블루투스 패드 지원, 반투명 CAIRNX 퀵 메뉴를 사용할 수 있습니다. 상용 게임의 3D 그래픽과 오디오는 다음 단계에서 구현됩니다."</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"선택한 게임 파일"</string>
@@ -90,7 +90,7 @@
     <string name="native_status_cannot_read">"파일을 읽을 수 없음"</string>
 
     <!-- 2단계 실행 로그 콘솔 -->
-    <string name="action_run">"▶ 실행 (2단계 HLE)"</string>
+    <string name="action_run">"▶ 실행"</string>
     <string name="run_console_title">"실행 로그"</string>
     <string name="run_running">"실행 중  %1$s …"</string>
     <string name="run_line_reason">"종료 사유: %1$s\n"</string>
@@ -113,4 +113,19 @@
     <string name="run_reason_breakpoint">"브레이크포인트 (breakpoint)"</string>
     <string name="run_reason_load_error">"로드 실패 (load_error)"</string>
     <string name="run_reason_error">"알 수 없는 오류 (error)"</string>
+
+    <!-- 3단계 플레이어·가상 컨트롤러·퀵 메뉴 -->
+    <string name="quick_menu_open">"빠른 메뉴"</string>
+    <string name="quick_menu_title">"CAIRNX 빠른 메뉴"</string>
+    <string name="quick_menu_resume">"▶ 계속"</string>
+    <string name="quick_menu_virtual_on">"가상 컨트롤러: 켜짐"</string>
+    <string name="quick_menu_virtual_off">"가상 컨트롤러: 꺼짐"</string>
+    <string name="quick_menu_autohide_on">"물리 패드 연결 시 자동 숨김: 켜짐"</string>
+    <string name="quick_menu_autohide_off">"물리 패드 연결 시 자동 숨김: 꺼짐"</string>
+    <string name="quick_menu_logs">"실행 로그 보기"</string>
+    <string name="quick_menu_exit">"라이브러리로 나가기"</string>
+    <string name="hud_line_stats">"FPS %1$s  ·  스텝 %2$d"</string>
+    <string name="hud_line_regs">"EIP %1$s  EAX %2$s"</string>
+    <string name="hud_input_prefix">"입력: %1$s"</string>
+    <string name="hud_input_none">"없음"</string>
 </resources>
