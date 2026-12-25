@@ -667,18 +667,76 @@ bool Nv2a2D::flushToFramebuffer(const GuestMemory& memory, Framebuffer& framebuf
         start + bytes > static_cast<std::uint64_t>(memory.size())) {
         return false;
     }
+    const std::size_t rowBytes = static_cast<std::size_t>(w) * sizeof(std::uint32_t);
+    const std::size_t pixelCount = static_cast<std::size_t>(w) * h;
+    // XRGB8888 leaves the top byte clear; the display pipeline expects opaque
+    // ARGB_8888 pixels, so promote a zero alpha byte to 0xFF.
+    auto promote = [](std::uint32_t pixel) noexcept -> std::uint32_t {
+        return ((pixel >> 24) == 0U) ? (pixel | 0xFF000000U) : pixel;
+    };
+    // Phase-15/16: when the scan-out framebuffer is plain main RAM (the normal
+    // case) read it directly instead of one bounds/alias/MMIO-checked
+    // GuestMemory::read() per row. Phase 16 fuses the alpha promotion into the
+    // copy and, when the scan-out size equals the display framebuffer size
+    // (640x480), writes straight into the display framebuffer instead of
+    // copying into scratch_ and then through presentGuestBuffer()'s loop.
+    const std::byte* source = memory.ramReadPointer(static_cast<std::uint32_t>(start),
+                                                    static_cast<std::size_t>(bytes));
+    const bool alignedSource = source != nullptr &&
+                               ((reinterpret_cast<std::uintptr_t>(source) & 3U) == 0U);
+    if (w == static_cast<std::uint32_t>(framebuffer.width()) &&
+        h == static_cast<std::uint32_t>(framebuffer.height())) {
+        std::uint32_t* const dstBase = framebuffer.data();
+        const std::size_t dstStride = framebuffer.stridePixels();
+        if (alignedSource) {
+            const auto* srcBase = reinterpret_cast<const std::uint32_t*>(source);
+            for (std::uint32_t y = 0; y < h; ++y) {
+                const std::uint32_t* srcRow = srcBase + static_cast<std::size_t>(y) * w;
+                std::uint32_t* dstRow = dstBase + static_cast<std::size_t>(y) * dstStride;
+                for (std::uint32_t x = 0; x < w; ++x) {
+                    dstRow[x] = promote(srcRow[x]);
+                }
+            }
+        } else {
+            try {
+                scratch_.resize(pixelCount);
+            } catch (...) {
+                return false;
+            }
+            if (source != nullptr) {
+                std::memcpy(scratch_.data(), source, static_cast<std::size_t>(bytes));
+            } else {
+                for (std::uint32_t y = 0; y < h; ++y) {
+                    const std::uint32_t rowAddress =
+                        static_cast<std::uint32_t>(start + static_cast<std::uint64_t>(y) * rowBytes);
+                    std::byte* row = reinterpret_cast<std::byte*>(scratch_.data()) +
+                                     static_cast<std::size_t>(y) * rowBytes;
+                    if (!memory.read(rowAddress, std::span<std::byte>(row, rowBytes))) {
+                        return false;
+                    }
+                }
+            }
+            for (std::uint32_t y = 0; y < h; ++y) {
+                const std::uint32_t* srcRow = scratch_.data() + static_cast<std::size_t>(y) * w;
+                std::uint32_t* dstRow = dstBase + static_cast<std::size_t>(y) * dstStride;
+                for (std::uint32_t x = 0; x < w; ++x) {
+                    dstRow[x] = promote(srcRow[x]);
+                }
+            }
+        }
+        framebuffer.setGuestActive(true);
+        if (framebuffer.frameInterpolation()) {
+            framebuffer.blendWithPrevious();
+        }
+        dirty_ = false;
+        ++framesFlushed_;
+        return true;
+    }
     try {
-        scratch_.resize(static_cast<std::size_t>(w) * h);
+        scratch_.resize(pixelCount);
     } catch (...) {
         return false;
     }
-    const std::size_t rowBytes = static_cast<std::size_t>(w) * sizeof(std::uint32_t);
-    // Phase-15: when the scan-out framebuffer is plain main RAM (the normal
-    // case) copy it with one memcpy instead of one bounds/alias/MMIO-checked
-    // GuestMemory::read() per row. Anything else (MMIO / alias / out of RAM)
-    // keeps the per-row checked path.
-    const std::byte* source = memory.ramReadPointer(static_cast<std::uint32_t>(start),
-                                                    static_cast<std::size_t>(bytes));
     if (source != nullptr) {
         std::memcpy(scratch_.data(), source, static_cast<std::size_t>(bytes));
     } else {
@@ -692,12 +750,8 @@ bool Nv2a2D::flushToFramebuffer(const GuestMemory& memory, Framebuffer& framebuf
             }
         }
     }
-    // XRGB8888 leaves the top byte clear; the display pipeline expects opaque
-    // ARGB_8888 pixels, so promote a zero alpha byte to 0xFF.
-    for (std::uint32_t& pixel : scratch_) {
-        if ((pixel >> 24) == 0U) {
-            pixel |= 0xFF000000U;
-        }
+    for (std::size_t i = 0; i < pixelCount; ++i) {
+        scratch_[i] = promote(scratch_[i]);
     }
     framebuffer.presentGuestBuffer(scratch_.data(), w, h);
     dirty_ = false;

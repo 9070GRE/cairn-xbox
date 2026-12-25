@@ -31,6 +31,13 @@ set_target_properties(cairn_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(ANDROID)
     add_library(cairn_android SHARED src/android_jni.cpp)
     target_link_libraries(cairn_android PRIVATE cairn_core android log)
+    # Phase 16: the Android debug variant compiled the native code with the
+    # CMake Debug flags (-O0, no optimisation) while every host benchmark runs
+    # at -O2. The Phase-15 APK's arm64 library showed the unoptimised call
+    # pattern (e.g. a per-pixel memcpy call inside the triangle loop). Force
+    # -O2 for the ARM libraries so the Galaxy A15 runs optimised code.
+    target_compile_options(cairn_core PRIVATE -O2)
+    target_compile_options(cairn_android PRIVATE -O2)
 else()
     add_executable(cairn src/main.cpp)
     target_link_libraries(cairn PRIVATE cairn_core)

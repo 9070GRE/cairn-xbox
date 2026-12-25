@@ -30,6 +30,7 @@ import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -48,6 +49,8 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -81,6 +84,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  * controller touch/draw handlers) catches Throwable and reports it in an
  * on-screen AlertDialog (exception class + message + top stack frames) instead
  * of crashing the app process.
+ *
+ * Phase 16: when the renderer setting is OpenGL ES 3.0 and the device supports
+ * it, the 640x480 frame is presented through the GlesPresenter GPU path (EGL +
+ * GLES 3.0: texture upload, scaling, 4:3 / 16:9 aspect, Nearest / Bilinear /
+ * Sharpen filtering and optional frame interpolation in a GLSL ES 3.00
+ * shader). Vulkan / OpenGL ES 2.0 selection or any EGL/GLES failure falls back
+ * to the original software SurfaceView / Canvas presenter.
  */
 public final class PlayerActivity extends Activity {
     public static final String EXTRA_URI = "org.cairn.xbox.extra.URI";
@@ -711,6 +721,12 @@ public final class PlayerActivity extends Activity {
         int bufferWidth = 0;
         int bufferHeight = 0;
 
+        // Phase 16: OpenGL ES 3.0 GPU presenter state (render thread only).
+        GlesPresenter presenter = null;
+        ByteBuffer gpuFrame = null;
+        boolean gpuFailed = false;
+        int lastRendererMode = -1;
+
         long slotIndex = 0;
         long renderedFrame = 0;
         long fpsWindowStart = SystemClock.elapsedRealtime();
@@ -723,20 +739,52 @@ public final class PlayerActivity extends Activity {
                 final long frameStartNs = System.nanoTime();
 
                 // Resolution/quality settings may change from the dialog at any
-                // time. Reallocate the pixel array and Bitmap only when the
-                // selected output size actually changes.
+                // time. The software presenter allocates its pixel array and
+                // Bitmap lazily only when it actually presents a frame.
                 final int scale = videoScale;
                 final boolean widescreen = videoWidescreen;
                 final int targetW = targetWidth(scale, widescreen);
                 final int targetH = targetHeight(scale);
-                if (pixels == null || bitmap == null || bufferWidth != targetW || bufferHeight != targetH) {
-                    if (bitmap != null) {
-                        bitmap.recycle();
+
+                // Phase 16: presenter selection. Renderer mode 0 (OpenGL ES
+                // 3.0) uses the EGL / GLES 3.0 GPU presenter when the device
+                // supports it; Vulkan (1) and GLES 2.0 (2) keep the software
+                // SurfaceView / Canvas presenter. After an init or draw
+                // failure the GPU path stays off (and the software path is
+                // used) until the user selects a different renderer mode.
+                final int rendererMode = videoRenderer;
+                if (rendererMode != lastRendererMode) {
+                    lastRendererMode = rendererMode;
+                    gpuFailed = false;
+                }
+                final boolean wantGpu = rendererMode == 0 && isGles3Supported() && !gpuFailed;
+                if (!wantGpu && presenter != null) {
+                    presenter.release();
+                    presenter = null;
+                }
+                if (wantGpu && presenter == null) {
+                    try {
+                        final SurfaceView sv = surfaceView;
+                        final Surface surface = sv != null ? sv.getHolder().getSurface() : null;
+                        if (surface != null && surface.isValid()) {
+                            if (gpuFrame == null) {
+                                gpuFrame = ByteBuffer.allocateDirect(GlesPresenter.FRAME_BYTES)
+                                        .order(ByteOrder.nativeOrder());
+                            }
+                            final GlesPresenter candidate = new GlesPresenter();
+                            if (candidate.initialize(surface)) {
+                                presenter = candidate;
+                            } else {
+                                candidate.release();
+                                gpuFailed = true;
+                            }
+                        }
+                    } catch (Throwable error) {
+                        Log.w(TAG, "GLES 3.0 presenter unavailable; using software presenter",
+                                error);
+                        gpuFailed = true;
+                        presenter = null;
                     }
-                    bufferWidth = targetW;
-                    bufferHeight = targetH;
-                    pixels = new int[bufferWidth * bufferHeight];
-                    bitmap = Bitmap.createBitmap(bufferWidth, bufferHeight, Bitmap.Config.ARGB_8888);
                 }
 
                 // Frame skip: Off renders every frame; One skips 1 of every 2
@@ -760,38 +808,74 @@ public final class PlayerActivity extends Activity {
                     final int eip = (int) progress[2];
                     final int eax = (int) progress[3];
 
-                    NativeBridge.nativeRenderFrame(pixels, bufferWidth, bufferHeight, renderedFrame);
-                    bitmap.setPixels(pixels, 0, bufferWidth, 0, 0, bufferWidth, bufferHeight);
-
-                    final SurfaceHolder holder = surfaceView.getHolder();
-                    Canvas canvas = null;
-                    boolean surfaceBroken = false;
-                    try {
-                        canvas = holder.lockCanvas();
-                        if (canvas != null) {
-                            final int viewWidth = canvas.getWidth();
-                            final int viewHeight = canvas.getHeight();
-                            canvas.drawColor(Color.BLACK);
-                            final float aspect = (float) bufferWidth / (float) bufferHeight;
-                            int drawWidth = viewWidth;
-                            int drawHeight = Math.round(viewWidth / aspect);
-                            if (drawHeight > viewHeight) {
-                                drawHeight = viewHeight;
-                                drawWidth = Math.round(viewHeight * aspect);
-                            }
-                            final int left = (viewWidth - drawWidth) / 2;
-                            final int top = (viewHeight - drawHeight) / 2;
-                            dstRect.set(left, top, left + drawWidth, top + drawHeight);
-                            canvas.drawBitmap(bitmap, null, dstRect, null);
+                    // Phase 16: GPU presenter path (OpenGL ES 3.0). The native
+                    // side fills the raw 640x480 frame into a direct ByteBuffer;
+                    // the GLSL ES 3.00 shader does scaling, aspect ratio,
+                    // Nearest/Bilinear/Sharpen filtering and optional frame
+                    // interpolation on the GPU. On failure the presenter is
+                    // released and this frame is presented by the software
+                    // Canvas path below instead.
+                    boolean presented = false;
+                    if (presenter != null) {
+                        final int srcStatus = NativeBridge.nativeRenderSourceFrame(gpuFrame,
+                                GlesPresenter.SRC_WIDTH, GlesPresenter.SRC_HEIGHT, renderedFrame);
+                        if (srcStatus >= 0 && presenter.drawFrame(gpuFrame, videoFilter,
+                                videoFrameInterp, widescreen)) {
+                            presented = true;
+                        } else {
+                            Log.w(TAG, "GLES 3.0 presenter draw failed; falling back to software");
+                            presenter.release();
+                            presenter = null;
+                            gpuFailed = true;
                         }
-                    } catch (RuntimeException e) {
-                        surfaceBroken = true;
-                    } finally {
-                        if (canvas != null) {
-                            try {
-                                holder.unlockCanvasAndPost(canvas);
-                            } catch (RuntimeException ignored) {
-                                surfaceBroken = true;
+                    }
+
+                    boolean surfaceBroken = false;
+                    if (!presented) {
+                        if (pixels == null || bitmap == null ||
+                                bufferWidth != targetW || bufferHeight != targetH) {
+                            if (bitmap != null) {
+                                bitmap.recycle();
+                            }
+                            bufferWidth = targetW;
+                            bufferHeight = targetH;
+                            pixels = new int[bufferWidth * bufferHeight];
+                            bitmap = Bitmap.createBitmap(bufferWidth, bufferHeight,
+                                    Bitmap.Config.ARGB_8888);
+                        }
+
+                        NativeBridge.nativeRenderFrame(pixels, bufferWidth, bufferHeight, renderedFrame);
+                        bitmap.setPixels(pixels, 0, bufferWidth, 0, 0, bufferWidth, bufferHeight);
+
+                        final SurfaceHolder holder = surfaceView.getHolder();
+                        Canvas canvas = null;
+                        try {
+                            canvas = holder.lockCanvas();
+                            if (canvas != null) {
+                                final int viewWidth = canvas.getWidth();
+                                final int viewHeight = canvas.getHeight();
+                                canvas.drawColor(Color.BLACK);
+                                final float aspect = (float) bufferWidth / (float) bufferHeight;
+                                int drawWidth = viewWidth;
+                                int drawHeight = Math.round(viewWidth / aspect);
+                                if (drawHeight > viewHeight) {
+                                    drawHeight = viewHeight;
+                                    drawWidth = Math.round(viewHeight * aspect);
+                                }
+                                final int left = (viewWidth - drawWidth) / 2;
+                                final int top = (viewHeight - drawHeight) / 2;
+                                dstRect.set(left, top, left + drawWidth, top + drawHeight);
+                                canvas.drawBitmap(bitmap, null, dstRect, null);
+                            }
+                        } catch (RuntimeException e) {
+                            surfaceBroken = true;
+                        } finally {
+                            if (canvas != null) {
+                                try {
+                                    holder.unlockCanvasAndPost(canvas);
+                                } catch (RuntimeException ignored) {
+                                    surfaceBroken = true;
+                                }
                             }
                         }
                     }
@@ -859,6 +943,12 @@ public final class PlayerActivity extends Activity {
                 }
             }
         } finally {
+            // Release the EGL surface / context on the thread that owns it
+            // before the render loop exits (surfaceDestroyed / onPause).
+            if (presenter != null) {
+                presenter.release();
+                presenter = null;
+            }
             if (bitmap != null) {
                 try {
                     bitmap.recycle();

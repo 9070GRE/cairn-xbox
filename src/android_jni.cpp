@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -846,6 +847,82 @@ Java_org_cairn_xbox_NativeBridge_nativeRenderFrame(JNIEnv* env,
     } catch (const std::exception&) {
         // Never let a C++ exception cross the JNI boundary.
     } catch (...) {
+    }
+}
+
+// Phase 16: pulls the raw 640x480 source frame (guest framebuffer when active,
+// otherwise the live status screen) into a caller-owned direct ByteBuffer
+// (ARGB_8888 words, native byte order) for the OpenGL ES 3.0 GPU presenter.
+// No scaling, filtering or frame interpolation is done here: the GPU presenter
+// applies the selected filter, aspect ratio and optional interpolation in its
+// GLSL ES 3.00 shader. Returns 1 when the frame is the guest framebuffer, 0
+// for the status screen, or -1 on invalid arguments / failure.
+extern "C" JNIEXPORT jint JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeRenderSourceFrame(JNIEnv* env,
+                                                         jclass /* clazz */,
+                                                         jobject outRgba,
+                                                         jint width,
+                                                         jint height,
+                                                         jlong frameIndex) {
+    try {
+        if (outRgba == nullptr || width != cairn::kFramebufferWidth ||
+            height != cairn::kFramebufferHeight) {
+            return -1;
+        }
+        const jlong needed = static_cast<jlong>(width) * static_cast<jlong>(height) * 4LL;
+        void* raw = env->GetDirectBufferAddress(outRgba);
+        const jlong capacity = env->GetDirectBufferCapacity(outRgba);
+        if (raw == nullptr || capacity < needed) {
+            return -1;
+        }
+        std::uint32_t* dst = static_cast<std::uint32_t*>(raw);
+        int guestActive = 0;
+        {
+            // Lock order matches nativeRenderFrame: g_sessionMutex ->
+            // g_framebufferMutex -> g_runMetaMutex.
+            std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+            std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
+            const cairn::VideoSettings settings = g_videoSettings;
+            // The GPU presenter performs frame interpolation in its shader, so
+            // keep the CPU framebuffers' own blending off while pulling.
+            g_guestFramebuffer.setFrameInterpolation(false);
+            g_statusFramebuffer.setFrameInterpolation(false);
+            if (g_session) {
+                (void)g_session->syncFramebuffer();
+            }
+            const cairn::Framebuffer* source = &g_statusFramebuffer;
+            if (g_guestFramebuffer.guestActive()) {
+                source = &g_guestFramebuffer;
+                guestActive = 1;
+            } else {
+                cairn::StatusFrameInfo info;
+                info.running = g_runProgress.running.load();
+                info.steps = g_runProgress.steps.load();
+                info.eip = g_runProgress.eip.load();
+                info.eax = g_runProgress.eax.load();
+                info.frameIndex = frameIndex >= 0 ? static_cast<std::uint64_t>(frameIndex) : 0ULL;
+                info.video = settings;
+                {
+                    std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+                    info.title = g_lastTitle;
+                    info.exitReason = g_lastExitReason;
+                    info.kernelCalls = g_lastKernelCalls;
+                }
+                cairn::renderStatusFrame(g_statusFramebuffer, info, g_inputState.getState());
+            }
+            const std::size_t srcStride = source->stridePixels();
+            for (int y = 0; y < height; ++y) {
+                std::memcpy(dst + static_cast<std::size_t>(y) * static_cast<std::size_t>(width),
+                            source->data() + static_cast<std::size_t>(y) * srcStride,
+                            static_cast<std::size_t>(width) * sizeof(std::uint32_t));
+            }
+            // Restore the software path's CPU interpolation setting.
+            g_guestFramebuffer.setFrameInterpolation(settings.frameInterp);
+            g_statusFramebuffer.setFrameInterpolation(settings.frameInterp);
+        }
+        return guestActive;
+    } catch (...) {
+        return -1;
     }
 }
 

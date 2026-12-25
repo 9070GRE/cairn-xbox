@@ -11370,6 +11370,361 @@ void testPhase15RegisterCombiners() {
     CHECK(!pgraph.registerCombinerIsDiffusePassthrough());
 }
 
+// ---------------------------------------------------------------------------
+// Phase 16: true Early-Z, cached combiner classification, aligned guest
+// stores and the streamlined present/filter fast paths.
+// ---------------------------------------------------------------------------
+void testPhase16EarlyZAndPresenter() {
+    GuestMemory memory(kGuestRamSize);
+    Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+
+    auto ftb = [](float v) {
+        if (!(v == v)) v = 0.0F;
+        if (v < 0.0F) v = 0.0F;
+        if (v > 1.0F) v = 1.0F;
+        return static_cast<std::uint32_t>(v * 255.0F + 0.5F);
+    };
+    auto setPassthroughCombiner = [&pgraph, &memory]() {
+        pgraph.processMethod(kNv097SetCombinerControl, 1U, memory);
+        pgraph.processMethod(kNv097SetCombinerColorIcw, 0x10101010U, memory);
+        pgraph.processMethod(kNv097SetCombinerSpecularFogCw0, 0x00000004U, memory);
+        pgraph.processMethod(kNv097SetCombinerSpecularFogCw1, 0x00001400U, memory);
+    };
+    auto makeTri = [](int ox, int oy, float z, float r, float g, float b) {
+        PgraphVertex a;
+        PgraphVertex bb;
+        PgraphVertex c;
+        a.x = ox + 10.0F; a.y = oy + 10.0F;
+        bb.x = ox + 110.0F; bb.y = oy + 10.0F;
+        c.x = ox + 10.0F; c.y = oy + 110.0F;
+        a.z = bb.z = c.z = z;
+        a.r = bb.r = c.r = r;
+        a.g = bb.g = c.g = g;
+        a.b = bb.b = c.b = b;
+        a.a = bb.a = c.a = 1.0F;
+        return std::array<PgraphVertex, 3>{a, bb, c};
+    };
+    auto guestRead = [&memory](std::uint32_t address) {
+        std::array<std::byte, 4> raw{};
+        CHECK(memory.read(address, std::span<std::byte>(raw.data(), raw.size())));
+        return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[0])) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[1])) << 8) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[2])) << 16) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[3])) << 24);
+    };
+
+    // --- 1) Cached combiner classification -----------------------------
+    const std::uint64_t rebuilds0 = pgraph.combinerCacheRebuilds();
+    CHECK(!pgraph.registerCombinerEnabled());
+    CHECK(!pgraph.registerCombinerIsDiffusePassthrough());
+    CHECK(pgraph.combinerCacheRebuilds() == rebuilds0 + 1U);  // one shared rebuild
+    setPassthroughCombiner();
+    CHECK(pgraph.registerCombinerEnabled());
+    CHECK(pgraph.registerCombinerIsDiffusePassthrough());
+    const std::uint64_t rebuilds1 = pgraph.combinerCacheRebuilds();
+    CHECK(rebuilds1 == rebuilds0 + 2U);
+    for (int i = 0; i < 64; ++i) {
+        CHECK(pgraph.registerCombinerEnabled());
+        CHECK(pgraph.registerCombinerIsDiffusePassthrough());
+    }
+    CHECK(pgraph.combinerCacheRebuilds() == rebuilds1);  // no per-triangle re-scan
+    // A general stage writing V0 invalidates the cached passthrough result.
+    pgraph.processMethod(kNv097SetCombinerColorOcw, 0x00000040U, memory);  // AB_DST = V0
+    CHECK(!pgraph.registerCombinerIsDiffusePassthrough());
+    CHECK(pgraph.combinerCacheRebuilds() == rebuilds1 + 1U);
+    pgraph.processMethod(kNv097SetCombinerColorOcw, 0x00000000U, memory);  // discard
+    CHECK(pgraph.registerCombinerIsDiffusePassthrough());
+    // With 0 stages the V0-writing stage is not executed -> passthrough again.
+    pgraph.processMethod(kNv097SetCombinerColorOcw, 0x00000040U, memory);
+    CHECK(!pgraph.registerCombinerIsDiffusePassthrough());
+    pgraph.processMethod(kNv097SetCombinerControl, 0U, memory);
+    CHECK(pgraph.registerCombinerEnabled());
+    CHECK(pgraph.registerCombinerIsDiffusePassthrough());
+    pgraph.reset();
+    CHECK(!pgraph.registerCombinerEnabled());
+    CHECK(!pgraph.registerCombinerIsDiffusePassthrough());
+
+    // --- 2) True Early-Z with the diffuse-passthrough combiner ---------
+    pgraph.reset();
+    setPassthroughCombiner();
+    pgraph.processMethod(kNv097SetDepthTestEnable, 1U, memory);
+    pgraph.processMethod(kNv097SetDepthFunc, 0x0203U, memory);  // LEQUAL
+    pgraph.processMethod(kNv097SetDepthMask, 1U, memory);
+    {
+        const auto nearTri = makeTri(0, 0, 0.25F, 1.0F, 0.0F, 0.0F);
+        const auto farTri = makeTri(0, 0, 0.75F, 0.0F, 1.0F, 0.0F);
+        const auto blueTri = makeTri(0, 0, 0.10F, 0.0F, 0.0F, 1.0F);
+        pgraph.drawTriangle(nearTri[0], nearTri[1], nearTri[2], nullptr);
+        const std::uint64_t shadedAfterNear = pgraph.stats().shadedPixels;
+        CHECK(shadedAfterNear > 4000U);
+        CHECK(pgraph.colorPixel(20U, 20U) == (0xFF000000U | (ftb(1.0F) << 16)));
+        CHECK(std::fabs(pgraph.depthPixel(20U, 20U) - 0.25F) < 1e-5F);
+        // Far triangle fails LEQUAL: no colour, depth or shading work.
+        pgraph.drawTriangle(farTri[0], farTri[1], farTri[2], nullptr);
+        CHECK(pgraph.stats().shadedPixels == shadedAfterNear);
+        CHECK(pgraph.colorPixel(20U, 20U) == (0xFF000000U | (ftb(1.0F) << 16)));
+        CHECK(std::fabs(pgraph.depthPixel(20U, 20U) - 0.25F) < 1e-5F);
+        // GREATER: the far triangle passes and overwrites colour + depth.
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0204U, memory);  // GREATER
+        pgraph.drawTriangle(farTri[0], farTri[1], farTri[2], nullptr);
+        const std::uint64_t shadedAfterFar = pgraph.stats().shadedPixels;
+        CHECK(shadedAfterFar > shadedAfterNear);
+        CHECK(pgraph.colorPixel(20U, 20U) == (0xFF000000U | (ftb(1.0F) << 8)));
+        CHECK(std::fabs(pgraph.depthPixel(20U, 20U) - 0.75F) < 1e-5F);
+        // Nearer triangles fail GREATER: nothing changes.
+        pgraph.drawTriangle(nearTri[0], nearTri[1], nearTri[2], nullptr);
+        pgraph.drawTriangle(blueTri[0], blueTri[1], blueTri[2], nullptr);
+        CHECK(pgraph.stats().shadedPixels == shadedAfterFar);
+        CHECK(pgraph.colorPixel(20U, 20U) == (0xFF000000U | (ftb(1.0F) << 8)));
+        CHECK(std::fabs(pgraph.depthPixel(20U, 20U) - 0.75F) < 1e-5F);
+        // depthMask OFF + ALWAYS: colour updates, depth stays 0.75.
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0207U, memory);  // ALWAYS
+        pgraph.processMethod(kNv097SetDepthMask, 0U, memory);
+        pgraph.drawTriangle(blueTri[0], blueTri[1], blueTri[2], nullptr);
+        CHECK(pgraph.stats().shadedPixels > shadedAfterFar);
+        CHECK(pgraph.colorPixel(20U, 20U) == (0xFF000000U | ftb(1.0F)));
+        CHECK(std::fabs(pgraph.depthPixel(20U, 20U) - 0.75F) < 1e-5F);
+    }
+    // Depth test disabled: depth is never read or written even with depthMask ON.
+    pgraph.reset();
+    setPassthroughCombiner();
+    pgraph.processMethod(kNv097SetDepthMask, 1U, memory);
+    {
+        const auto tri = makeTri(0, 0, 0.10F, 0.0F, 0.0F, 1.0F);
+        pgraph.drawTriangle(tri[0], tri[1], tri[2], nullptr);
+        CHECK(pgraph.colorPixel(20U, 20U) == (0xFF000000U | ftb(1.0F)));
+        CHECK(pgraph.depthPixel(20U, 20U) == 1.0F);
+    }
+
+    // --- 3) Early-Z also guards the generic register-combiner path -----
+    pgraph.reset();
+    {
+        auto inp = [](std::uint32_t reg, bool alphaChan, std::uint32_t mapping = 0U) {
+            return reg | (alphaChan ? 0x10U : 0x00U) | mapping;
+        };
+        auto icw = [](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
+            return (a << 24) | (b << 16) | (c << 8) | d;
+        };
+        auto ocw = [](std::uint32_t cdDst, std::uint32_t abDst, std::uint32_t sumDst, std::uint32_t flags) {
+            return cdDst | (abDst << 4) | (sumDst << 8) | (flags << 12);
+        };
+        pgraph.processMethod(kNv097SetCombinerControl, 1U, memory);
+        pgraph.processMethod(kNv097SetCombinerFactor0, 0xFF80C0FFU, memory);
+        pgraph.processMethod(kNv097SetCombinerColorIcw,
+                             icw(inp(0x04U, false), inp(0x01U, false), inp(0x00U, false),
+                                 inp(0x00U, false)),
+                             memory);
+        pgraph.processMethod(kNv097SetCombinerColorOcw, ocw(0, 0, 0x0CU, 0), memory);  // R0
+        pgraph.processMethod(kNv097SetCombinerSpecularFogCw0, icw(0, 0, 0, inp(0x0CU, false)),
+                             memory);
+        pgraph.processMethod(kNv097SetCombinerSpecularFogCw1,
+                             icw(0, 0, inp(0x00U, false, 0x20U), 0), memory);
+        CHECK(pgraph.registerCombinerEnabled());
+        CHECK(!pgraph.registerCombinerIsDiffusePassthrough());
+        pgraph.processMethod(kNv097SetDepthTestEnable, 1U, memory);
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0203U, memory);  // LEQUAL
+        pgraph.processMethod(kNv097SetDepthMask, 1U, memory);
+        const auto nearTri = makeTri(0, 0, 0.3F, 0.5F, 0.5F, 0.5F);
+        const auto farTri = makeTri(0, 0, 0.8F, 0.9F, 0.1F, 0.1F);
+        pgraph.drawTriangle(nearTri[0], nearTri[1], nearTri[2], nullptr);
+        const std::uint64_t shadedNear = pgraph.stats().shadedPixels;
+        CHECK(shadedNear > 4000U);
+        const std::uint32_t exp = 0xFF000000U |
+            (ftb(0.5F * (0x80 / 255.0F)) << 16) |
+            (ftb(0.5F * (0xC0 / 255.0F)) << 8) |
+            ftb(0.5F * (0xFF / 255.0F));
+        CHECK(pgraph.colorPixel(20U, 20U) == exp);
+        pgraph.drawTriangle(farTri[0], farTri[1], farTri[2], nullptr);
+        CHECK(pgraph.stats().shadedPixels == shadedNear);  // rejected before combiner
+        CHECK(pgraph.colorPixel(20U, 20U) == exp);
+    }
+
+    // --- 4) Guest colour-surface stores: aligned rows and unaligned rows --
+    pgraph.reset();
+    pgraph.processMethod(kNv097SetSurfaceFormat, 0x00000128U, memory);  // A8R8G8B8|Z24S8|PITCH
+    pgraph.processMethod(kNv097SetSurfacePitch, 2560U | (2560U << 16), memory);
+    pgraph.setColorDmaContext(0x000110D0U, 0x00204003U);
+    setPassthroughCombiner();
+    {
+        const auto tri = makeTri(0, 0, 0.5F, 1.0F, 0.5F, 0.25F);
+        pgraph.drawTriangle(tri[0], tri[1], tri[2], nullptr);
+        CHECK(pgraph.guestSurfaceActive());
+        const std::uint32_t expected =
+            0xFF000000U | (ftb(1.0F) << 16) | (ftb(0.5F) << 8) | ftb(0.25F);
+        CHECK(guestRead(0x00204000U + 20U * 2560U + 20U * 4U) == expected);
+        CHECK(guestRead(0x00204000U + 60U * 2560U + 30U * 4U) == expected);
+    }
+    // Unaligned pitch (2562 bytes): odd rows are 2 mod 4 -> memcpy fallback.
+    pgraph.processMethod(kNv097SetSurfacePitch, 2562U | (2562U << 16), memory);
+    {
+        const auto tri = makeTri(0, 0, 0.5F, 0.0F, 1.0F, 0.0F);
+        pgraph.drawTriangle(tri[0], tri[1], tri[2], nullptr);
+        const std::uint32_t expected = 0xFF000000U | (ftb(1.0F) << 8);
+        CHECK(guestRead(0x00204000U + 61U * 2562U + 20U * 4U) == expected);
+        CHECK(guestRead(0x00204000U + 60U * 2562U + 20U * 4U) == expected);
+    }
+    pgraph.reset();
+
+    // --- 5) Present / filter fast paths match the reference formulas -----
+    {
+        Framebuffer fb(640, 480);
+        for (int y = 0; y < 480; ++y) {
+            for (int x = 0; x < 640; ++x) {
+                fb.setPixel(x, y, 0xFF000000U |
+                                    (static_cast<std::uint32_t>(x * 31 + y * 17) & 0x00FFFFFFU));
+            }
+        }
+        // presentGuestBuffer 1:1 copy (fast path) keeps every pixel.
+        std::vector<std::uint32_t> src(640U * 480U);
+        for (int i = 0; i < 640 * 480; ++i) {
+            src[static_cast<std::size_t>(i)] =
+                0xFF000000U | (static_cast<std::uint32_t>(i * 2654435761U) & 0x00FFFFFFU);
+        }
+        Framebuffer fbGuest(640, 480);
+        fbGuest.presentGuestBuffer(src.data(), 640, 480);
+        CHECK(fbGuest.guestActive());
+        bool same = true;
+        for (int i = 0; i < 640 * 480; ++i) {
+            if (fbGuest.data()[i] != src[static_cast<std::size_t>(i)]) {
+                same = false;
+                break;
+            }
+        }
+        CHECK(same);
+        // Scaled presentGuestBuffer (320x240 -> 640x480) matches the reference.
+        std::vector<std::uint32_t> small(320U * 240U);
+        for (int i = 0; i < 320 * 240; ++i) {
+            small[static_cast<std::size_t>(i)] =
+                0xFF000000U | static_cast<std::uint32_t>(i & 0xFFFFFF);
+        }
+        Framebuffer fbSmall(640, 480);
+        fbSmall.presentGuestBuffer(small.data(), 320, 240);
+        bool scaledOk = true;
+        for (int y = 0; y < 480 && scaledOk; ++y) {
+            const std::uint32_t sy =
+                static_cast<std::uint32_t>((static_cast<std::uint64_t>(y) * 240U) / 480U);
+            for (int x = 0; x < 640; ++x) {
+                const std::uint32_t sx =
+                    static_cast<std::uint32_t>((static_cast<std::uint64_t>(x) * 320U) / 640U);
+                if (fbSmall.getPixel(x, y) != small[static_cast<std::size_t>(sy) * 320U + sx]) {
+                    scaledOk = false;
+                    break;
+                }
+            }
+        }
+        CHECK(scaledOk);
+        // copyScaledTo 1:1 (fast path) and scaled (precomputed column table).
+        std::vector<std::uint32_t> out(640U * 480U);
+        fb.copyScaledTo(out.data(), 640, 480);
+        same = true;
+        for (int i = 0; i < 640 * 480; ++i) {
+            if (out[static_cast<std::size_t>(i)] != fb.getPixel(i % 640, i / 640)) {
+                same = false;
+                break;
+            }
+        }
+        CHECK(same);
+        std::vector<std::uint32_t> wide(854U * 480U);
+        fb.copyScaledTo(wide.data(), 854, 480);
+        bool wideOk = true;
+        for (int y = 0; y < 480 && wideOk; ++y) {
+            for (int x = 0; x < 854; ++x) {
+                const int sx = static_cast<int>((static_cast<long long>(x) * 640) / 854);
+                if (wide[static_cast<std::size_t>(y) * 854U + static_cast<std::size_t>(x)] !=
+                    fb.getPixel(sx, y)) {
+                    wideOk = false;
+                    break;
+                }
+            }
+        }
+        CHECK(wideOk);
+        // Bilinear (precomputed column table) matches the reference formula.
+        auto lerpRef = [](std::uint32_t a, std::uint32_t b, int weight) {
+            const std::uint32_t w = static_cast<std::uint32_t>(std::clamp(weight, 0, 256));
+            const std::uint32_t inv = 256U - w;
+            const std::uint32_t lowA = a & 0x00FF00FFU;
+            const std::uint32_t highA = (a >> 8) & 0x00FF00FFU;
+            const std::uint32_t lowB = b & 0x00FF00FFU;
+            const std::uint32_t highB = (b >> 8) & 0x00FF00FFU;
+            const std::uint32_t low =
+                ((lowA * inv + lowB * w + 0x00800080U) >> 8) & 0x00FF00FFU;
+            const std::uint32_t high =
+                ((highA * inv + highB * w + 0x00800080U) >> 8) & 0x00FF00FFU;
+            return low | (high << 8);
+        };
+        std::vector<std::uint32_t> bil(854U * 480U);
+        fb.copyScaledToFiltered(bil.data(), 854, 480, FilterMode::Bilinear);
+        bool bilOk = true;
+        for (int y = 0; y < 480 && bilOk; ++y) {
+            long long srcYf = (static_cast<long long>(2 * y + 1) * 480 * 128) / 480 - 128;
+            if (srcYf < 0) srcYf = 0;
+            const long long maxYf = static_cast<long long>(480 - 1) * 256;
+            if (srcYf > maxYf) srcYf = maxYf;
+            const int y0 = static_cast<int>(srcYf >> 8);
+            const int fy = static_cast<int>(srcYf & 0xFF);
+            const int y1 = std::min(y0 + 1, 480 - 1);
+            for (int x = 0; x < 854; ++x) {
+                long long srcXf = (static_cast<long long>(2 * x + 1) * 640 * 128) / 854 - 128;
+                if (srcXf < 0) srcXf = 0;
+                const long long maxXf = static_cast<long long>(640 - 1) * 256;
+                if (srcXf > maxXf) srcXf = maxXf;
+                const int x0 = static_cast<int>(srcXf >> 8);
+                const int fx = static_cast<int>(srcXf & 0xFF);
+                const int x1 = std::min(x0 + 1, 640 - 1);
+                const std::uint32_t top = lerpRef(fb.getPixel(x0, y0), fb.getPixel(x1, y0), fx);
+                const std::uint32_t bottom = lerpRef(fb.getPixel(x0, y1), fb.getPixel(x1, y1), fx);
+                if (bil[static_cast<std::size_t>(y) * 854U + static_cast<std::size_t>(x)] !=
+                    lerpRef(top, bottom, fy)) {
+                    bilOk = false;
+                    break;
+                }
+            }
+        }
+        CHECK(bilOk);
+        // Sharpen still runs after the bilinear base pass (opaque output).
+        std::vector<std::uint32_t> sharp(854U * 480U);
+        fb.copyScaledToFiltered(sharp.data(), 854, 480, FilterMode::Sharpen);
+        bool sharpOpaque = true;
+        bool sharpDiffers = false;
+        for (std::size_t i = 0; i < sharp.size(); ++i) {
+            if ((sharp[i] >> 24) != 0xFFU) sharpOpaque = false;
+            if (sharp[i] != bil[i]) sharpDiffers = true;
+        }
+        CHECK(sharpOpaque);
+        CHECK(sharpDiffers);
+    }
+
+    // --- 6) flushToFramebuffer direct path (alpha promotion in place) ----
+    {
+        GuestMemory fmem(kGuestRamSize);
+        Nv2a2D nv2a(static_cast<std::size_t>(kGuestRamSize));
+        fmem.attachNv2a(&nv2a);
+        Framebuffer fbuf(640, 480);
+        constexpr std::uint32_t kOff = 0x00800000U;
+        CHECK(putGuest32(fmem, kOff + 0U, 0x00123456U));
+        CHECK(putGuest32(fmem, kOff + 4U, 0x80ABCDEFU));
+        CHECK(putGuest32(fmem, kOff + (640U * 479U + 639U) * 4U, 0x00010203U));
+        CHECK(putGuest32(fmem, kNv2aRegPcrtcStart, kOff));
+        CHECK(nv2a.flushToFramebuffer(fmem, fbuf));
+        CHECK(fbuf.guestActive());
+        CHECK(fbuf.getPixel(0, 0) == 0xFF123456U);
+        CHECK(fbuf.getPixel(1, 0) == 0x80ABCDEFU);
+        CHECK(fbuf.getPixel(639, 479) == 0xFF010203U);
+        // Frame interpolation blends 50:50 with the previous frame in place.
+        // (The first blended flush only records the previous frame.)
+        fbuf.setFrameInterpolation(true);
+        CHECK(putGuest32(fmem, kOff + 0U, 0x00224466U));
+        CHECK(nv2a.flushToFramebuffer(fmem, fbuf));
+        CHECK(fbuf.getPixel(0, 0) == 0xFF224466U);
+        CHECK(putGuest32(fmem, kOff + 0U, 0x00336699U));
+        CHECK(nv2a.flushToFramebuffer(fmem, fbuf));
+        const std::uint32_t a = 0xFF224466U;
+        const std::uint32_t b = 0xFF336699U;
+        CHECK(fbuf.getPixel(0, 0) == ((((a ^ b) & 0xFEFEFEFEU) >> 1) + (a & b)));
+        fbuf.setFrameInterpolation(false);
+    }
+}
+
 int main() {
     testReaderBasics();
     testXbeRetail();
@@ -11440,6 +11795,7 @@ int main() {
     testPhase15LogThrottleAndRing();
     testPhase15SessionLogBuffer();
     testPhase15RegisterCombiners();
+    testPhase16EarlyZAndPresenter();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

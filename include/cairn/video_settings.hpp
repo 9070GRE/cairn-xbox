@@ -17,10 +17,13 @@ enum class ResolutionScale : int {
     FullHd = 3,
 };
 
-// Renderer backend preference. Note: the current output path is still the
-// 32-bit software framebuffer; the NV2A hardware shader pipeline that would
-// consume this choice is not implemented yet. The option is stored and shown
-// honestly so GLES 3.0 / Vulkan / GLES 2.0 fallback can be wired in later.
+// Renderer backend preference. Phase 16: selecting Gles3 enables the real
+// OpenGL ES 3.0 GPU presenter on Android (GlesPresenter: texture upload,
+// scaling, 4:3/16:9 aspect, Nearest/Bilinear/Sharpen filtering and optional
+// frame interpolation in a GLSL ES 3.00 shader). Vulkan and Gles2Fallback keep
+// the software SurfaceView/Canvas presenter, as does any device where EGL /
+// GLES 3.0 initialisation fails. CPU emulation and the NV2A PGRAPH software
+// rasteriser still run on the CPU in every mode.
 enum class RendererBackend : int {
     Gles3 = 0,
     Vulkan = 1,

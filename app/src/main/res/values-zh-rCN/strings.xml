@@ -146,7 +146,7 @@
     <string name="video_renderer_gles2">"OpenGL ES 2.0（旧版回退）"</string>
     <string name="video_renderer_supported">"支持"</string>
     <string name="video_renderer_unsupported">"不支持"</string>
-    <string name="video_renderer_notice">"※ 目前使用 640×480 软件帧缓冲与第七阶段 NV2A PGRAPH 软件光栅化器（推送缓冲 + 基础三角形/纹理）输出，NV2A 硬件着色器管线将在后续接入。"</string>
+    <string name="video_renderer_notice">"※ 选择 OpenGL ES 3.0 时，640×480 帧由 OpenGL ES 3.0 GPU 呈现器输出（纹理上传、缩放、4:3/16:9 比例、Nearest/Bilinear/Sharpen 滤镜和帧插值在 GLSL ES 3.00 着色器中完成）。x86 CPU 模拟与 NV2A PGRAPH 光栅化器仍由 CPU 执行。选择 Vulkan / OpenGL ES 2.0 时使用软件 Canvas 呈现器；若 EGL/GLES 3.0 初始化失败会自动回退到软件呈现器。"</string>
     <string name="video_frameskip_label">"跳帧：%1$s"</string>
     <string name="video_frameskip_off">"OFF"</string>
     <string name="video_frameskip_auto">"自动"</string>

@@ -1,6 +1,7 @@
 #include "cairn/display.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -403,16 +404,43 @@ void Framebuffer::copyScaledTo(std::uint32_t* dst, int dstWidth, int dstHeight) 
     if (dst == nullptr || dstWidth <= 0 || dstHeight <= 0 || width_ <= 0 || height_ <= 0) {
         return;
     }
+    if (dstWidth == width_ && dstHeight == height_) {
+        // Phase 16: 1:1 output (e.g. 640x480 "1x 480p 4:3"): the integer
+        // mapping (x * width) / dstWidth is the identity, so one row copy per
+        // row replaces the per-pixel divisions.
+        for (int y = 0; y < dstHeight; ++y) {
+            std::memcpy(dst + static_cast<std::size_t>(y) * static_cast<std::size_t>(dstWidth),
+                        pixels_.data() + static_cast<std::size_t>(y) * stride_,
+                        static_cast<std::size_t>(width_) * sizeof(std::uint32_t));
+        }
+        return;
+    }
+    // Phase 16: precompute the source column per destination column once per
+    // call instead of a 64-bit division per pixel (exact same integer mapping).
+    std::array<std::uint32_t, kMaxOutputWidth> srcXTable{};
+    const bool useTable = dstWidth <= kMaxOutputWidth;
+    if (useTable) {
+        for (int x = 0; x < dstWidth; ++x) {
+            srcXTable[static_cast<std::size_t>(x)] = static_cast<std::uint32_t>(
+                (static_cast<long long>(x) * width_) / dstWidth);
+        }
+    }
     for (int y = 0; y < dstHeight; ++y) {
         const int srcY = static_cast<int>(
             (static_cast<long long>(y) * height_) / dstHeight);
         const std::uint32_t* sourceRow =
             pixels_.data() + static_cast<std::size_t>(srcY) * stride_;
         std::uint32_t* destRow = dst + static_cast<std::size_t>(y) * dstWidth;
-        for (int x = 0; x < dstWidth; ++x) {
-            const int srcX = static_cast<int>(
-                (static_cast<long long>(x) * width_) / dstWidth);
-            destRow[x] = sourceRow[srcX];
+        if (useTable) {
+            for (int x = 0; x < dstWidth; ++x) {
+                destRow[x] = sourceRow[srcXTable[static_cast<std::size_t>(x)]];
+            }
+        } else {
+            for (int x = 0; x < dstWidth; ++x) {
+                const int srcX = static_cast<int>(
+                    (static_cast<long long>(x) * width_) / dstWidth);
+                destRow[x] = sourceRow[srcX];
+            }
         }
     }
 }
@@ -423,17 +451,45 @@ void Framebuffer::presentGuestBuffer(const std::uint32_t* pixels, std::uint32_t 
         return;
     }
     guestActive_ = true;
-    for (int y = 0; y < height_; ++y) {
-        const std::uint32_t srcY = static_cast<std::uint32_t>(
-            (static_cast<std::uint64_t>(y) * static_cast<std::uint64_t>(h)) /
-            static_cast<std::uint64_t>(height_));
-        const std::uint32_t* sourceRow = pixels + static_cast<std::size_t>(srcY) * w;
-        std::uint32_t* destRow = pixels_.data() + static_cast<std::size_t>(y) * stride_;
-        for (int x = 0; x < width_; ++x) {
-            const std::uint32_t srcX = static_cast<std::uint32_t>(
-                (static_cast<std::uint64_t>(x) * static_cast<std::uint64_t>(w)) /
-                static_cast<std::uint64_t>(width_));
-            destRow[x] = sourceRow[srcX];
+    if (static_cast<int>(w) == width_ && static_cast<int>(h) == height_) {
+        // Phase 16: 640x480 guest frame -> 640x480 framebuffer is an identity
+        // map; copy each row instead of dividing per pixel (the old loop ran
+        // two 64-bit divisions for every one of the 307,200 pixels).
+        for (int y = 0; y < height_; ++y) {
+            std::memcpy(pixels_.data() + static_cast<std::size_t>(y) * stride_,
+                        pixels + static_cast<std::size_t>(y) * w,
+                        static_cast<std::size_t>(width_) * sizeof(std::uint32_t));
+        }
+    } else {
+        // Phase 16: precompute the source column table once (same integer
+        // formula as before: srcX = x * w / width_).
+        std::array<std::uint32_t, kMaxOutputWidth> srcXTable{};
+        const bool useTable = width_ <= kMaxOutputWidth;
+        if (useTable) {
+            for (int x = 0; x < width_; ++x) {
+                srcXTable[static_cast<std::size_t>(x)] = static_cast<std::uint32_t>(
+                    (static_cast<std::uint64_t>(x) * static_cast<std::uint64_t>(w)) /
+                    static_cast<std::uint64_t>(width_));
+            }
+        }
+        for (int y = 0; y < height_; ++y) {
+            const std::uint32_t srcY = static_cast<std::uint32_t>(
+                (static_cast<std::uint64_t>(y) * static_cast<std::uint64_t>(h)) /
+                static_cast<std::uint64_t>(height_));
+            const std::uint32_t* sourceRow = pixels + static_cast<std::size_t>(srcY) * w;
+            std::uint32_t* destRow = pixels_.data() + static_cast<std::size_t>(y) * stride_;
+            if (useTable) {
+                for (int x = 0; x < width_; ++x) {
+                    destRow[x] = sourceRow[srcXTable[static_cast<std::size_t>(x)]];
+                }
+            } else {
+                for (int x = 0; x < width_; ++x) {
+                    const std::uint32_t srcX = static_cast<std::uint32_t>(
+                        (static_cast<std::uint64_t>(x) * static_cast<std::uint64_t>(w)) /
+                        static_cast<std::uint64_t>(width_));
+                    destRow[x] = sourceRow[srcX];
+                }
+            }
         }
     }
     if (frameInterpolation_) {
@@ -482,6 +538,29 @@ void Framebuffer::copyScaledToFiltered(std::uint32_t* dst, int dstWidth, int dst
         scaleTarget = sharpenScratch_.data();
     }
     // Bilinear (also the base pass for Sharpen): fixed-point centre-sampling.
+    // Phase 16: the source column for every destination column depends only
+    // on x, so precompute (x0, x1, fx) once per call instead of two 64-bit
+    // divisions per pixel on every row (exact same integer arithmetic).
+    std::array<int, kMaxOutputWidth> x0Table{};
+    std::array<int, kMaxOutputWidth> x1Table{};
+    std::array<int, kMaxOutputWidth> fxTable{};
+    const bool useTable = dstWidth <= kMaxOutputWidth;
+    if (useTable) {
+        const long long maxXf = static_cast<long long>(width_ - 1) * 256;
+        for (int x = 0; x < dstWidth; ++x) {
+            long long srcXf = (static_cast<long long>(2 * x + 1) * width_ * 128) / dstWidth - 128;
+            if (srcXf < 0) {
+                srcXf = 0;
+            }
+            if (srcXf > maxXf) {
+                srcXf = maxXf;
+            }
+            const int x0 = static_cast<int>(srcXf >> 8);
+            x0Table[static_cast<std::size_t>(x)] = x0;
+            fxTable[static_cast<std::size_t>(x)] = static_cast<int>(srcXf & 0xFF);
+            x1Table[static_cast<std::size_t>(x)] = std::min(x0 + 1, width_ - 1);
+        }
+    }
     for (int y = 0; y < dstHeight; ++y) {
         long long srcYf = (static_cast<long long>(2 * y + 1) * height_ * 128) / dstHeight - 128;
         if (srcYf < 0) {
@@ -497,21 +576,33 @@ void Framebuffer::copyScaledToFiltered(std::uint32_t* dst, int dstWidth, int dst
         const std::uint32_t* row0 = pixels_.data() + static_cast<std::size_t>(y0) * stride_;
         const std::uint32_t* row1 = pixels_.data() + static_cast<std::size_t>(y1) * stride_;
         std::uint32_t* destRow = scaleTarget + static_cast<std::size_t>(y) * dstWidth;
-        for (int x = 0; x < dstWidth; ++x) {
-            long long srcXf = (static_cast<long long>(2 * x + 1) * width_ * 128) / dstWidth - 128;
-            if (srcXf < 0) {
-                srcXf = 0;
+        if (useTable) {
+            for (int x = 0; x < dstWidth; ++x) {
+                const std::size_t xi = static_cast<std::size_t>(x);
+                const int x0 = x0Table[xi];
+                const int x1 = x1Table[xi];
+                const int fx = fxTable[xi];
+                const std::uint32_t top = lerpPacked(row0[x0], row0[x1], fx);
+                const std::uint32_t bottom = lerpPacked(row1[x0], row1[x1], fx);
+                destRow[x] = lerpPacked(top, bottom, fy);
             }
-            const long long maxXf = static_cast<long long>(width_ - 1) * 256;
-            if (srcXf > maxXf) {
-                srcXf = maxXf;
+        } else {
+            for (int x = 0; x < dstWidth; ++x) {
+                long long srcXf = (static_cast<long long>(2 * x + 1) * width_ * 128) / dstWidth - 128;
+                if (srcXf < 0) {
+                    srcXf = 0;
+                }
+                const long long maxXf = static_cast<long long>(width_ - 1) * 256;
+                if (srcXf > maxXf) {
+                    srcXf = maxXf;
+                }
+                const int x0 = static_cast<int>(srcXf >> 8);
+                const int fx = static_cast<int>(srcXf & 0xFF);
+                const int x1 = std::min(x0 + 1, width_ - 1);
+                const std::uint32_t top = lerpPacked(row0[x0], row0[x1], fx);
+                const std::uint32_t bottom = lerpPacked(row1[x0], row1[x1], fx);
+                destRow[x] = lerpPacked(top, bottom, fy);
             }
-            const int x0 = static_cast<int>(srcXf >> 8);
-            const int fx = static_cast<int>(srcXf & 0xFF);
-            const int x1 = std::min(x0 + 1, width_ - 1);
-            const std::uint32_t top = lerpPacked(row0[x0], row0[x1], fx);
-            const std::uint32_t bottom = lerpPacked(row1[x0], row1[x1], fx);
-            destRow[x] = lerpPacked(top, bottom, fy);
         }
     }
     if (filter != FilterMode::Sharpen) {

@@ -146,7 +146,7 @@
     <string name="video_renderer_gles2">"OpenGL ES 2.0 (旧式フォールバック)"</string>
     <string name="video_renderer_supported">"対応"</string>
     <string name="video_renderer_unsupported">"非対応"</string>
-    <string name="video_renderer_notice">"※ 現在は 640×480 のソフトウェアフレームバッファとフェーズ 7 の NV2A PGRAPH ソフトウェアラスタライザー（プッシュバッファ + 基本三角形/テクスチャ）で出力しており、NV2A ハードウェアシェーダーパイプラインは今後接続されます。"</string>
+    <string name="video_renderer_notice">"※ OpenGL ES 3.0 を選択すると、640×480 のフレームを OpenGL ES 3.0 GPU プレゼンターで出力します（テクスチャ転送、スケーリング、4:3/16:9 の比率、Nearest/Bilinear/Sharpen フィルター、フレーム補間を GLSL ES 3.00 シェーダーで処理）。x86 CPU エミュレーションと NV2A PGRAPH ラスタライザーは引き続き CPU で実行されます。Vulkan / OpenGL ES 2.0 を選択するとソフトウェア Canvas プレゼンターを使用し、EGL/GLES 3.0 の初期化に失敗した場合は自動的にソフトウェアへフォールバックします。"</string>
     <string name="video_frameskip_label">"フレームスキップ: %1$s"</string>
     <string name="video_frameskip_off">"OFF"</string>
     <string name="video_frameskip_auto">"自動"</string>

@@ -480,7 +480,17 @@ public:
     // general stage writes V0). The rasteriser then skips the generic
     // per-pixel combiner evaluation because the result is exactly the diffuse
     // vertex colour. Real nxdk pbkit samples program exactly this state.
+    //
+    // Phase 16: both registerCombinerEnabled() and this classification are
+    // cached and only rebuilt when a combiner register changes in
+    // processMethod()/reset() (previously all 8 stages were re-scanned on
+    // every single triangle).
     [[nodiscard]] bool registerCombinerIsDiffusePassthrough() const noexcept;
+    // Number of times the cached combiner state was rebuilt (public so tests
+    // can verify that per-triangle use does not re-scan the registers).
+    [[nodiscard]] std::uint64_t combinerCacheRebuilds() const noexcept {
+        return combinerCacheRebuilds_;
+    }
 
     // Presents the current 3D surface into a host Framebuffer through
     // Framebuffer::presentGuestBuffer() (guestActive becomes true, so the
@@ -621,6 +631,13 @@ private:
                                                                float v,
                                                                std::uint32_t& outArgb) const;
 
+    // Phase 16: combiner register cache (dirty flag invalidated by every
+    // combiner register write and by reset()).
+    [[nodiscard]] bool computeRegisterCombinerEnabled() const noexcept;
+    [[nodiscard]] bool computeRegisterCombinerPassthrough() const noexcept;
+    void refreshCombinerCache() const noexcept;
+    void invalidateCombinerCache() noexcept { combinerCacheValid_ = false; }
+
     std::size_t ramSize_;
     std::vector<std::uint32_t> color_;
     std::vector<float> depth_;
@@ -660,6 +677,11 @@ private:
     std::array<std::uint32_t, 2> specFogFactor_{};
     std::uint32_t shaderStageProgram_ = 0;
     std::uint32_t shaderOtherStageInput_ = 0;
+    // Phase 16: cached registerCombinerEnabled()/registerCombinerIsDiffusePassthrough().
+    mutable bool combinerCacheValid_ = false;
+    mutable bool combinerEnabledCached_ = false;
+    mutable bool combinerPassthroughCached_ = false;
+    mutable std::uint64_t combinerCacheRebuilds_ = 0;
 
     // Texture slot 0.
     std::uint32_t textureOffset_ = 0;

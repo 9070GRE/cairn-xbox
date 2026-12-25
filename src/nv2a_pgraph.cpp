@@ -443,6 +443,9 @@ void Nv2aPgraph::reset() noexcept {
     specFogFactor_.fill(0U);
     shaderStageProgram_ = 0U;
     shaderOtherStageInput_ = 0U;
+    combinerCacheValid_ = false;
+    combinerEnabledCached_ = false;
+    combinerPassthroughCached_ = false;
 
     std::memset(inlineAttributes_, 0, sizeof(inlineAttributes_));
     inlineAttributes_[kNv2aVertexAttrPosition][0] = 0.0F;
@@ -823,58 +826,71 @@ void Nv2aPgraph::processMethod(std::uint32_t method,
     }
 
     // Phase-15 register combiner state (NV097 SET_COMBINER_*; 8 general stages).
+    // Phase 16: every write invalidates the cached combiner classification.
     if (method >= kNv097SetCombinerAlphaIcw &&
         method < kNv097SetCombinerAlphaIcw + kNv2aCombinerStageCount * 4U) {
         combinerAlphaIcw_[(method - kNv097SetCombinerAlphaIcw) / 4U] = parameter;
+        invalidateCombinerCache();
         return;
     }
     if (method == kNv097SetCombinerSpecularFogCw0) {
         finalCombinerColor_ = parameter;
+        invalidateCombinerCache();
         return;
     }
     if (method == kNv097SetCombinerSpecularFogCw1) {
         finalCombinerAlpha_ = parameter;
+        invalidateCombinerCache();
         return;
     }
     if (method >= kNv097SetCombinerFactor0 &&
         method < kNv097SetCombinerFactor0 + kNv2aCombinerStageCount * 4U) {
         combinerFactor0_[(method - kNv097SetCombinerFactor0) / 4U] = parameter;
+        invalidateCombinerCache();
         return;
     }
     if (method >= kNv097SetCombinerFactor1 &&
         method < kNv097SetCombinerFactor1 + kNv2aCombinerStageCount * 4U) {
         combinerFactor1_[(method - kNv097SetCombinerFactor1) / 4U] = parameter;
+        invalidateCombinerCache();
         return;
     }
     if (method >= kNv097SetCombinerAlphaOcw &&
         method < kNv097SetCombinerAlphaOcw + kNv2aCombinerStageCount * 4U) {
         combinerAlphaOcw_[(method - kNv097SetCombinerAlphaOcw) / 4U] = parameter;
+        invalidateCombinerCache();
         return;
     }
     if (method >= kNv097SetCombinerColorIcw &&
         method < kNv097SetCombinerColorIcw + kNv2aCombinerStageCount * 4U) {
         combinerColorIcw_[(method - kNv097SetCombinerColorIcw) / 4U] = parameter;
+        invalidateCombinerCache();
         return;
     }
     if (method >= kNv097SetCombinerColorOcw &&
         method < kNv097SetCombinerColorOcw + kNv2aCombinerStageCount * 4U) {
         combinerColorOcw_[(method - kNv097SetCombinerColorOcw) / 4U] = parameter;
+        invalidateCombinerCache();
         return;
     }
     if (method == kNv097SetCombinerControl) {
         combinerControl_ = parameter;
+        invalidateCombinerCache();
         return;
     }
     if (method == kNv097SetShaderStageProgram) {
         shaderStageProgram_ = parameter;
+        invalidateCombinerCache();
         return;
     }
     if (method == kNv097SetShaderOtherStageInput) {
         shaderOtherStageInput_ = parameter;
+        invalidateCombinerCache();
         return;
     }
     if (method >= kNv097SetSpecularFogFactor && method < kNv097SetSpecularFogFactor + 8U) {
         specFogFactor_[(method - kNv097SetSpecularFogFactor) / 4U] = parameter;
+        invalidateCombinerCache();
         return;
     }
 
@@ -1383,106 +1399,121 @@ void Nv2aPgraph::drawTriangleLegacy(const PgraphVertex& a,
     const bool depthWrite = depthMask_;
     const PgraphDepthFunc depthFunc = depthFunc_;
     const PgraphZetaFormat depthFormat = zetaFormat();
+    // Phase-16 hot-loop hoisting: keep the per-pixel row pointers, the
+    // invariant state and the aligned guest-store path in locals.
+    std::uint32_t* const colorPixels = color_.data();
+    float* const depthPixels = depth_.data();
+    const bool sampleTex = textureEnabled_ && memory != nullptr;
     std::uint64_t shaded = 0;
     std::uint64_t guestWrites = 0;
-        for (int y = minY; y <= maxY; ++y) {
-            const double py = static_cast<double>(y) + 0.5;
-            const std::size_t rowBase = static_cast<std::size_t>(y) * kNv2aPgraphWidth;
-            std::uint8_t* const guestRow = guestPixels != nullptr
-                                               ? guestPixels + static_cast<std::size_t>(y) * guestPitch
-                                               : nullptr;
-            for (int x = minX; x <= maxX; ++x) {
-                const double px = static_cast<double>(x) + 0.5;
-                // Edge functions: w0 for vertex a (edge b->c), w1 for b (c->a), w2 for c (a->b).
-                const double w0 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
-                const double w1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
-                const double w2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
-                // Both windings are accepted (no face culling in phase 7).
-                if (area > 0.0) {
-                    if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) {
-                        continue;
-                    }
-                } else if (w0 > 0.0 || w1 > 0.0 || w2 > 0.0) {
+    for (int y = minY; y <= maxY; ++y) {
+        const double py = static_cast<double>(y) + 0.5;
+        const std::size_t rowBase = static_cast<std::size_t>(y) * kNv2aPgraphWidth;
+        std::uint32_t* const colorRow = colorPixels + rowBase;
+        float* const depthRow = depthPixels + rowBase;
+        std::uint8_t* const guestRow = guestPixels != nullptr
+                                           ? guestPixels + static_cast<std::size_t>(y) * guestPitch
+                                           : nullptr;
+        const bool guestRowAligned =
+            guestRow != nullptr && ((reinterpret_cast<std::uintptr_t>(guestRow) & 3U) == 0U);
+        std::uint32_t* const guestRow32 =
+            guestRowAligned ? reinterpret_cast<std::uint32_t*>(guestRow) : nullptr;
+        for (int x = minX; x <= maxX; ++x) {
+            const double px = static_cast<double>(x) + 0.5;
+            // Edge functions: w0 for vertex a (edge b->c), w1 for b (c->a), w2 for c (a->b).
+            const double w0 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+            const double w1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+            const double w2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+            // Both windings are accepted (no face culling in phase 7).
+            if (area > 0.0) {
+                if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) {
                     continue;
                 }
-                const double l0 = w0 / area;
-                const double l1 = w1 / area;
-                const double l2 = w2 / area;
+            } else if (w0 > 0.0 || w1 > 0.0 || w2 > 0.0) {
+                continue;
+            }
+            const double l0 = w0 / area;
+            const double l1 = w1 / area;
+            const double l2 = w2 / area;
 
-                double p0 = l0;
-                double p1 = l1;
-                double p2 = l2;
-                if (perspective) {
-                    p0 = l0 * invWa;
-                    p1 = l1 * invWb;
-                    p2 = l2 * invWc;
-                    const double sum = p0 + p1 + p2;
-                    if (!(sum > 1e-12)) {
-                        continue;
-                    }
-                    p0 /= sum;
-                    p1 /= sum;
-                    p2 /= sum;
+            double p0 = l0;
+            double p1 = l1;
+            double p2 = l2;
+            if (perspective) {
+                p0 = l0 * invWa;
+                p1 = l1 * invWb;
+                p2 = l2 * invWc;
+                const double sum = p0 + p1 + p2;
+                if (!(sum > 1e-12)) {
+                    continue;
                 }
+                p0 /= sum;
+                p1 /= sum;
+                p2 /= sum;
+            }
 
-                // Z is interpolated linearly in screen space (vertices supply NDC z).
+            // Phase-16 true Early-Z: depth test (and depth write on pass)
+            // before colour/texture shading. Z is only interpolated when the
+            // depth test is enabled (identical output otherwise).
+            if (depthTest) {
                 const double z = l0 * static_cast<double>(a.z) + l1 * static_cast<double>(b.z) +
                                  l2 * static_cast<double>(c.z);
-                double r = p0 * a.r + p1 * b.r + p2 * c.r;
-                double g = p0 * a.g + p1 * b.g + p2 * c.g;
-                double bl = p0 * a.b + p1 * b.b + p2 * c.b;
-                double al = p0 * a.a + p1 * b.a + p2 * c.a;
-
-                if (textureEnabled_ && memory != nullptr) {
-                    const float u = static_cast<float>(p0 * a.u + p1 * b.u + p2 * c.u);
-                    const float v = static_cast<float>(p0 * a.v + p1 * b.v + p2 * c.v);
-                    std::uint32_t texel = 0;
-                    if (sampleTexture(*memory, u, v, texel)) {
-                        r *= byteToUnit((texel >> 16) & 0xFFU);
-                        g *= byteToUnit((texel >> 8) & 0xFFU);
-                        bl *= byteToUnit(texel & 0xFFU);
-                        al *= byteToUnit((texel >> 24) & 0xFFU);
-                    }
-                }
-                const std::uint32_t argb =
-                    (static_cast<std::uint32_t>(floatToByte(static_cast<float>(al))) << 24) |
-                    (static_cast<std::uint32_t>(floatToByte(static_cast<float>(r))) << 16) |
-                    (static_cast<std::uint32_t>(floatToByte(static_cast<float>(g))) << 8) |
-                    static_cast<std::uint32_t>(floatToByte(static_cast<float>(bl)));
-
-                const std::size_t index = rowBase + static_cast<std::size_t>(x);
                 const float depth = nv2aQuantizeDepthFor(depthFormat, static_cast<float>(z));
-                if (depthTest) {
-                    if (!nv2aDepthCompareFor(depthFunc, depth, depth_[index])) {
-                        continue;
-                    }
-                    if (depthWrite) {
-                        depth_[index] = depth;
-                    }
+                if (!nv2aDepthCompareFor(depthFunc, depth, depthRow[x])) {
+                    continue;
                 }
-                const std::uint32_t color = 0xFF000000U | (argb & 0x00FFFFFFU);
-                if (fullColorMask) {
-                    color_[index] = color;
-                } else {
-                    std::uint32_t& dst = color_[index];
-                    if ((colorMask & kNv097ColorMaskRed) != 0U) {
-                        dst = (dst & ~0x00FF0000U) | (color & 0x00FF0000U);
-                    }
-                    if ((colorMask & kNv097ColorMaskGreen) != 0U) {
-                        dst = (dst & ~0x0000FF00U) | (color & 0x0000FF00U);
-                    }
-                    if ((colorMask & kNv097ColorMaskBlue) != 0U) {
-                        dst = (dst & ~0x000000FFU) | (color & 0x000000FFU);
-                    }
-                    dst |= 0xFF000000U;
-                }
-                ++shaded;
-                if (guestRow != nullptr) {
-                    std::memcpy(guestRow + static_cast<std::size_t>(x) * 4U, &color, sizeof(color));
-                    ++guestWrites;
+                if (depthWrite) {
+                    depthRow[x] = depth;
                 }
             }
+
+            double r = p0 * a.r + p1 * b.r + p2 * c.r;
+            double g = p0 * a.g + p1 * b.g + p2 * c.g;
+            double bl = p0 * a.b + p1 * b.b + p2 * c.b;
+            if (sampleTex) {
+                const float u = static_cast<float>(p0 * a.u + p1 * b.u + p2 * c.u);
+                const float v = static_cast<float>(p0 * a.v + p1 * b.v + p2 * c.v);
+                std::uint32_t texel = 0;
+                if (sampleTexture(*memory, u, v, texel)) {
+                    r *= byteToUnit((texel >> 16) & 0xFFU);
+                    g *= byteToUnit((texel >> 8) & 0xFFU);
+                    bl *= byteToUnit(texel & 0xFFU);
+                }
+            }
+            // Output is always opaque (0xFF alpha): the interpolated alpha
+            // (and texture alpha multiply) never reached the stored pixel.
+            const std::uint32_t color =
+                0xFF000000U |
+                (static_cast<std::uint32_t>(floatToByte(static_cast<float>(r))) << 16) |
+                (static_cast<std::uint32_t>(floatToByte(static_cast<float>(g))) << 8) |
+                static_cast<std::uint32_t>(floatToByte(static_cast<float>(bl)));
+
+            if (fullColorMask) {
+                colorRow[x] = color;
+            } else {
+                std::uint32_t& dst = colorRow[x];
+                if ((colorMask & kNv097ColorMaskRed) != 0U) {
+                    dst = (dst & ~0x00FF0000U) | (color & 0x00FF0000U);
+                }
+                if ((colorMask & kNv097ColorMaskGreen) != 0U) {
+                    dst = (dst & ~0x0000FF00U) | (color & 0x0000FF00U);
+                }
+                if ((colorMask & kNv097ColorMaskBlue) != 0U) {
+                    dst = (dst & ~0x000000FFU) | (color & 0x000000FFU);
+                }
+                dst |= 0xFF000000U;
+            }
+            ++shaded;
+            if (guestRow != nullptr) {
+                if (guestRowAligned) {
+                    guestRow32[x] = color;
+                } else {
+                    std::memcpy(guestRow + static_cast<std::size_t>(x) * 4U, &color, sizeof(color));
+                }
+                ++guestWrites;
+            }
         }
+    }
     if (shaded > 0U) {
         stats_.shadedPixels += shaded;
     }

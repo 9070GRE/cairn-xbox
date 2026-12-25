@@ -7,29 +7,29 @@
 [![Original Xbox](https://img.shields.io/badge/platform-original%20Xbox-107C10?logo=xbox&logoColor=white)](#what-works-now)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Languages: EN / KO / ZH / JA](https://img.shields.io/badge/languages-EN%20%7C%20KO%20%7C%20ZH%20%7C%20JA-orange)](#supported-languages)
-[![Status: Phase 15 · v0.5.0-dev](https://img.shields.io/badge/status-phase%2015%20%C2%B7%20v0.5.0--dev-yellow)](#what-works-now)
+[![Status: Phase 16](https://img.shields.io/badge/status-phase%2016-green)](#what-works-now)
 
 CAIRNX (the native core and CLI keep the name `cairn`) is an experimental **original Xbox (2001)** emulator built for low-end Android phones — budget devices with limited RAM, a modest CPU and no dedicated emulation hardware. The app is designed around a lightweight game library and a simple APK install, with a PPSSPP-style dark UI, 4 languages (English, 한국어, 简体中文, 日本語) and an `org.cairn.xbox` application ID.
 
-> **Status:** Phase 15 implemented (`v0.5.0-dev` pre-release lineage). Phase 14 is the real external **nxdk** `samples/triangle` 3D breakthrough — the RGB Gouraud triangle renders from the guest's own vertex program, transform constants, vertex arrays and `DRAW_ARRAYS` packets, verified on a Galaxy A15. Phase 15 adds what the real-device log from that run showed was needed: **GPU IRQ/DPC log throttling and bounded logs**, a **rasteriser hot-path speed-up**, and **NV2A register combiner basics** (the state the nxdk pbkit sample itself programs).
+> **Status:** Phase 16 implemented. Phase 14 was the real external **nxdk** `samples/triangle` 3D breakthrough, verified on a Galaxy A15. Phase 15 added GPU IRQ/DPC log throttling, bounded logs, a rasteriser hot-path speed-up and NV2A register combiner basics. Phase 16 fixes the Phase-15 phone slow-down (the Android debug native library was compiled without optimisation — now **`-O2`** for Android) and adds **true Early-Z**, a **cached combiner classification**, aligned guest stores, streamlined present/filter fast paths and a real **OpenGL ES 3.0 GPU presenter** (texture upload, scaling, 4:3/16:9 aspect, Nearest/Bilinear/Sharpen filtering and frame interpolation in a GLSL ES 3.00 shader, with automatic software fallback).
 
-## What's new in Phase 15
+## What's new in Phase 16
 
-- **Repeated-log throttling** (`KernelHle::throttleRepeatLog`): the events that flooded the real-device log — `[HLE] GPU IRQ -> ISR`, `[HLE] GPU IRQ -> DPC`, `[HLE] KeInsertQueueDpc`, `[HLE] NtPulseEvent`, `[HLE] NtWaitForSingleObject ... blocked on event (idle)` — are written verbatim only for their first **3** occurrences. After that they are folded into a counter and one summary line is emitted per **100** folded events:
-  `[HLE] GPU IRQ/DPC summary: isr=N dpc=N queued=N pulse=N waits=N` (plus a final summary at session stop).
-  Real `nxdk` `triangle.xbe` at 80,000,000 steps: the live session log went from **2,048+ lines → 82 lines** (the Galaxy A15 paste of 2,050 lines shrinks to about the same 82 lines, ~96 % fewer) with identical IRQ/DPC counts (896 ISR / 896 DPC).
-- **Bounded log ring**: `KernelHle` keeps the newest 400 lines (oldest evicted, `droppedLogs` counts evictions, sequence numbers keep `drainNewLogs()` exact). The Android JNI session log uses the new `SessionLogBuffer` (`include/cairn/session_log.hpp`), capped at 400 lines with a `[SESSION] showing latest 399 log lines (N older lines trimmed)` header — long sessions can no longer grow the log without bound.
-- **Rasteriser hot path** (`nv2a_pgraph.cpp`, `guest_memory.cpp`, `nv2a.cpp`): `GuestMemory::ramWritePointer()/ramReadPointer()/notifyRamWrite()`; `drawTriangle` resolves the guest surface once per triangle and inlines the per-pixel depth/colour-mask/write work; `CLEAR_SURFACE` uses row fills; `clearGuestColor` reuses one row buffer; `flushToFramebuffer` copies the scan-out image with one `memcpy` when it lies in plain RAM.
+- **Root cause of the Phase-15 slow-down on the phone: the Android debug APK's native code was built without optimisation.** The Phase-15 APK's `arm64-v8a` `libcairn_android.so` has the unoptimised `-O0` call pattern — `rasterizeCombinedTriangle` 1,013 instructions / 43 `BL` calls and `registerCombinerIsDiffusePassthrough` 11 `BL` calls, versus about 610 instructions / 7 `BL` and 71 instructions / 0 `BL` in an optimised ARM64 build — while every host benchmark was compiled with `-O2`. `CMakeLists.txt` now forces **`-O2`** on the Android `cairn_core` / `cairn_android` targets. Host proxy for the same `triangle.xbe` 80,000,000-step run: unoptimised build **58,216 ms → 3,355 ms** optimised (~17×), with bit-identical framebuffer/RAM hashes.
+- **True Early-Z** (`src/nv2a_combiner.cpp`, `src/nv2a_pgraph.cpp`): the depth test (and depth write on pass) now runs **before** diffuse interpolation, texture sampling, register-combiner evaluation and `floatToByte`, so occluded pixels skip all shading work. Z is only interpolated when the depth test is enabled. Output stays bit-identical.
+- **Cached combiner classification**: `registerCombinerEnabled()` / `registerCombinerIsDiffusePassthrough()` are recomputed only when a combiner register is written in `processMethod()` or `reset()` (dirty flag), instead of re-scanning all 8 stages on every triangle.
+- **Hot-loop hardening**: per-row colour/depth/guest pointers, hoisted invariants, no alpha conversion (output alpha is always 0xFF), and an aligned 32-bit store to the guest colour surface instead of a per-pixel `std::memcpy` (unaligned rows keep the memcpy fallback).
+- **Streamlined present path**: `Nv2a2D::flushToFramebuffer()` writes the XRGB8888 → opaque ARGB conversion straight into the display framebuffer when the scan-out is 640×480 (one pass, no scratch copy); `Framebuffer::presentGuestBuffer()` / `copyScaledTo()` / `copyScaledToFiltered()` fast-path the 1:1 copy and precompute the column mapping instead of a 64-bit division per pixel (bit-identical output).
+- **OpenGL ES 3.0 GPU presenter** (`GlesPresenter.java`, `PlayerActivity`, `NativeBridge.nativeRenderSourceFrame`): when the renderer setting is **OpenGL ES 3.0**, the 640×480 frame is pulled into a direct `ByteBuffer` (JNI), uploaded with `glTexSubImage2D` and drawn by a GLSL ES 3.00 shader that performs **scaling, 4:3 / 16:9 aspect fit, Nearest / Bilinear / Sharpen filtering and 50:50 frame interpolation on the GPU**. EGL + GLES 3.0 context on the existing `SurfaceView`; Vulkan / OpenGL ES 2.0 selection or any EGL/GLES failure falls back to the software `SurfaceView` / `Canvas` presenter (all GL/EGL setup is wrapped so it cannot crash). Honest scope: **presentation only** — the x86 interpreter and the NV2A PGRAPH rasteriser (draw calls, vertex program, combiners) still run on the CPU; guest 3D draw calls are not yet offloaded to GLES.
 - **Host benchmark** (x86-64 desktop, `triangle.xbe` 80,000,000 steps, block cache ON, 3-run median — not a phone measurement):
 
   | Build | Wall time | Step time | Speed | Framebuffer FNV | RAM FNV |
   |---|---:|---:|---:|---|---|
-  | Phase 14 (`ac29d9b`) | 4,366.1 ms | 4,269.9 ms | 18.59 M steps/s | `0xCD72D7837A8E2902` | `0x5DB455078989F8B9` |
-  | Phase 15 | **3,418.3 ms** | **3,313.3 ms** | **24.14 M steps/s** | `0xCD72D7837A8E2902` | `0x5DB455078989F8B9` |
+  | Phase 15 (`0d6cb82`) | 3,389.9 ms | 3,389.9 ms | 23.60 M steps/s | `0xCD72D7837A8E2902` | `0x5DB455078989F8B9` |
+  | Phase 16 | **3,365.5 ms** | **3,365.5 ms** | **23.77 M steps/s** | `0xCD72D7837A8E2902` | `0x5DB455078989F8B9` |
 
-  → **−21.7 % wall time / +29.8 % steps per second** with bit-identical framebuffer, RAM, EIP/registers and PGRAPH statistics. Block cache ON vs OFF stays bit-identical (same hashes, 82 log lines, log hash `0xCD92A07162DC2D04`).
-- **NV2A register combiner basics** (`src/nv2a_combiner.cpp`): NV097 `SET_COMBINER_COLOR_ICW` / `ALPHA_ICW` / `COLOR_OCW` / `ALPHA_OCW` (8 stages), `SET_COMBINER_FACTOR0`/`FACTOR1`, `SET_COMBINER_CONTROL`, `SET_COMBINER_SPECULAR_FOG_CW0`/`CW1` (final combiner), `SET_SPECULAR_FOG_FACTOR`, `SET_SHADER_STAGE_PROGRAM`, `SET_SHADER_OTHER_STAGE_INPUT` are decoded and stored. `runRegisterCombiner()` evaluates the NV_register_combiners model (xemu `psh.c` semantics): per general stage A×B (± dot product), C×D, sum or `r0.a` mux, input/output mappings, ±1 clamp, AB/CD/SUM destinations with blue→alpha; final combiner `rgb = D + mix(C, B, A)`, `a = G`, with `V1R0_SUM` and `EF_PROD`. The classic pbkit default state that the real nxdk `triangle.xbe` programs (one zeroed discard stage + final combiner passing V0 through) is recognised as a diffuse passthrough and served by a fast path.
-- **Tests**: `cairn_tests` now runs **5,193 checks** (4,671 carried + 522 new for log throttling, log ring, `SessionLogBuffer` and register combiners).
+  At `-O2` the compiler had already hoisted much of the per-pixel work, so the desktop delta is small (another interleaved set: 3,459.1 → 3,355.4 ms, −3.0 %). Block cache ON/OFF remains bit-identical (same hashes, same 82 logs, log hash `0xCD92A07162DC2D04`). The big Phase-16 gain is the `-O2` Android build above, plus the GPU presenter taking the per-frame scale/filter/Bitmap/Canvas work off the phone CPU.
+- **Tests**: `cairn_tests` now runs **5,391 checks** (5,193 carried + 198 new for Early-Z, the combiner cache, aligned/unaligned guest stores, the present/filter fast paths and flush interpolation).
 
 ## Verified on device
 
@@ -42,8 +42,8 @@ CAIRNX (the native core and CLI keep the name `cairn`) is an experimental **orig
 | Real nxdk `samples/triangle` (`triangle.xbe`) | Renders the RGB Gouraud triangle + dark-blue background + `TRIANGLE DEMO / FRAMES: …` text on the Galaxy A15 (screenshot `downloads/CAIRNX-nxdk-triangle-first-boot.png`, 640×480; pixel probes: bottom-left `(244,5,6)` red, top `(5,244,6)` green, bottom-right `(5,5,245)` blue, background `(16,16,96)`) — no hardcoding: the vertex program, transform constants, vertex arrays and `DRAW_ARRAYS` come from the guest binary |
 | Real nxdk `samples/hello` (`hello.xbe`) | CRT + guest thread + `XVideoSetMode` + `debugPrint` render 23 lines of `Hello nxdk!` (screenshot `downloads/CAIRNX-nxdk-hello-first-boot.png`) |
 | Self-authored demos | `CAIRNX-Hello-Test`, `CAIRNX-ColorBar-Test`, `CAIRNX-NV2A-Demo`, `CAIRNX-VFS-Demo.xiso`, `CAIRNX-3D-Demo`, `CAIRNX-Audio-Demo`, `CAIRNX-Bench-Demo`, `CAIRNX-CRT-Demo`, `CAIRNX-SEH-TEB-Demo`, `CAIRNX-C-Homebrew-Demo` (10 self-made assets on the release, all synthetic) |
-| CI | GitHub Actions `desktop-core` (5,193 checks) + `android-apk` both green on `main` |
-| APK checks | zip integrity, `arm64-v8a` + `armeabi-v7a` native libraries with all **22 JNI symbols**, 4 locales (EN/KO/ZH/JA), 13 launcher icons |
+| CI | GitHub Actions `desktop-core` (5,391 checks) + `android-apk` both green on `main` |
+| APK checks | zip integrity, `arm64-v8a` + `armeabi-v7a` native libraries with all **23 JNI symbols**, 4 locales (EN/KO/ZH/JA), 13 launcher icons |
 
 > The externally built nxdk binaries are test inputs only and are **not** redistributed in this repository or its releases.
 
@@ -51,7 +51,7 @@ CAIRNX (the native core and CLI keep the name `cairn`) is an experimental **orig
 
 Prebuilt debug APKs are on the [Releases page](https://github.com/9070GRE/cairn-xbox/releases).
 
-**Current pre-release:** [`v0.5.0-dev` — CAIRNX-v0.5.0-dev-debug.apk](https://github.com/9070GRE/cairn-xbox/releases/tag/v0.5.0-dev) (Phase 14 · Real nxdk 3D Triangle Verified Build).
+**Current pre-release:** [`v0.5.0-dev` — CAIRNX-v0.5.0-dev-debug.apk](https://github.com/9070GRE/cairn-xbox/releases/tag/v0.5.0-dev) (Phase 14 · Real nxdk 3D Triangle Verified Build). The newest Phase-16 debug APK is attached to the latest `Build` GitHub Actions run (`android-apk` → `app-debug.apk`) until a new release is cut.
 
 1. On your Android phone, open the release page and download **`CAIRNX-v0.5.0-dev-debug.apk`**.
 2. Tap the downloaded file (notification shade or file manager) to start the install.
@@ -62,22 +62,22 @@ Prebuilt debug APKs are on the [Releases page](https://github.com/9070GRE/cairn-
 > [!NOTE]
 > Release builds are debug-signed development APKs (not Play Store builds; `minSdk` 26, `targetSdk` 37). No Xbox firmware, BIOS or game files are included — you supply your own `.xbe` / `.xiso` files from the in-app picker.
 
-## What works now (phases 0–15)
+## What works now (phases 0–16)
 
 - **Library & inspection** — dark PPSSPP-style game cards, SAF file picker with persistent URI permissions, `.xbe` / `.xiso` metadata inspection, recent files, 4-language UI.
 - **XBE loader & 32-bit x86 interpreter** — 64 MiB guest RAM, kernel-thunk patching, ModR/M + SIB, ALU/flags, string ops, x87 FPU subset, SSE (MOVSS/UPS/APS, ADD/SUB/MUL/DIV, SQRT/RSQ/RCP, MIN/MAX, UCOMISS, CVT*, SHUFPS, UNPCK*, LDMXCSR/STMXCSR, fences), x86 basic-block decode cache (4,096 slots, SMC-safe, ON/OFF toggle) and `PerfStats`.
 - **BIOS-less xboxkrnl HLE** — memory/pool/contiguous allocation (incl. the `0x80000000` kernel-VA alias), events/mutants/semaphores, timers, cooperative guest threads (`PsCreateSystemThreadEx`, `NtWaitForSingleObject`, `PsTerminateSystemThread`), DPC/interrupt delivery with guest ISR/DPC return trampolines, file I/O + `.xiso` `D:` / memory `T:` / `U:` VFS with host-persisted saves (`HostSaveStore`), CRNS v2/v3 save states, ~100 real xboxkrnl exports.
-- **Display & input** — 30 fps `SurfaceView` loop, 3-layer controller stack (virtual touch pad, physical USB/Bluetooth pad, shared native backend), quick menu with run log, video/audio/quality dialogs (0.5x 240p – 2.25x 1080p, 16:9, frame skip/interpolation, Nearest/Bilinear/Sharpen).
+- **Display & input** — 30 fps render loop; **OpenGL ES 3.0 GPU presenter** for the 640×480 frame (texture upload, scaling, 4:3/16:9, Nearest/Bilinear/Sharpen, frame interpolation in a GLSL ES 3.00 shader) with automatic software `SurfaceView`/`Canvas` fallback; 3-layer controller stack (virtual touch pad, physical USB/Bluetooth pad, shared native backend), quick menu with run log, video/audio/quality dialogs (0.5x 240p – 2.25x 1080p, 16:9, frame skip/interpolation, Nearest/Bilinear/Sharpen).
 - **NV2A graphics** — 2D MMIO framebuffer (`PCRTC_START`), PFIFO DMA pusher (PRAMIN/RAMHT/DMA contexts, jump/call/return), PGRAPH register window + `FIRE_INTERRUPT` trap, NV2A vertex-program (VP) interpreter, NV097 transform/constant/array-draw methods, **register combiner basics**, 640×480 software rasteriser with Z-buffer, texture 0, culling, back-face rejection and guest-surface writeback.
 - **Audio** — 48 kHz stereo 16-bit ring buffer, `CairnAudioSubmit`/`CairnAudioTone` HLE hooks, Android `AudioTrack` stream.
-- **Android app** — `CAIRNX` name, launcher icon, 4 languages, 22 JNI symbols, persistent saves and per-game profiles.
+- **Android app** — `CAIRNX` name, launcher icon, 4 languages, 23 JNI symbols, persistent saves and per-game profiles; Android native libraries built with `-O2`.
 
 ## Build & test from source
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/cairn_tests          # 5,193 checks
+./build/cairn_tests          # 5,391 checks
 ./build/cairn --inspect my.xbe
 ./build/cairn --run my.xbe --max-steps 20000000
 ```
@@ -94,9 +94,9 @@ The app UI follows the device language: **English · 한국어 (Korean) · 简�
 - The VP interpreter has no branches / macro calls / context writes; vertex arrays support `F` and `S32K` only; no geometric clipping.
 - Register combiners are a per-pixel CPU evaluator (no shader compile/cache): only texture slot 0 (`t0`) is sampled, `t1`–`t3` stay `PS_TEXTUREMODES_NONE`, `v1` (specular) is zero, and blending / alpha test / stencil / fog stages are not implemented.
 - Depth/stencil are host-surface only (guest zeta memory is not written); GPU state and guest threads are not part of CRNS save states.
-- No hardware draw calls or ARM64 JIT — `BasicBlockCache` is a pre-decoded block cache over the interpreter, output goes through the 32-bit software framebuffer.
+- No NV2A hardware draw calls or ARM64 JIT — `BasicBlockCache` is a pre-decoded block cache over the interpreter; the NV2A PGRAPH rasteriser is still a 640×480 CPU software rasteriser and GLES 3.0 only accelerates presentation (texture upload, scaling, filtering, frame interpolation).
 - Audio is CAIRNX's own pipeline only; the real MCPX APU DSP, AC'97 codec and DirectSound are not emulated. No FATX hard-disk stack.
-- The Phase 15 speed-up numbers are **x86-64 desktop host measurements** of `triangle.xbe`, not phone measurements.
+- The Phase 16 host benchmark numbers are **x86-64 desktop measurements** of `triangle.xbe`, not phone measurements; the `-O2` Android build and the GLES 3.0 presenter have not been benchmarked on the Galaxy A15 in this run (verify FPS on the device).
 
 ## Legal
 

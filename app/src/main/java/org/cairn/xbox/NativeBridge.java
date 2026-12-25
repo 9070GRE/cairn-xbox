@@ -61,6 +61,15 @@ public final class NativeBridge {
     // frame interpolation and the selected output filter applied.
     public static native void nativeRenderFrame(int[] outArgb, int width, int height, long frameIndex);
 
+    // Phase 16: pulls the raw 640x480 source frame (guest framebuffer when
+    // active, otherwise the live status screen) into a caller-owned direct
+    // ByteBuffer (ARGB_8888 words, native byte order, capacity >= 640*480*4)
+    // for the OpenGL ES 3.0 presenter. No scaling, filtering or interpolation
+    // happens here: the GLES 3.0 shader does that on the GPU. Returns 1 when
+    // the frame is the guest framebuffer, 0 for the status screen, -1 on
+    // invalid arguments or failure.
+    public static native int nativeRenderSourceFrame(java.nio.ByteBuffer outRgba, int width, int height, long frameIndex);
+
     // --- Phase 8: audio output pipeline (48 kHz stereo 16-bit PCM) ---
 
     // Reads up to `frames` interleaved stereo frames into a caller-reused
