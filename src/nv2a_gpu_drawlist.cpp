@@ -451,4 +451,108 @@ std::size_t Nv2aPgraph::serializeGpuDrawList(std::byte* out, std::size_t capacit
     return static_cast<std::size_t>(cursor - out);
 }
 
+// --- Phase 18: drawlist batch plan -----------------------------------------
+
+namespace {
+
+constexpr std::uint32_t kFullWidth = kNv2aPgraphWidth;
+constexpr std::uint32_t kFullHeight = kNv2aPgraphHeight;
+
+bool isFullSurfaceRect(const PgraphDrawCommand& c) noexcept {
+    return c.x0 == 0U && c.y0 == 0U && c.x1 >= kFullWidth - 1U && c.y1 >= kFullHeight - 1U;
+}
+
+bool sameClearState(const PgraphGpuBatch& batch, const PgraphDrawCommand& c) noexcept {
+    if (batch.clearFlags != c.clearFlags || batch.channelMask != c.channelMask ||
+        batch.clearColor != c.color) {
+        return false;
+    }
+    // Bit-exact depth comparison: the clear depth is a quantised 0..1 value.
+    std::uint32_t a = 0;
+    std::uint32_t b = 0;
+    std::memcpy(&a, &batch.clearDepth, sizeof(a));
+    std::memcpy(&b, &c.depth, sizeof(b));
+    return a == b;
+}
+
+bool sameTriangleState(const PgraphGpuBatch& batch, const PgraphDrawCommand& c) noexcept {
+    return batch.clipX0 == c.clipX0 && batch.clipY0 == c.clipY0 && batch.clipX1 == c.clipX1 &&
+           batch.clipY1 == c.clipY1 && batch.depthTest == c.depthTest &&
+           batch.depthFunc == c.depthFunc && batch.depthMask == c.depthMask &&
+           batch.colorMask == c.colorMask && batch.textureIndex == c.textureIndex &&
+           batch.textureBilinear == c.textureBilinear;
+}
+
+}  // namespace
+
+std::vector<PgraphGpuBatch> planGpuDrawBatches(const std::vector<PgraphDrawCommand>& commands) {
+    std::vector<PgraphGpuBatch> batches;
+    batches.reserve(commands.size());
+    for (std::uint32_t index = 0; index < commands.size(); ++index) {
+        const PgraphDrawCommand& command = commands[index];
+        if (command.type == PgraphDrawCommand::Type::Clear) {
+            const bool clearColor = (command.clearFlags & 1U) != 0U;
+            const bool clearDepth = (command.clearFlags & 2U) != 0U;
+            if ((!clearColor && !clearDepth) || command.x1 < command.x0 || command.y1 < command.y0) {
+                continue;  // no-op clear: skipped, does not break a run
+            }
+            // A full-surface clear whose colour result is the whole opaque
+            // colour (or depth only) is exactly one fast glClear.
+            if (isFullSurfaceRect(command) && (!clearColor || (command.channelMask & 7U) == 7U)) {
+                PgraphGpuBatch batch;
+                batch.kind = PgraphGpuBatchKind::FullClear;
+                batch.firstCommand = index;
+                batch.commandCount = 1U;
+                batch.clearFlags = command.clearFlags;
+                batch.channelMask = command.channelMask;
+                batch.clearColor = command.color;
+                batch.clearDepth = command.depth;
+                batches.push_back(batch);
+                continue;
+            }
+            if (!batches.empty() && batches.back().kind == PgraphGpuBatchKind::ClearQuads &&
+                sameClearState(batches.back(), command)) {
+                ++batches.back().commandCount;
+                continue;
+            }
+            PgraphGpuBatch batch;
+            batch.kind = PgraphGpuBatchKind::ClearQuads;
+            batch.firstCommand = index;
+            batch.commandCount = 1U;
+            batch.clearFlags = command.clearFlags;
+            batch.channelMask = command.channelMask;
+            batch.clearColor = command.color;
+            batch.clearDepth = command.depth;
+            batches.push_back(batch);
+        } else if (command.type == PgraphDrawCommand::Type::Triangle) {
+            if (command.clipX1 <= command.clipX0 || command.clipY1 <= command.clipY0) {
+                continue;  // empty scissor: no pixels, does not break a run
+            }
+            if (!batches.empty() && batches.back().kind == PgraphGpuBatchKind::Triangles &&
+                sameTriangleState(batches.back(), command)) {
+                ++batches.back().commandCount;
+                continue;
+            }
+            PgraphGpuBatch batch;
+            batch.kind = PgraphGpuBatchKind::Triangles;
+            batch.firstCommand = index;
+            batch.commandCount = 1U;
+            batch.clipX0 = command.clipX0;
+            batch.clipY0 = command.clipY0;
+            batch.clipX1 = command.clipX1;
+            batch.clipY1 = command.clipY1;
+            batch.depthTest = command.depthTest;
+            batch.depthFunc = command.depthFunc;
+            batch.depthMask = command.depthMask;
+            batch.colorMask = command.colorMask;
+            batch.textureIndex = command.textureIndex;
+            batch.textureBilinear = command.textureBilinear;
+            batches.push_back(batch);
+        }
+        // Unknown command types are ignored here; the GPU renderer rejects
+        // the stream when it encounters one.
+    }
+    return batches;
+}
+
 }  // namespace cairn

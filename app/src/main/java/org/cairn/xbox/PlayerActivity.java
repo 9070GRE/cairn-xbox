@@ -103,8 +103,14 @@ public final class PlayerActivity extends Activity {
     private static final String TAG = "CAIRNX";
     private static final int TARGET_FPS = 30;
     private static final long FRAME_INTERVAL_NS = 1_000_000_000L / TARGET_FPS;
-    private static final int STEP_BATCH = 20_000;
+    // Phase 18: 20,000-step batches held the native session lock for ~3 ms at
+    // a time, stalling the cairn-render thread behind whole emulation batches.
+    // 5,000 steps keeps the lock hold around ~0.8 ms so the 30 fps render
+    // (and its drawlist pull) is not queued behind heavy emulation.
+    private static final int STEP_BATCH = 5_000;
     private static final float STICK_DEADZONE = 0.15f;
+    // Phase 18: how often the GPU 3D batch summary is written (one line).
+    private static final long GPU_STATS_LOG_INTERVAL_MS = 10_000L;
 
     // Phase-8 audio output: fixed 48 kHz stereo 16-bit PCM, 1024-frame chunks
     // (21.3 ms) read into a reused short[] and streamed through AudioTrack.
@@ -741,6 +747,7 @@ public final class PlayerActivity extends Activity {
         long fpsWindowStart = SystemClock.elapsedRealtime();
         int fpsFrames = 0;
         long lastHudUpdate = 0;
+        long lastGpuStatsLog = SystemClock.elapsedRealtime();
         boolean autoSkipNext = false;
 
         try {
@@ -858,6 +865,7 @@ public final class PlayerActivity extends Activity {
                                         presented = true;
                                     } else {
                                         Log.w(TAG, "GPU 3D frame draw failed; using CPU rasteriser");
+                                        appendSessionLog("[GPU3D] GPU 3D frame draw failed; using CPU rasteriser");
                                         NativeBridge.nativeSetGpuDrawOffload(false);
                                         gpuOffloadArmed = false;
                                         gpuPgraphFailed = true;
@@ -865,6 +873,7 @@ public final class PlayerActivity extends Activity {
                                     }
                                 } else if (drawBytes < 0) {
                                     Log.w(TAG, "GPU drawlist fallback; using CPU rasteriser");
+                                    appendSessionLog("[GPU3D] GPU drawlist fallback; using CPU rasteriser");
                                     NativeBridge.nativeSetGpuDrawOffload(false);
                                     gpuOffloadArmed = false;
                                     gpuPgraphFailed = true;
@@ -875,6 +884,7 @@ public final class PlayerActivity extends Activity {
                                 // software-frame path below presents it.
                             } catch (Throwable error) {
                                 Log.w(TAG, "GPU 3D drawlist path threw; falling back to CPU", error);
+                                appendSessionLog("[GPU3D] GPU 3D drawlist path threw; falling back to CPU");
                                 gpuOffloadArmed = false;
                                 gpuPgraphFailed = true;
                                 try {
@@ -900,6 +910,7 @@ public final class PlayerActivity extends Activity {
                                 presented = true;
                             } else {
                                 Log.w(TAG, "GLES 3.0 presenter draw failed; falling back to software");
+                                appendSessionLog("[GPU3D] GLES 3.0 presenter draw failed; falling back to software");
                                 if (gpuOffloadArmed) {
                                     NativeBridge.nativeSetGpuDrawOffload(false);
                                     gpuOffloadArmed = false;
@@ -986,6 +997,19 @@ public final class PlayerActivity extends Activity {
                                 hudView.setText(hud);
                             }
                         });
+                        // Phase 18: one compact GPU 3D batch summary line every
+                        // 10 s (draw calls per frame vs raw drawlist commands),
+                        // visible in logcat and the in-app execution log.
+                        if (presenter != null && nowElapsed - lastGpuStatsLog >= GPU_STATS_LOG_INTERVAL_MS) {
+                            final String gpuStats = presenter.consumePgraphStatsSummary();
+                            if (gpuStats != null) {
+                                lastGpuStatsLog = nowElapsed;
+                                final String line = String.format(Locale.US, "[GPU3D] %s, %.1f fps",
+                                        gpuStats, currentFps);
+                                Log.i(TAG, line);
+                                appendSessionLog(line);
+                            }
+                        }
                     }
 
                     if (skipMode == 1) {
@@ -1053,6 +1077,15 @@ public final class PlayerActivity extends Activity {
             Thread.sleep(millis);
         } catch (InterruptedException ignored) {
             // The loop condition handles shutdown.
+        }
+    }
+
+    // Phase 18: appends a diagnostic line to the in-app execution log (never throws).
+    private static void appendSessionLog(String line) {
+        try {
+            NativeBridge.nativeAppendLog(line);
+        } catch (Throwable ignored) {
+            // Never let diagnostics crash the player.
         }
     }
 

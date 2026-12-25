@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "cairn/audio.hpp"
@@ -216,6 +217,11 @@ std::atomic<bool> g_blockCacheEnabled{true};
 // every new session so a session created while the GPU presenter is active
 // keeps the offload, and cleared when the GPU path fails or is disabled.
 std::atomic<bool> g_gpuDrawOffloadRequested{false};
+// Phase 18: true while the cairn-render thread is inside
+// nativeRenderGpuDrawList(). The stepping thread yields its session lock
+// (see nativeStepSession) instead of queueing the 30 fps drawlist pull behind
+// another whole emulation batch.
+std::atomic<bool> g_renderFrameWaiting{false};
 
 void clearPerfSnapshot() {
     g_perfStepsPerSec.store(0);
@@ -632,6 +638,27 @@ Java_org_cairn_xbox_NativeBridge_nativeStepSession(JNIEnv* env,
                                                    jint maxSteps,
                                                    jlongArray outProgress) {
     try {
+        // Phase 18: when the render thread is waiting for this frame's drawlist
+        // (or any other frame pull), step aside for one call instead of
+        // blocking it behind a whole emulation batch. Progress is unchanged.
+        if (g_renderFrameWaiting.load(std::memory_order_acquire)) {
+            const bool running = g_runProgress.running.load();
+            if (outProgress != nullptr) {
+                const jsize length = env->GetArrayLength(outProgress);
+                if (length >= 4) {
+                    jlong values[5] = {
+                        running ? 1 : 0,
+                        static_cast<jlong>(g_runProgress.steps.load()),
+                        static_cast<jlong>(g_runProgress.eip.load()),
+                        static_cast<jlong>(g_runProgress.eax.load()),
+                        0,
+                    };
+                    env->SetLongArrayRegion(outProgress, 0, length >= 5 ? 5 : 4, values);
+                }
+            }
+            std::this_thread::yield();
+            return running ? JNI_TRUE : JNI_FALSE;
+        }
         bool running = false;
         std::uint64_t steps = 0;
         std::uint64_t kernelCalls = 0;
@@ -745,6 +772,26 @@ Java_org_cairn_xbox_NativeBridge_nativeStopSession(JNIEnv* /* env */,
             g_sessionLogText += "[SESSION] exit=" + r.exitReason +
                                 " steps=" + std::to_string(r.steps) + "\n";
         }
+    } catch (...) {
+    }
+}
+
+// Phase 18: appends one diagnostic line from the Java side (e.g. the periodic
+// GPU 3D batch summary or a GPU->CPU fallback notice) to the in-app session
+// log shown by the logs dialog. Session-independent and never throws.
+extern "C" JNIEXPORT void JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeAppendLog(JNIEnv* env,
+                                                 jclass /* clazz */,
+                                                 jstring line) {
+    try {
+        if (line == nullptr) {
+            return;
+        }
+        const std::string text = jstringToStd(env, line);
+        if (text.empty()) {
+            return;
+        }
+        appendSessionLogLine(text);
     } catch (...) {
     }
 }
@@ -975,6 +1022,15 @@ Java_org_cairn_xbox_NativeBridge_nativeRenderGpuDrawList(JNIEnv* env,
         if (raw == nullptr || capacity < static_cast<jlong>(capacityBytes)) {
             return -1;
         }
+        // Phase 18: tell the stepping thread to yield the session lock to us.
+        struct RenderWaitGuard {
+            RenderWaitGuard() noexcept {
+                g_renderFrameWaiting.store(true, std::memory_order_release);
+            }
+            ~RenderWaitGuard() noexcept {
+                g_renderFrameWaiting.store(false, std::memory_order_release);
+            }
+        } renderWaitGuard;
         std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
         if (!g_session) {
             return -1;

@@ -307,6 +307,70 @@ struct PgraphGpuTexture {
     std::vector<std::uint8_t> rgba;
 };
 
+// ---------------------------------------------------------------------------
+// Phase 18 — drawlist batch plan.
+//
+// Phase 17 issued one GL call per drawlist command: the nxdk debug text is
+// drawn by the guest as ~190-640 partial white CLEAR_SURFACE rectangles per
+// frame, i.e. hundreds of scissored glClear calls per frame. On a tile-based
+// GPU (Galaxy A15: Mali-G57 MC2) a partial clear cannot use the fast-clear
+// path: the driver has to load and store the affected tiles and split the
+// render pass around every single clear, which dropped the live frame rate
+// from ~20-30 FPS to ~3.5 FPS. The batch plan below merges adjacent commands
+// that share identical state so the GPU renderer executes them as one draw:
+//
+//   * FullClear   — one CLEAR covering the whole 640x480 surface whose result a
+//                   single fast full-surface glClear reproduces exactly (all
+//                   three RGB channels selected, or depth only). Never merged.
+//   * ClearQuads  — one or more adjacent CLEAR commands with identical
+//                   (clearFlags, channelMask, colour, depth) state. Executed
+//                   as one vertex-buffer draw with 6 vertices (two triangles,
+//                   an exact pixel rectangle x0..x1 / y0..y1) per command,
+//                   honouring the same colour mask / depth mask / depth value.
+//   * Triangles   — one or more adjacent TRIANGLE commands with identical
+//                   render state (clip rectangle, depth test/func/mask, colour
+//                   mask, texture index and filter). Executed as one
+//                   vertex-buffer draw with 3 vertices per command.
+//
+// No-op commands (a CLEAR without colour or depth bits, an empty rectangle, a
+// TRIANGLE with an empty clip rectangle) are skipped and do not break a run.
+// Batches never reorder commands: a batch only ever merges adjacent commands
+// with the same state, so the rendered result is identical to executing every
+// command in stream order.
+// ---------------------------------------------------------------------------
+enum class PgraphGpuBatchKind : std::uint8_t { FullClear = 0, ClearQuads = 1, Triangles = 2 };
+
+struct PgraphGpuBatch {
+    PgraphGpuBatchKind kind = PgraphGpuBatchKind::FullClear;
+    // Index of the first merged command in the drawlist and how many merged
+    // commands it contains (skipped no-op commands between them are not
+    // counted).
+    std::uint32_t firstCommand = 0;
+    std::uint32_t commandCount = 0;
+
+    // --- CLEAR state (FullClear / ClearQuads) ---
+    std::uint8_t clearFlags = 0;   // bit0 = colour, bit1 = depth
+    std::uint8_t channelMask = 0;  // bit0 = R, bit1 = G, bit2 = B, bit3 = alpha
+    std::uint32_t clearColor = 0xFF000000U;
+    float clearDepth = 1.0F;
+
+    // --- TRIANGLE state (Triangles) ---
+    std::uint8_t depthTest = 0;
+    std::uint8_t depthFunc = 3;
+    std::uint8_t depthMask = 1;
+    std::uint8_t colorMask = 7;
+    std::uint8_t textureBilinear = 0;
+    std::uint16_t textureIndex = 0xFFFFU;
+    std::uint16_t clipX0 = 0;
+    std::uint16_t clipY0 = 0;
+    std::uint16_t clipX1 = static_cast<std::uint16_t>(kNv2aPgraphWidth);
+    std::uint16_t clipY1 = static_cast<std::uint16_t>(kNv2aPgraphHeight);
+};
+
+// Plans the GPU draw batches for one frame drawlist (Phase 18).
+[[nodiscard]] std::vector<PgraphGpuBatch> planGpuDrawBatches(
+    const std::vector<PgraphDrawCommand>& commands);
+
 // NV097_SET_DEPTH_FUNC values (GL-style 0x200..0x207, as the NV2A expects).
 enum class PgraphDepthFunc : std::uint32_t {
     Never = 0x200U,

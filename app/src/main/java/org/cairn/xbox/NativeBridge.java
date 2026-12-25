@@ -50,6 +50,10 @@ public final class NativeBridge {
     // Accumulated DbgPrint/[HLE]/[XID]/[FB]/[SESSION] console text.
     public static native String nativeGetSessionLog();
 
+    // Phase 18: appends one diagnostic line from Java (periodic GPU 3D batch
+    // summary, GPU->CPU fallback notice) to the in-app session log.
+    public static native void nativeAppendLog(String line);
+
     // Applies video/quality settings: scalePreset 0..3 (0.5x..2.25x),
     // renderer 0..2 (GLES3/Vulkan/GLES2), frameSkip 0..3 (Off/Auto/1/2),
     // frameInterp, filterMode 0..2 (Nearest/Bilinear/Sharpen), widescreen.

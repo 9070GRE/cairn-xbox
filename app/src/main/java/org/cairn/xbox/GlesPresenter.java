@@ -289,6 +289,20 @@ final class GlesPresenter {
         return ready && pgraphRenderer != null;
     }
 
+    /**
+     * Phase 18: compact diagnostic summary of the GPU 3D frames rendered
+     * since the previous call (draw calls vs raw drawlist commands, average
+     * GPU-side frame time), or null when the GPU 3D renderer is inactive or
+     * has not rendered since the last call.
+     */
+    String consumePgraphStatsSummary() {
+        final GlesPgraphRenderer renderer = pgraphRenderer;
+        if (!ready || renderer == null) {
+            return null;
+        }
+        return renderer.consumeStatsSummary();
+    }
+
     /** Permanently disables the GPU 3D drawlist path for this presenter (fallback). */
     void disablePgraph() {
         final GlesPgraphRenderer renderer = pgraphRenderer;

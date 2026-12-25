@@ -3,30 +3,45 @@ package org.cairn.xbox;
 import android.opengl.GLES30;
 import android.util.Log;
 
-import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.util.Locale;
 
 /**
- * Phase-17 OpenGL ES 3.0 GPU 3D draw-call renderer.
+ * OpenGL ES 3.0 GPU 3D draw-call renderer (Phase 17, batched in Phase 18).
  *
  * <p>Executes the frame-scoped NV2A PGRAPH drawlist recorded by the native
  * core (Nv2aPgraph GPU capture, serialised as the little-endian "CGD1" stream
  * by NativeBridge.nativeRenderGpuDrawList) directly on the GPU:
  * <ul>
- *   <li>CLEAR commands: scissored glClear of the full surface or a
- *       sub-rectangle (the nxdk debug text is drawn by the guest as white
- *       CLEAR_SURFACE rectangles, so recording every clear keeps the
- *       "TRIANGLE DEMO / FRAMES:" text without any CPU overlay or readback),</li>
- *   <li>TRIANGLE commands: screen-space vertices + RGBA vertex colours + UV,
- *       depth test / depth func / depth mask, RGB colour mask, clip-rect
- *       scissor and optional texture-0 sampling, drawn with GLSL ES 3.00
- *       shaders into an offscreen FBO (640x480 RGBA8 + depth renderbuffer)
- *       whose colour texture is one of the GlesPresenter's frame textures, so
- *       the existing Phase-16 presenter shader (Nearest/Bilinear/Sharpen,
- *       4:3/16:9, 50:50 frame interpolation) presents it unchanged.</li>
+ *   <li>CLEAR commands: the nxdk debug text is drawn by the guest as
+ *       ~190-640 partial white CLEAR_SURFACE rectangles per frame. Calling a
+ *       scissored glClear for each one forced a tile load/store and render
+ *       pass split per clear on the Galaxy A15's tile-based Mali-G57 MC2 and
+ *       dropped the live frame rate to ~3.5 FPS. Phase 18 batches them exactly
+ *       like the native {@code planGpuDrawBatches()} plan (see
+ *       nv2a_gpu_drawlist.cpp):
+ *       <ul>
+ *         <li>a CLEAR covering the whole 640x480 surface whose result a single
+ *             fast full-surface glClear reproduces exactly (all three RGB
+ *             channels, or depth only) is still one glClear;</li>
+ *         <li>consecutive CLEARs with identical (clearFlags, channelMask,
+ *             colour, depth) state become one vertex-buffer draw of 6 vertices
+ *             (two triangles, the exact pixel rectangle x0..x1 / y0..y1) per
+ *             command, honouring the same colour mask / depth mask / depth
+ *             value, with no scissor test and no per-clear state changes.</li>
+ *       </ul></li>
+ *   <li>TRIANGLE commands: consecutive triangles sharing the same render state
+ *       (clip rectangle, depth test/func/mask, colour mask, texture index and
+ *       filter) become one vertex-buffer draw of 3 vertices per command.</li>
  * </ul>
+ * Batches never reorder commands: a batch only merges adjacent same-state
+ * commands, so the result is identical to executing every command in stream
+ * order. The colour attachment of the offscreen FBO is one of the
+ * GlesPresenter's frame textures, so the existing Phase-16 presenter shader
+ * (Nearest/Bilinear/Sharpen, 4:3/16:9, 50:50 frame interpolation) presents it
+ * unchanged.
  *
  * <p>This class is only used inside the EGL/GLES 3.0 context owned by
  * {@link GlesPresenter} on the {@code cairn-render} thread. Every failure
@@ -40,10 +55,20 @@ final class GlesPgraphRenderer {
     static final int WIDTH = 640;
     static final int HEIGHT = 480;
     static final int MAX_TEXTURES = 4;
-    private static final int MAX_COMMANDS = 4096;
+    // Must match kNv2aGpuDrawMaxCommands in include/cairn/nv2a_pgraph.hpp.
+    private static final int MAX_COMMANDS = 1024;
 
     private static final int CMD_CLEAR = 1;
     private static final int CMD_TRIANGLE = 2;
+
+    private static final int VERTEX_FLOATS = 9;  // x, y, z, r, g, b, a, u, v
+    private static final int VERTEX_BYTES = VERTEX_FLOATS * 4;
+    private static final int MAX_BATCH_VERTICES = MAX_COMMANDS * 6;
+    private static final int VBO_BYTES = MAX_BATCH_VERTICES * VERTEX_BYTES;
+
+    private static final int BATCH_NONE = 0;
+    private static final int BATCH_CLEAR_QUADS = 1;
+    private static final int BATCH_TRIANGLES = 2;
 
     // Screen-space pixels (top-left origin, y down) -> clip space. z is 0..1
     // (smaller = nearer), mapped to NDC -1..1 so the default depth range puts
@@ -91,10 +116,50 @@ final class GlesPgraphRenderer {
     private int vao = 0;
     private final int[] textures = new int[MAX_TEXTURES];
     private int textureCount = 0;
+    // One reusable batch vertex buffer (float x, y, z, r, g, b, a, u, v):
+    // up to MAX_COMMANDS clear quads (6 vertices each) or MAX_COMMANDS
+    // triangles (3 vertices each) fit in one batch.
     private final FloatBuffer vertexScratch =
-            ByteBuffer.allocateDirect(27 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+            ByteBuffer.allocateDirect(VBO_BYTES).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private int attachedColorTexture = 0;
     private boolean ready = false;
+
+    // --- current batch state (render thread only) ---
+    private int batchKind = BATCH_NONE;
+    private int batchVertexCount = 0;
+    private int batchItemCount = 0;
+    private int batchClearFlags = 0;
+    private int batchChannelMask = 0;
+    private int batchClearColor = 0;
+    private int batchClearDepthBits = 0;
+    private int batchTriFlags = 0;
+    private int batchTriColorMask = 0;
+    private int batchTriDepthFunc = 0;
+    private int batchClipX0 = 0;
+    private int batchClipY0 = 0;
+    private int batchClipX1 = 0;
+    private int batchClipY1 = 0;
+    private int batchTextureIndex = -1;
+
+    // --- per-frame and per-window diagnostics (render thread only) ---
+    private int frameCommands = 0;
+    private int frameClears = 0;
+    private int frameFullClears = 0;
+    private int frameQuadBatches = 0;
+    private int frameQuads = 0;
+    private int frameTriangles = 0;
+    private int frameTriBatches = 0;
+    private int frameDrawCalls = 0;
+    private long windowFrames = 0;
+    private long windowRenderNs = 0;
+    private long windowCommands = 0;
+    private long windowClears = 0;
+    private long windowFullClears = 0;
+    private long windowQuadBatches = 0;
+    private long windowQuads = 0;
+    private long windowTriangles = 0;
+    private long windowTriBatches = 0;
+    private long windowDrawCalls = 0;
 
     /** GL id of the offscreen FBO used as the 3D render target. */
     int framebufferId() {
@@ -173,13 +238,13 @@ final class GlesPgraphRenderer {
             }
             GLES30.glBindVertexArray(vao);
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo);
-            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, 3 * 9 * 4, null, GLES30.GL_DYNAMIC_DRAW);
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, VBO_BYTES, null, GLES30.GL_DYNAMIC_DRAW);
             GLES30.glEnableVertexAttribArray(0);
-            GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 36, 0);
+            GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, VERTEX_BYTES, 0);
             GLES30.glEnableVertexAttribArray(1);
-            GLES30.glVertexAttribPointer(1, 4, GLES30.GL_FLOAT, false, 36, 12);
+            GLES30.glVertexAttribPointer(1, 4, GLES30.GL_FLOAT, false, VERTEX_BYTES, 12);
             GLES30.glEnableVertexAttribArray(2);
-            GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, 36, 28);
+            GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, VERTEX_BYTES, 28);
             GLES30.glBindVertexArray(0);
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0);
 
@@ -203,6 +268,7 @@ final class GlesPgraphRenderer {
                 GLES30.glGenTextures(MAX_TEXTURES, textures, 0);
             }
             attachedColorTexture = 0;
+            batchKind = BATCH_NONE;
             ready = true;
             return true;
         } catch (Throwable error) {
@@ -266,6 +332,156 @@ final class GlesPgraphRenderer {
         return prog;
     }
 
+    // --- batching (mirrors planGpuDrawBatches() in src/nv2a_gpu_drawlist.cpp) ---
+
+    private void beginBatch(int kind) {
+        batchKind = kind;
+        batchVertexCount = 0;
+        batchItemCount = 0;
+        vertexScratch.clear();
+    }
+
+    private boolean sameClearState(int clearFlags, int channelMask, int color, float depth) {
+        return batchClearFlags == clearFlags && batchChannelMask == channelMask &&
+                batchClearColor == color &&
+                batchClearDepthBits == Float.floatToRawIntBits(depth);
+    }
+
+    private boolean sameTriangleState(int flags, int colorMask, int depthFuncValue,
+                                      int clipX0, int clipY0, int clipX1, int clipY1,
+                                      int textureIndex) {
+        return batchTriFlags == flags && batchTriColorMask == colorMask &&
+                batchTriDepthFunc == depthFuncValue && batchClipX0 == clipX0 &&
+                batchClipY0 == clipY0 && batchClipX1 == clipX1 && batchClipY1 == clipY1 &&
+                batchTextureIndex == textureIndex;
+    }
+
+    private void flushBatch() {
+        final int kind = batchKind;
+        if (kind == BATCH_NONE) {
+            return;
+        }
+        batchKind = BATCH_NONE;
+        final int vertexCount = batchVertexCount;
+        final int items = batchItemCount;
+        if (vertexCount > 0) {
+            vertexScratch.flip();
+            if (kind == BATCH_CLEAR_QUADS) {
+                // One quad per merged CLEAR rectangle: exactly the same colour
+                // mask / depth mask / depth value semantics as the per-command
+                // scissored glClear it replaces, without touching scissor state
+                // and with a single vertex upload + draw call for the whole run.
+                GLES30.glDisable(GLES30.GL_SCISSOR_TEST);
+                final boolean clearColor = (batchClearFlags & 1) != 0;
+                final boolean clearDepth = (batchClearFlags & 2) != 0;
+                if (clearColor) {
+                    GLES30.glColorMask((batchChannelMask & 1) != 0, (batchChannelMask & 2) != 0,
+                            (batchChannelMask & 4) != 0, true);
+                } else {
+                    GLES30.glColorMask(false, false, false, false);
+                }
+                if (clearDepth) {
+                    // Depth writes require GL_DEPTH_TEST enabled: ALWAYS lets
+                    // every quad fragment write the clear depth value.
+                    GLES30.glEnable(GLES30.GL_DEPTH_TEST);
+                    GLES30.glDepthFunc(GLES30.GL_ALWAYS);
+                    GLES30.glDepthMask(true);
+                } else {
+                    GLES30.glDisable(GLES30.GL_DEPTH_TEST);
+                    GLES30.glDepthMask(false);
+                }
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0);
+                GLES30.glUniform1i(uHasTextureLoc, 0);
+                uploadAndDraw(vertexCount);
+                ++frameQuadBatches;
+                frameQuads += items;
+                ++frameDrawCalls;
+            } else {
+                final boolean depthTest = (batchTriFlags & 1) != 0;
+                final boolean depthWrite = (batchTriFlags & 2) != 0;
+                final boolean bilinear = (batchTriFlags & 4) != 0;
+                final boolean hasTexture = batchTextureIndex >= 0;
+                GLES30.glEnable(GLES30.GL_SCISSOR_TEST);
+                GLES30.glScissor(batchClipX0, HEIGHT - batchClipY1,
+                        batchClipX1 - batchClipX0, batchClipY1 - batchClipY0);
+                if (depthTest) {
+                    GLES30.glEnable(GLES30.GL_DEPTH_TEST);
+                    GLES30.glDepthFunc(0x0200 + batchTriDepthFunc);
+                } else {
+                    GLES30.glDisable(GLES30.GL_DEPTH_TEST);
+                }
+                GLES30.glDepthMask(depthWrite);
+                GLES30.glColorMask((batchTriColorMask & 1) != 0, (batchTriColorMask & 2) != 0,
+                        (batchTriColorMask & 4) != 0, true);
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+                if (hasTexture) {
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[batchTextureIndex]);
+                    final int glFilter = bilinear ? GLES30.GL_LINEAR : GLES30.GL_NEAREST;
+                    GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER,
+                            glFilter);
+                    GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER,
+                            glFilter);
+                } else {
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0);
+                }
+                GLES30.glUniform1i(uHasTextureLoc, hasTexture ? 1 : 0);
+                uploadAndDraw(vertexCount);
+                ++frameTriBatches;
+                ++frameDrawCalls;
+            }
+        }
+        vertexScratch.clear();
+        batchVertexCount = 0;
+        batchItemCount = 0;
+    }
+
+    private void uploadAndDraw(int vertexCount) {
+        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0,
+                vertexCount * VERTEX_FLOATS * 4, vertexScratch);
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, vertexCount);
+    }
+
+    /** Appends the two triangles covering pixel rectangle x0..x1, y0..y1. */
+    private void putClearQuad(int x0, int y0, int x1, int y1, float z,
+                              float r, float g, float b) {
+        final float left = x0;
+        final float top = y0;
+        final float right = x1 + 1;
+        final float bottom = y1 + 1;
+        putVertex(left, top, z, r, g, b);
+        putVertex(right, top, z, r, g, b);
+        putVertex(left, bottom, z, r, g, b);
+        putVertex(right, top, z, r, g, b);
+        putVertex(right, bottom, z, r, g, b);
+        putVertex(left, bottom, z, r, g, b);
+        batchVertexCount += 6;
+    }
+
+    private void putVertex(float x, float y, float z, float r, float g, float b) {
+        vertexScratch.put(x).put(y).put(z).put(r).put(g).put(b).put(1.0f).put(0.0f).put(0.0f);
+    }
+
+    /** Fast path: one full-surface glClear (no scissor, fast-clear friendly). */
+    private void drawFullClear(int flags, int color, float depth) {
+        final boolean clearColor = (flags & 1) != 0;
+        final boolean clearDepth = (flags & 2) != 0;
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST);
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST);
+        int clearBits = 0;
+        if (clearColor) {
+            GLES30.glColorMask(true, true, true, true);
+            GLES30.glClearColor(((color >> 16) & 0xFF) / 255.0f,
+                    ((color >> 8) & 0xFF) / 255.0f, (color & 0xFF) / 255.0f, 1.0f);
+            clearBits |= GLES30.GL_COLOR_BUFFER_BIT;
+        }
+        if (clearDepth) {
+            GLES30.glDepthMask(true);
+            GLES30.glClearDepthf(depth);
+            clearBits |= GLES30.GL_DEPTH_BUFFER_BIT;
+        }
+        GLES30.glClear(clearBits);
+    }
+
     /**
      * Renders the serialised drawlist in {@code drawList} into the offscreen
      * FBO whose colour attachment is {@code colorTexture} (a 640x480 RGBA8
@@ -278,6 +494,7 @@ final class GlesPgraphRenderer {
         if (!ready || drawList == null || colorTexture == 0 || byteCount < 20) {
             return false;
         }
+        final long renderStartNs = System.nanoTime();
         try {
             final int magic = drawList.getInt(0);
             final int version = drawList.getInt(4);
@@ -349,6 +566,18 @@ final class GlesPgraphRenderer {
             GLES30.glUniform2f(uViewportLoc, (float) WIDTH, (float) HEIGHT);
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
             GLES30.glUniform1i(uTextureLoc, 0);
+            GLES30.glBindVertexArray(vao);
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo);
+            batchKind = BATCH_NONE;
+            vertexScratch.clear();
+            frameCommands = 0;
+            frameClears = 0;
+            frameFullClears = 0;
+            frameQuadBatches = 0;
+            frameQuads = 0;
+            frameTriangles = 0;
+            frameTriBatches = 0;
+            frameDrawCalls = 0;
 
             for (int commandIndex = 0; commandIndex < commandCount; ++commandIndex) {
                 if (cursor + 4 > byteCount) {
@@ -371,37 +600,38 @@ final class GlesPgraphRenderer {
                     cursor += 20;
                     final boolean clearColor = (flags & 1) != 0;
                     final boolean clearDepth = (flags & 2) != 0;
-                    if (!clearColor && !clearDepth) {
+                    if ((!clearColor && !clearDepth) || x1 < x0 || y1 < y0) {
+                        continue;  // no-op clear (matches the native planner)
+                    }
+                    ++frameCommands;
+                    ++frameClears;
+                    final boolean fullSurface =
+                            x0 == 0 && y0 == 0 && x1 >= WIDTH - 1 && y1 >= HEIGHT - 1;
+                    if (fullSurface && (!clearColor || (colorMask & 7) == 7)) {
+                        flushBatch();
+                        drawFullClear(flags, color, depth);
+                        ++frameFullClears;
+                        ++frameDrawCalls;
                         continue;
                     }
-                    final int scissorW = x1 - x0 + 1;
-                    final int scissorH = y1 - y0 + 1;
-                    if (scissorW <= 0 || scissorH <= 0) {
-                        continue;
+                    if (batchKind != BATCH_CLEAR_QUADS ||
+                            !sameClearState(flags, colorMask, color, depth)) {
+                        flushBatch();
+                        beginBatch(BATCH_CLEAR_QUADS);
+                        batchClearFlags = flags;
+                        batchChannelMask = colorMask;
+                        batchClearColor = color;
+                        batchClearDepthBits = Float.floatToRawIntBits(depth);
                     }
-                    GLES30.glEnable(GLES30.GL_SCISSOR_TEST);
-                    // GL scissor origin is bottom-left; the drawlist rect is
-                    // top-left inclusive.
-                    GLES30.glScissor(x0, HEIGHT - 1 - y1, scissorW, scissorH);
-                    GLES30.glDisable(GLES30.GL_DEPTH_TEST);
-                    final float r = ((color >> 16) & 0xFF) / 255.0f;
-                    final float g = ((color >> 8) & 0xFF) / 255.0f;
-                    final float b = (color & 0xFF) / 255.0f;
-                    GLES30.glClearColor(r, g, b, 1.0f);
-                    int clearBits = 0;
-                    if (clearColor) {
-                        final boolean mr = (colorMask & 1) != 0;
-                        final boolean mg = (colorMask & 2) != 0;
-                        final boolean mb = (colorMask & 4) != 0;
-                        GLES30.glColorMask(mr, mg, mb, true);
-                        clearBits |= GLES30.GL_COLOR_BUFFER_BIT;
+                    if (batchVertexCount + 6 > MAX_BATCH_VERTICES) {
+                        Log.w(TAG, "GLES pgraph: clear batch overflow");
+                        return false;
                     }
-                    if (clearDepth) {
-                        GLES30.glDepthMask(true);
-                        GLES30.glClearDepthf(depth);
-                        clearBits |= GLES30.GL_DEPTH_BUFFER_BIT;
-                    }
-                    GLES30.glClear(clearBits);
+                    putClearQuad(x0, y0, x1, y1, depth,
+                            ((color >> 16) & 0xFF) / 255.0f,
+                            ((color >> 8) & 0xFF) / 255.0f,
+                            (color & 0xFF) / 255.0f);
+                    ++batchItemCount;
                 } else if (type == CMD_TRIANGLE) {
                     if (cursor + 124 > byteCount) {
                         return false;
@@ -413,54 +643,45 @@ final class GlesPgraphRenderer {
                     final int textureIndex = drawList.getShort(cursor + 12) & 0xFFFF;
                     final int vertexBase = cursor + 16;
                     cursor += 124;
-                    final int scissorW = clipX1 - clipX0;
-                    final int scissorH = clipY1 - clipY0;
-                    if (scissorW <= 0 || scissorH <= 0) {
-                        continue;
+                    if (clipX1 <= clipX0 || clipY1 <= clipY0) {
+                        continue;  // empty clip rectangle (matches the native planner)
                     }
-                    GLES30.glEnable(GLES30.GL_SCISSOR_TEST);
-                    GLES30.glScissor(clipX0, HEIGHT - clipY1, scissorW, scissorH);
-                    final boolean depthTest = (flags & 1) != 0;
-                    final boolean depthWrite = (flags & 2) != 0;
-                    final boolean bilinear = (flags & 4) != 0;
                     final boolean hasTexture = (flags & 8) != 0 && textureIndex < textureCount;
                     if ((flags & 8) != 0 && textureIndex >= textureCount) {
                         return false;
                     }
-                    if (depthTest) {
-                        GLES30.glEnable(GLES30.GL_DEPTH_TEST);
-                        GLES30.glDepthFunc(0x0200 + depthFuncValue);
-                    } else {
-                        GLES30.glDisable(GLES30.GL_DEPTH_TEST);
+                    ++frameCommands;
+                    ++frameTriangles;
+                    final int batchTexture = hasTexture ? textureIndex : -1;
+                    if (batchKind != BATCH_TRIANGLES ||
+                            !sameTriangleState(flags, colorMask, depthFuncValue,
+                                    clipX0, clipY0, clipX1, clipY1, batchTexture)) {
+                        flushBatch();
+                        beginBatch(BATCH_TRIANGLES);
+                        batchTriFlags = flags;
+                        batchTriColorMask = colorMask;
+                        batchTriDepthFunc = depthFuncValue;
+                        batchClipX0 = clipX0;
+                        batchClipY0 = clipY0;
+                        batchClipX1 = clipX1;
+                        batchClipY1 = clipY1;
+                        batchTextureIndex = batchTexture;
                     }
-                    GLES30.glDepthMask(depthWrite);
-                    GLES30.glColorMask((colorMask & 1) != 0, (colorMask & 2) != 0,
-                            (colorMask & 4) != 0, true);
-                    if (hasTexture) {
-                        GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[textureIndex]);
-                        final int glFilter = bilinear ? GLES30.GL_LINEAR : GLES30.GL_NEAREST;
-                        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER,
-                                glFilter);
-                        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER,
-                                glFilter);
+                    if (batchVertexCount + 3 > MAX_BATCH_VERTICES) {
+                        Log.w(TAG, "GLES pgraph: triangle batch overflow");
+                        return false;
                     }
-                    GLES30.glUniform1i(uHasTextureLoc, hasTexture ? 1 : 0);
-
-                    vertexScratch.position(0);
                     for (int k = 0; k < 27; ++k) {
                         vertexScratch.put(drawList.getFloat(vertexBase + k * 4));
                     }
-                    vertexScratch.position(0);
-                    GLES30.glBindVertexArray(vao);
-                    GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbo);
-                    GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, 3 * 9 * 4, vertexScratch);
-                    GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3);
+                    batchVertexCount += 3;
+                    ++batchItemCount;
                 } else {
                     Log.w(TAG, "GLES pgraph: unknown command type " + type);
                     return false;
                 }
             }
+            flushBatch();
 
             GLES30.glBindVertexArray(0);
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0);
@@ -474,14 +695,53 @@ final class GlesPgraphRenderer {
                 Log.w(TAG, "GLES pgraph: GL error 0x" + Integer.toHexString(error));
                 return false;
             }
-            // Keep the FBO attached (and bound) only when the caller asked to
-            // copy the rendered frame; callers needing the default framebuffer
-            // re-bind it in GlesPresenter.
+            windowFrames++;
+            windowRenderNs += System.nanoTime() - renderStartNs;
+            windowCommands += frameCommands;
+            windowClears += frameClears;
+            windowFullClears += frameFullClears;
+            windowQuadBatches += frameQuadBatches;
+            windowQuads += frameQuads;
+            windowTriangles += frameTriangles;
+            windowTriBatches += frameTriBatches;
+            windowDrawCalls += frameDrawCalls;
             return true;
         } catch (Throwable error) {
             Log.w(TAG, "GLES pgraph: render failed", error);
             return false;
         }
+    }
+
+    /**
+     * Compact diagnostic summary of the frames rendered since the previous
+     * call (or null when none), for the periodic (every ~10 s) GPU3D log line:
+     * draw calls per frame compared with the raw command count shows how well
+     * the CLEAR/TRIANGLE batching collapsed the frame. Resets the window.
+     */
+    String consumeStatsSummary() {
+        if (windowFrames == 0) {
+            return null;
+        }
+        final String summary = String.format(Locale.US,
+                "GLES3D %d frames, %.2f ms/frame, %.1f drawCalls/frame, %.1f cmds/frame" +
+                        " (clear %d -> fullClear %d + quadBatch %d [%d quads], tri %d -> batch %d)",
+                windowFrames,
+                windowRenderNs / 1.0e6 / (double) windowFrames,
+                (double) windowDrawCalls / (double) windowFrames,
+                (double) windowCommands / (double) windowFrames,
+                windowClears, windowFullClears, windowQuadBatches, windowQuads,
+                windowTriangles, windowTriBatches);
+        windowFrames = 0;
+        windowRenderNs = 0;
+        windowCommands = 0;
+        windowClears = 0;
+        windowFullClears = 0;
+        windowQuadBatches = 0;
+        windowQuads = 0;
+        windowTriangles = 0;
+        windowTriBatches = 0;
+        windowDrawCalls = 0;
+        return summary;
     }
 
     /** Releases every GL object (safe to call more than once). */
@@ -543,6 +803,7 @@ final class GlesPgraphRenderer {
         } finally {
             attachedColorTexture = 0;
             textureCount = 0;
+            batchKind = BATCH_NONE;
             ready = false;
         }
     }

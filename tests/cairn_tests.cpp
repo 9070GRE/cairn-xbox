@@ -12239,7 +12239,315 @@ void testPhase17GpuDrawlistOffload() {
     }
 }
 
-int main() {
+// ---------------------------------------------------------------------------
+// Phase 18: GPU drawlist batch plan — adjacent same-state CLEARs collapse into
+// one ClearQuads draw, full-surface clears stay fast glClear, adjacent
+// same-state triangles collapse into one Triangles draw, and the command order
+// is never changed.
+// ---------------------------------------------------------------------------
+
+void testPhase18GpuBatchPlan() {
+    auto clearCmd = [](std::uint16_t x0, std::uint16_t y0, std::uint16_t x1, std::uint16_t y1,
+                       std::uint32_t color, float depth, std::uint8_t flags, std::uint8_t mask) {
+        PgraphDrawCommand c;
+        c.type = PgraphDrawCommand::Type::Clear;
+        c.x0 = x0;
+        c.y0 = y0;
+        c.x1 = x1;
+        c.y1 = y1;
+        c.color = color;
+        c.depth = depth;
+        c.clearFlags = flags;
+        c.channelMask = mask;
+        return c;
+    };
+    auto triCmd = [](float ox, float clipX0, std::uint8_t depthTest, std::uint8_t depthFunc,
+                     std::uint8_t depthMask, std::uint8_t colorMask, std::uint16_t textureIndex,
+                     std::uint8_t bilinear) {
+        PgraphDrawCommand c;
+        c.type = PgraphDrawCommand::Type::Triangle;
+        for (int i = 0; i < 3; ++i) {
+            c.v[i].x = ox + static_cast<float>(i) * 10.0F;
+            c.v[i].y = 10.0F + static_cast<float>(i) * 10.0F;
+            c.v[i].z = 0.5F;
+            c.v[i].r = 1.0F;
+            c.v[i].g = 0.5F;
+            c.v[i].b = 0.25F;
+            c.v[i].a = 1.0F;
+        }
+        c.clipX0 = clipX0;
+        c.clipY0 = 0U;
+        c.clipX1 = 640U;
+        c.clipY1 = 480U;
+        c.depthTest = depthTest;
+        c.depthFunc = depthFunc;
+        c.depthMask = depthMask;
+        c.colorMask = colorMask;
+        c.textureIndex = textureIndex;
+        c.textureBilinear = bilinear;
+        return c;
+    };
+    auto isNoop = [](const PgraphDrawCommand& c) {
+        if (c.type == PgraphDrawCommand::Type::Clear) {
+            const bool color = (c.clearFlags & 1U) != 0U;
+            const bool depth = (c.clearFlags & 2U) != 0U;
+            return (!color && !depth) || c.x1 < c.x0 || c.y1 < c.y0;
+        }
+        if (c.type == PgraphDrawCommand::Type::Triangle) {
+            return c.clipX1 <= c.clipX0 || c.clipY1 <= c.clipY0;
+        }
+        return true;
+    };
+    // Walks the plan and checks that it covers every non-no-op command exactly
+    // once, in order, with a matching state (the semantic contract of the
+    // batched GL renderer).
+    auto verifyPlan = [&isNoop](const std::vector<PgraphDrawCommand>& commands,
+                                const std::vector<PgraphGpuBatch>& plan) {
+        std::size_t next = 0;
+        for (const PgraphGpuBatch& batch : plan) {
+            while (next < commands.size() && isNoop(commands[next])) {
+                ++next;
+            }
+            CHECK(batch.commandCount > 0U);
+            CHECK(next == batch.firstCommand);
+            if (next != batch.firstCommand) {
+                return;
+            }
+            for (std::uint32_t k = 0; k < batch.commandCount; ++k) {
+                while (next < commands.size() && isNoop(commands[next])) {
+                    ++next;
+                }
+                CHECK(next < commands.size());
+                if (next >= commands.size()) {
+                    return;
+                }
+                const PgraphDrawCommand& c = commands[next];
+                if (batch.kind == PgraphGpuBatchKind::Triangles) {
+                    CHECK(c.type == PgraphDrawCommand::Type::Triangle);
+                    CHECK(batch.clipX0 == c.clipX0 && batch.clipY0 == c.clipY0 &&
+                          batch.clipX1 == c.clipX1 && batch.clipY1 == c.clipY1);
+                    CHECK(batch.depthTest == c.depthTest && batch.depthFunc == c.depthFunc &&
+                          batch.depthMask == c.depthMask && batch.colorMask == c.colorMask);
+                    CHECK(batch.textureIndex == c.textureIndex &&
+                          batch.textureBilinear == c.textureBilinear);
+                } else {
+                    CHECK(c.type == PgraphDrawCommand::Type::Clear);
+                    CHECK(batch.clearFlags == c.clearFlags && batch.channelMask == c.channelMask &&
+                          batch.clearColor == c.color);
+                    CHECK(batch.clearDepth == c.depth);
+                }
+                ++next;
+            }
+        }
+        while (next < commands.size() && isNoop(commands[next])) {
+            ++next;
+        }
+        CHECK(next == commands.size());
+    };
+
+    // --- 1) Empty plan ---
+    CHECK(planGpuDrawBatches({}).empty());
+    {
+        PgraphDrawCommand unknown;
+        unknown.type = static_cast<PgraphDrawCommand::Type>(9);
+        CHECK(planGpuDrawBatches({unknown}).empty());
+    }
+
+    // --- 2) Consecutive same-state partial clears collapse into one batch ---
+    {
+        const std::vector<PgraphDrawCommand> commands = {
+            clearCmd(10, 20, 14, 24, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),
+            clearCmd(30, 20, 34, 24, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),
+            clearCmd(50, 20, 54, 24, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),
+        };
+        const std::vector<PgraphGpuBatch> plan = planGpuDrawBatches(commands);
+        CHECK(plan.size() == 1U);
+        CHECK(plan[0].kind == PgraphGpuBatchKind::ClearQuads);
+        CHECK(plan[0].firstCommand == 0U);
+        CHECK(plan[0].commandCount == 3U);
+        CHECK(plan[0].clearFlags == 1U);
+        CHECK(plan[0].channelMask == 0x0FU);
+        CHECK(plan[0].clearColor == 0xFFFFFFFFU);
+        CHECK(plan[0].clearDepth == 1.0F);
+        verifyPlan(commands, plan);
+    }
+
+    // --- 3) Every state change splits the clear run ---
+    {
+        const std::vector<PgraphDrawCommand> commands = {
+            clearCmd(0, 0, 9, 9, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),
+            clearCmd(0, 10, 9, 19, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),   // same run (count 2)
+            clearCmd(0, 20, 9, 29, 0xFF00FF00U, 1.0F, 1U, 0x0FU),   // colour changed
+            clearCmd(0, 30, 9, 39, 0xFF00FF00U, 1.0F, 1U, 0x07U),   // mask changed
+            clearCmd(0, 40, 9, 49, 0xFF00FF00U, 1.0F, 3U, 0x07U),   // depth flag added
+            clearCmd(0, 50, 9, 59, 0xFF00FF00U, 0.5F, 3U, 0x07U),   // depth value changed
+            clearCmd(0, 60, 9, 69, 0xFF00FF00U, 0.5F, 3U, 0x07U),   // same run (count 2)
+            clearCmd(0, 70, 9, 79, 0xFF00FF00U, 0.5F, 2U, 0x07U),   // colour flag dropped
+        };
+        const std::vector<PgraphGpuBatch> plan = planGpuDrawBatches(commands);
+        CHECK(plan.size() == 6U);
+        CHECK(plan[0].commandCount == 2U);
+        CHECK(plan[1].commandCount == 1U);
+        CHECK(plan[1].clearColor == 0xFF00FF00U);
+        CHECK(plan[2].channelMask == 0x07U);
+        CHECK(plan[3].clearFlags == 3U);
+        CHECK(plan[4].clearDepth == 0.5F);
+        CHECK(plan[4].commandCount == 2U);
+        CHECK(plan[5].clearFlags == 2U);
+        for (const PgraphGpuBatch& batch : plan) {
+            CHECK(batch.kind == PgraphGpuBatchKind::ClearQuads);
+        }
+        verifyPlan(commands, plan);
+    }
+
+    // --- 4) Full-surface clears are fast single glClear batches ---
+    {
+        const std::vector<PgraphDrawCommand> commands = {
+            clearCmd(0, 0, 639, 479, 0xFF102030U, 1.0F, 3U, 0x0FU),  // FullClear (colour+depth)
+            clearCmd(10, 10, 20, 20, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),  // ClearQuads
+            clearCmd(30, 10, 40, 20, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),  // merged with previous
+            clearCmd(0, 0, 639, 479, 0x00000000U, 0.0F, 1U, 0x0FU),  // FullClear colour only
+            clearCmd(0, 0, 639, 479, 0x00000000U, 0.25F, 2U, 0x00U),  // FullClear depth only
+            clearCmd(0, 0, 639, 479, 0xFF445566U, 1.0F, 1U, 0x01U),  // partial mask -> quad
+            clearCmd(0, 0, 639, 479, 0xFF445566U, 1.0F, 1U, 0x01U),  // merged with previous
+        };
+        const std::vector<PgraphGpuBatch> plan = planGpuDrawBatches(commands);
+        CHECK(plan.size() == 5U);
+        CHECK(plan[0].kind == PgraphGpuBatchKind::FullClear);
+        CHECK(plan[0].commandCount == 1U);
+        CHECK(plan[0].clearFlags == 3U);
+        CHECK(plan[1].kind == PgraphGpuBatchKind::ClearQuads);
+        CHECK(plan[1].firstCommand == 1U);
+        CHECK(plan[1].commandCount == 2U);
+        CHECK(plan[2].kind == PgraphGpuBatchKind::FullClear);
+        CHECK(plan[2].clearFlags == 1U);
+        CHECK(plan[3].kind == PgraphGpuBatchKind::FullClear);
+        CHECK(plan[3].clearFlags == 2U);
+        CHECK(plan[4].kind == PgraphGpuBatchKind::ClearQuads);
+        CHECK(plan[4].firstCommand == 5U);
+        CHECK(plan[4].commandCount == 2U);
+        CHECK(plan[4].channelMask == 0x01U);
+        verifyPlan(commands, plan);
+    }
+
+    // --- 5) Adjacent same-state triangles collapse; state changes split ---
+    {
+        const std::vector<PgraphDrawCommand> commands = {
+            triCmd(0.0F, 0U, 1U, 3U, 1U, 7U, 0xFFFFU, 0U),
+            triCmd(100.0F, 0U, 1U, 3U, 1U, 7U, 0xFFFFU, 0U),   // same run (count 2)
+            triCmd(200.0F, 10U, 1U, 3U, 1U, 7U, 0xFFFFU, 0U),  // clip changed
+            triCmd(300.0F, 10U, 1U, 1U, 1U, 7U, 0xFFFFU, 0U),  // depthFunc changed
+            triCmd(400.0F, 10U, 0U, 1U, 1U, 7U, 0xFFFFU, 0U),  // depthTest dropped
+            triCmd(500.0F, 10U, 0U, 1U, 1U, 7U, 0xFFFFU, 0U),  // same run (count 2)
+            triCmd(600.0F, 10U, 0U, 1U, 0U, 7U, 0xFFFFU, 0U),  // depthMask dropped
+            triCmd(700.0F, 10U, 0U, 1U, 0U, 3U, 0xFFFFU, 0U),  // colour mask changed
+            triCmd(800.0F, 10U, 0U, 1U, 0U, 3U, 0U, 0U),       // texture bound
+            triCmd(900.0F, 10U, 0U, 1U, 0U, 3U, 0U, 0U),       // same run (count 2)
+            triCmd(1000.0F, 10U, 0U, 1U, 0U, 3U, 0U, 1U),      // bilinear changed
+            triCmd(1100.0F, 10U, 0U, 1U, 0U, 3U, 1U, 1U),      // texture index changed
+        };
+        const std::vector<PgraphGpuBatch> plan = planGpuDrawBatches(commands);
+        CHECK(plan.size() == 9U);
+        CHECK(plan[0].kind == PgraphGpuBatchKind::Triangles);
+        CHECK(plan[0].commandCount == 2U);
+        CHECK(plan[0].clipX0 == 0U && plan[0].depthFunc == 3U && plan[0].depthTest == 1U);
+        CHECK(plan[1].clipX0 == 10U);
+        CHECK(plan[2].depthFunc == 1U);
+        CHECK(plan[3].depthTest == 0U);
+        CHECK(plan[3].commandCount == 2U);
+        CHECK(plan[4].depthMask == 0U);
+        CHECK(plan[5].colorMask == 3U);
+        CHECK(plan[6].textureIndex == 0U && plan[6].commandCount == 2U);
+        CHECK(plan[7].textureBilinear == 1U);
+        CHECK(plan[8].textureIndex == 1U);
+        for (const PgraphGpuBatch& batch : plan) {
+            CHECK(batch.kind == PgraphGpuBatchKind::Triangles);
+        }
+        verifyPlan(commands, plan);
+    }
+
+    // --- 6) Order between clears and triangles is preserved exactly ---
+    {
+        const std::vector<PgraphDrawCommand> commands = {
+            clearCmd(0, 0, 639, 479, 0xFF000000U, 1.0F, 3U, 0x0FU),  // FullClear
+            clearCmd(10, 10, 19, 19, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),  // glyph 1
+            clearCmd(30, 10, 39, 19, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),  // glyph 2 (same run)
+            triCmd(0.0F, 0U, 1U, 3U, 1U, 7U, 0xFFFFU, 0U),           // triangle in the middle
+            triCmd(100.0F, 0U, 1U, 3U, 1U, 7U, 0xFFFFU, 0U),         // same run as the previous one
+            clearCmd(50, 10, 59, 19, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),  // must NOT merge with glyph 1-2
+            clearCmd(70, 10, 79, 19, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),  // merges with the 3rd clear
+            triCmd(200.0F, 0U, 1U, 3U, 1U, 7U, 0xFFFFU, 0U),         // must NOT merge with the first two
+        };
+        const std::vector<PgraphGpuBatch> plan = planGpuDrawBatches(commands);
+        CHECK(plan.size() == 5U);
+        CHECK(plan[0].kind == PgraphGpuBatchKind::FullClear);
+        CHECK(plan[1].kind == PgraphGpuBatchKind::ClearQuads && plan[1].commandCount == 2U);
+        CHECK(plan[2].kind == PgraphGpuBatchKind::Triangles && plan[2].commandCount == 2U);
+        CHECK(plan[3].kind == PgraphGpuBatchKind::ClearQuads && plan[3].commandCount == 2U);
+        CHECK(plan[4].kind == PgraphGpuBatchKind::Triangles && plan[4].commandCount == 1U);
+        CHECK(plan[1].firstCommand == 1U);
+        CHECK(plan[2].firstCommand == 3U);
+        CHECK(plan[3].firstCommand == 5U);
+        CHECK(plan[4].firstCommand == 7U);
+        verifyPlan(commands, plan);
+    }
+
+    // --- 7) No-op commands are skipped and do not break a run ---
+    {
+        const std::vector<PgraphDrawCommand> commands = {
+            clearCmd(10, 10, 19, 19, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),
+            clearCmd(10, 20, 19, 29, 0xFF000000U, 1.0F, 0U, 0x0FU),  // no colour/depth bits -> no-op
+            clearCmd(20, 10, 14, 10, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),  // empty rect (x1 < x0) -> no-op
+            clearCmd(30, 10, 39, 19, 0xFFFFFFFFU, 1.0F, 1U, 0x0FU),  // merges with the first
+            triCmd(0.0F, 0U, 1U, 3U, 1U, 7U, 0xFFFFU, 0U),
+            triCmd(100.0F, 640U, 1U, 3U, 1U, 7U, 0xFFFFU, 0U),      // empty clip -> no-op
+            triCmd(200.0F, 0U, 1U, 3U, 1U, 7U, 0xFFFFU, 0U),         // merges with the first triangle
+        };
+        const std::vector<PgraphGpuBatch> plan = planGpuDrawBatches(commands);
+        CHECK(plan.size() == 2U);
+        CHECK(plan[0].kind == PgraphGpuBatchKind::ClearQuads);
+        CHECK(plan[0].firstCommand == 0U);
+        CHECK(plan[0].commandCount == 2U);
+        CHECK(plan[1].kind == PgraphGpuBatchKind::Triangles);
+        CHECK(plan[1].firstCommand == 4U);
+        CHECK(plan[1].commandCount == 2U);
+        verifyPlan(commands, plan);
+    }
+
+    // --- 8) Captured nxdk-style text run: many white glyph rectangles -> 1 batch ---
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawCapture(true);
+        pg.processMethod(kNv097SetColorClearValue, 0x00000000U, memory);
+        pg.processMethod(kNv097SetClearRectHorizontal, 0U | (639U << 16), memory);
+        pg.processMethod(kNv097SetClearRectVertical, 0U | (479U << 16), memory);
+        pg.processMethod(kNv097ClearSurface, 0x000000F0U, memory);  // full surface black
+        pg.processMethod(kNv097SetColorClearValue, 0x00FFFFFFU, memory);
+        for (std::uint32_t i = 0; i < 40U; ++i) {
+            const std::uint32_t x = 8U + (i % 20U) * 12U;
+            const std::uint32_t y = 8U + (i / 20U) * 14U;
+            pg.processMethod(kNv097SetClearRectHorizontal,
+                             x | ((x + 5U) << 16), memory);
+            pg.processMethod(kNv097SetClearRectVertical,
+                             y | ((y + 9U) << 16), memory);
+            pg.processMethod(kNv097ClearSurface, 0x000000F0U, memory);  // 40 white glyph boxes
+        }
+        const std::vector<PgraphDrawCommand>& commands = pg.gpuDrawList();
+        CHECK(commands.size() == 41U);
+        const std::vector<PgraphGpuBatch> plan = planGpuDrawBatches(commands);
+        CHECK(plan.size() == 2U);
+        CHECK(plan[0].kind == PgraphGpuBatchKind::FullClear);
+        CHECK(plan[1].kind == PgraphGpuBatchKind::ClearQuads);
+        CHECK(plan[1].firstCommand == 1U);
+        CHECK(plan[1].commandCount == 40U);
+        CHECK(plan[1].clearColor == 0xFFFFFFFFU);
+        CHECK(plan[1].channelMask == 0x0FU);
+        verifyPlan(commands, plan);
+    }
+}
+
+int main() { 
     testReaderBasics();
     testXbeRetail();
     testXbeDebug();
@@ -12311,6 +12619,7 @@ int main() {
     testPhase15RegisterCombiners();
     testPhase16EarlyZAndPresenter();
     testPhase17GpuDrawlistOffload();
+    testPhase18GpuBatchPlan();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);
