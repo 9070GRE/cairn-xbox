@@ -16,6 +16,7 @@
 #include "cairn/inspect.hpp"
 #include "cairn/kernel_hle.hpp"
 #include "cairn/loader.hpp"
+#include "cairn/nv2a.hpp"
 #include "cairn/reader.hpp"
 #include "cairn/runtime.hpp"
 #include "cairn/xbe.hpp"
@@ -2838,6 +2839,349 @@ void testSessionGuestFramebuffer() {
     }
 }
 
+void testNv2a2D() {
+    // Register read/write through the GuestMemory MMIO hook.
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2a2D nv2a(static_cast<std::size_t>(kGuestRamSize));
+        CHECK(!memory.nv2a());
+        CHECK(nv2a.width() == 640U);
+        CHECK(nv2a.height() == 480U);
+        CHECK(!nv2a.enabled());
+        CHECK(!nv2a.dirty());
+        CHECK(nv2a.pcrtcStart() == 0U);
+
+        memory.attachNv2a(&nv2a);
+        CHECK(memory.nv2a() == &nv2a);
+
+        CHECK(Nv2a2D::isMmioAddress(kNv2aMmioBase));
+        CHECK(Nv2a2D::isMmioAddress(kNv2aMmioEnd - 1U));
+        CHECK(!Nv2a2D::isMmioAddress(kNv2aMmioEnd));
+        CHECK(!Nv2a2D::isMmioAddress(kNv2aMmioBase - 1U));
+        CHECK(Nv2a2D::isMmioRange(kNv2aRegPcrtcStart, 4U));
+        CHECK(!Nv2a2D::isMmioRange(kNv2aMmioEnd - 2U, 4U));
+        CHECK(!Nv2a2D::isMmioRange(kNv2aMmioEnd, 4U));
+        CHECK(!Nv2a2D::isMmioRange(0xFCFFFFFCU, 8U));
+
+        CHECK(putGuest32(memory, kNv2aRegPcrtcIntr, 0x00000004U));
+        CHECK(putGuest32(memory, kNv2aRegPcrtcIntrEn, 0x00FF00FFU));
+        CHECK(putGuest32(memory, kNv2aRegPfbCfg0, 0x0000BEEFU));
+        CHECK(putGuest32(memory, kNv2aRegPramdacBase + 0x40U, 0x12345678U));
+        CHECK(putGuest32(memory, 0xFD6F0000U, 0xA5A5A5A5U));  // misc stub register
+        CHECK(guestRead32(memory, kNv2aRegPcrtcIntr) == 0x00000004U);
+        CHECK(guestRead32(memory, kNv2aRegPcrtcIntrEn) == 0x00FF00FFU);
+        CHECK(guestRead32(memory, kNv2aRegPfbCfg0) == 0x0000BEEFU);
+        CHECK(guestRead32(memory, kNv2aRegPramdacBase + 0x40U) == 0x12345678U);
+        CHECK(guestRead32(memory, 0xFD6F0000U) == 0xA5A5A5A5U);
+        CHECK(guestRead32(memory, 0xFD770000U) == 0U);  // unwritten register reads 0
+        CHECK(guestRead32(memory, kNv2aRegCairnWidth) == 640U);
+        CHECK(guestRead32(memory, kNv2aRegCairnHeight) == 480U);
+        CHECK(nv2a.pcrtcIntr() == 4U);
+        CHECK(nv2a.pcrtcIntrEn() == 0x00FF00FFU);
+        CHECK(nv2a.pfbCfg0() == 0xBEEFU);
+        CHECK(nv2a.mmioWrites() == 5U);
+        CHECK(nv2a.mmioReads() == 8U);
+
+        // 16-bit partial write merges into the containing register.
+        std::array<std::byte, 2> half{};
+        half[0] = std::byte{0xCD};
+        half[1] = std::byte{0xAB};
+        CHECK(memory.write(kNv2aRegPfbCfg0, std::span<const std::byte>(half.data(), half.size())));
+        CHECK(guestRead32(memory, kNv2aRegPfbCfg0) == 0x0000ABCDU);
+        // 8-bit read of a byte inside a register.
+        std::byte low{};
+        CHECK(memory.read(kNv2aRegPcrtcIntrEn, std::span<std::byte>(&low, 1)));
+        CHECK(std::to_integer<std::uint8_t>(low) == 0xFFU);
+        CHECK(nv2a.mmioWrites() == 6U);
+        CHECK(nv2a.mmioReads() == 10U);
+
+        // Memory outside RAM and outside the NV2A aperture still fails.
+        CHECK(!memory.read(0xFCFFFFFCU, std::span<std::byte>(half.data(), 1)));
+        CHECK(!memory.read(0xFE000000U, std::span<std::byte>(half.data(), 1)));
+        CHECK(!memory.read(0x04000000U, std::span<std::byte>(half.data(), 1)));
+        CHECK(!putGuest32(memory, 0x04000000U, 1U));
+        CHECK(!putGuest32(memory, 0xFCFFFFFFU, 1U));
+        std::byte byte{};
+        CHECK(memory.read(0x1000U, std::span<std::byte>(&byte, 1)));
+        CHECK(memory.write(0x2000U, std::span<std::byte>(&byte, 1)));
+    }
+
+    // PCRTC_START selects a 640x480 XRGB8888 framebuffer in guest RAM and
+    // flushToFramebuffer() copies it with alpha-0xFF correction.
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2a2D nv2a(static_cast<std::size_t>(kGuestRamSize));
+        memory.attachNv2a(&nv2a);
+        Framebuffer fb(640, 480);
+        fb.clear(0xFF000000u);
+        CHECK(!fb.guestActive());
+        CHECK(!nv2a.flushToFramebuffer(memory, fb));  // PCRTC_START not written yet
+        CHECK(!fb.guestActive());
+        CHECK(nv2a.framesFlushed() == 0U);
+
+        constexpr std::uint32_t kFbOffset = 0x00800000U;
+        CHECK(putGuest32(memory, kFbOffset + 0U, 0x00112233U));   // alpha 0 -> 0xFF
+        CHECK(putGuest32(memory, kFbOffset + 4U, 0xFF445566U));   // explicit alpha kept
+        CHECK(putGuest32(memory, kFbOffset + 8U, 0x00000000U));   // black, alpha -> 0xFF
+        CHECK(putGuest32(memory, kFbOffset + (640U * 479U + 639U) * 4U, 0x00ABCDEFU));
+
+        CHECK(putGuest32(memory, kNv2aRegPcrtcStart, kFbOffset));
+        CHECK(nv2a.enabled());
+        CHECK(nv2a.dirty());
+        CHECK(nv2a.pcrtcStart() == kFbOffset);
+        CHECK(guestRead32(memory, kNv2aRegPcrtcStart) == kFbOffset);
+        CHECK(nv2a.frameBytes() == 640U * 480U * 4U);
+        CHECK(nv2a.flushToFramebuffer(memory, fb));
+        CHECK(!nv2a.dirty());
+        CHECK(nv2a.framesFlushed() == 1U);
+        CHECK(fb.guestActive());
+        CHECK(fb.getPixel(0, 0) == 0xFF112233U);
+        CHECK(fb.getPixel(1, 0) == 0xFF445566U);
+        CHECK(fb.getPixel(2, 0) == 0xFF000000U);
+        CHECK(fb.getPixel(639, 479) == 0xFFABCDEFU);
+        CHECK(fb.getPixel(10, 10) == 0xFF000000U);  // untouched RAM reads 0 -> opaque black
+        CHECK(nv2a.rejectedWrites() == 0U);
+
+        // Flushing again picks up later guest RAM edits at the same offset.
+        CHECK(putGuest32(memory, kFbOffset + 4U, 0x00010203U));
+        CHECK(nv2a.flushToFramebuffer(memory, fb));
+        CHECK(fb.getPixel(1, 0) == 0xFF010203U);
+        CHECK(nv2a.framesFlushed() == 2U);
+    }
+
+    // Upper address bits are masked off, and offsets whose range runs past
+    // 64 MiB RAM are rejected without disturbing the previous register state.
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2a2D nv2a(static_cast<std::size_t>(kGuestRamSize));
+        memory.attachNv2a(&nv2a);
+        Framebuffer fb(640, 480);
+        CHECK(putGuest32(memory, kNv2aRegPcrtcStart, 0x12800000U));
+        CHECK(nv2a.enabled());
+        CHECK(nv2a.pcrtcStart() == 0x02800000U);  // masked to 64 MiB, 4-byte aligned
+        CHECK(guestRead32(memory, kNv2aRegPcrtcStart) == 0x02800000U);
+        CHECK(putGuest32(memory, 0x02800000U, 0x00FEDCBAU));
+        CHECK(nv2a.flushToFramebuffer(memory, fb));
+        CHECK(fb.getPixel(0, 0) == 0xFFFEDCBAU);
+
+        // Unaligned value: low two bits are masked off as well.
+        CHECK(putGuest32(memory, kNv2aRegPcrtcStart, 0x00800003U));
+        CHECK(nv2a.pcrtcStart() == 0x00800000U);
+
+        nv2a.reset();
+        CHECK(!nv2a.enabled());
+        CHECK(nv2a.pcrtcStart() == 0U);
+        CHECK(nv2a.rejectedWrites() == 0U);
+        CHECK(nv2a.width() == 640U);
+        CHECK(nv2a.height() == 480U);
+
+        // 0x03FFFF00 + 1,228,800 bytes runs past 64 MiB -> rejected.
+        CHECK(putGuest32(memory, kNv2aRegPcrtcStart, 0x03FFFF00U));
+        CHECK(!nv2a.enabled());
+        CHECK(nv2a.rejectedWrites() == 1U);
+        CHECK(nv2a.pcrtcStart() == 0U);
+        CHECK(!nv2a.dirty());
+        // 0xFFFFFFFF masks to 0x03FFFFFC -> still out of range.
+        CHECK(putGuest32(memory, kNv2aRegPcrtcStart, 0xFFFFFFFFU));
+        CHECK(!nv2a.enabled());
+        CHECK(nv2a.rejectedWrites() == 2U);
+        CHECK(!nv2a.flushToFramebuffer(memory, fb));
+
+        // A valid write afterwards is accepted, and a later invalid write
+        // keeps the last valid offset active.
+        CHECK(putGuest32(memory, kNv2aRegPcrtcStart, 0x00800000U));
+        CHECK(nv2a.enabled());
+        CHECK(nv2a.rejectedWrites() == 2U);
+        CHECK(putGuest32(memory, kNv2aRegPcrtcStart, 0x03FFFF00U));
+        CHECK(nv2a.pcrtcStart() == 0x00800000U);
+        CHECK(nv2a.rejectedWrites() == 3U);
+        CHECK(nv2a.flushToFramebuffer(memory, fb));
+    }
+
+    // Optional CAIRNX width/height registers (16..640 x 16..480) with safe
+    // bounds checks and nearest scaling into the 640x480 host framebuffer.
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2a2D nv2a(static_cast<std::size_t>(kGuestRamSize));
+        memory.attachNv2a(&nv2a);
+        CHECK(putGuest32(memory, kNv2aRegCairnWidth, 320U));
+        CHECK(putGuest32(memory, kNv2aRegCairnHeight, 240U));
+        CHECK(nv2a.width() == 320U);
+        CHECK(nv2a.height() == 240U);
+        CHECK(putGuest32(memory, kNv2aRegCairnWidth, 1000U));  // above 640 -> rejected
+        CHECK(putGuest32(memory, kNv2aRegCairnWidth, 8U));     // below 16 -> rejected
+        CHECK(putGuest32(memory, kNv2aRegCairnHeight, 0U));
+        CHECK(nv2a.width() == 320U);
+        CHECK(nv2a.height() == 240U);
+        CHECK(nv2a.rejectedWrites() == 3U);
+        CHECK(guestRead32(memory, kNv2aRegCairnWidth) == 320U);
+        CHECK(guestRead32(memory, kNv2aRegCairnHeight) == 240U);
+
+        constexpr std::uint32_t kFbOffset = 0x00800000U;
+        CHECK(putGuest32(memory, kFbOffset + 0U, 0x00FF0000U));                        // (0,0) red
+        CHECK(putGuest32(memory, kFbOffset + (320U * 239U + 319U) * 4U, 0x000000FFU));  // (319,239) blue
+        CHECK(putGuest32(memory, kNv2aRegPcrtcStart, kFbOffset));
+        Framebuffer fb(640, 480);
+        CHECK(nv2a.flushToFramebuffer(memory, fb));
+        CHECK(fb.guestActive());
+        CHECK(fb.getPixel(0, 0) == 0xFFFF0000U);
+        CHECK(fb.getPixel(1, 0) == 0xFFFF0000U);
+        CHECK(fb.getPixel(639, 479) == 0xFF0000FFU);
+        CHECK(fb.getPixel(638, 478) == 0xFF0000FFU);
+        CHECK(fb.getPixel(320, 240) == 0xFF000000U);
+    }
+
+    // The x86 interpreter reaches NV2A registers through the same MMIO hook,
+    // and addresses outside RAM and the aperture still report memory faults.
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2a2D nv2a(static_cast<std::size_t>(kGuestRamSize));
+        memory.attachNv2a(&nv2a);
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emit8(0xBE);
+        b.emit32(kNv2aRegPcrtcIntrEn);                      // mov esi, 0xFD600140
+        b.emitBytes({0xC7, 0x06});
+        b.emit32(0x11223344U);                              // mov dword [esi], 0x11223344
+        b.emitBytes({0x8B, 0x06});                          // mov eax, [esi]
+        b.emit8(0xF4);                                      // hlt
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(state.eax == 0x11223344U);
+        CHECK(nv2a.pcrtcIntrEn() == 0x11223344U);
+
+        CpuState faultState = makeDirectState();
+        CodeBuilder fault;
+        fault.emitBytes({0x8B, 0x05});
+        fault.emit32(0xFCFFFFFFU);                          // mov eax, [0xFCFFFFFF]
+        fault.emit8(0xF4);
+        CHECK(loadDirectCode(memory, fault.bytes));
+        std::string faultError;
+        CHECK(!runDirect(memory, faultState, faultError));
+        CHECK(faultError.find("out of bounds") != std::string::npos);
+
+        CpuState ramFaultState = makeDirectState();
+        CodeBuilder ramFault;
+        ramFault.emitBytes({0x8B, 0x05});
+        ramFault.emit32(0x04000000U);                       // just above 64 MiB RAM
+        ramFault.emit8(0xF4);
+        CHECK(loadDirectCode(memory, ramFault.bytes));
+        std::string ramFaultError;
+        CHECK(!runDirect(memory, ramFaultState, ramFaultError));
+        CHECK(ramFaultError.find("out of bounds") != std::string::npos);
+
+        // The last dword of the aperture is valid MMIO and reads back 0.
+        CpuState edgeState = makeDirectState();
+        CodeBuilder edge;
+        edge.emitBytes({0x8B, 0x05});
+        edge.emit32(0xFDFFFFFCU);                           // mov eax, [0xFDFFFFFC]
+        edge.emitBytes({0x89, 0x05});
+        edge.emit32(0x00005000U);                           // mov [0x5000], eax
+        edge.emit8(0xF4);
+        CHECK(loadDirectCode(memory, edge.bytes));
+        std::string edgeError;
+        CHECK(runDirect(memory, edgeState, edgeError));
+        CHECK(guestRead32(memory, 0x5000U) == 0U);
+    }
+}
+
+void testSessionNv2a2D() {
+    // Guest x86 code writes pixels and PCRTC_START; the frame is only pulled
+    // into the attached Framebuffer when the render loop calls syncFramebuffer().
+    {
+        CodeBuilder b;
+        b.emitBytes({0xC7, 0x05});
+        b.emit32(0x00800000U);
+        b.emit32(0x00123456U);
+        b.emitBytes({0xC7, 0x05});
+        b.emit32(0x00800004U);
+        b.emit32(0xFF654321U);
+        b.emitBytes({0xC7, 0x05});
+        b.emit32(kNv2aRegPcrtcIntrEn);
+        b.emit32(0x00000005U);
+        b.emitBytes({0xC7, 0x05});
+        b.emit32(kNv2aRegPcrtcStart);
+        b.emit32(0x00800000U);
+        b.emitBytes({0x8B, 0x05});
+        b.emit32(kNv2aRegPcrtcStart);  // mov eax, [PCRTC_START]
+        b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+        b.emit32(0x12000U);  // HalReturnToFirmware(0)
+        b.emit8(0xF4);
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(b.bytes, {49}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+
+        Framebuffer fb(640, 480);
+        fb.clear(0xFF000000u);
+        RuntimeSession session;
+        session.attachFramebuffer(&fb);
+        CHECK(!session.nv2a().enabled());
+        CHECK(session.start(reader, "nv2a-demo.xbe"));
+        CHECK(!session.nv2a().enabled());
+        while (session.step(2000)) {
+        }
+        CHECK(session.result().halted);
+        CHECK(session.result().exitReason == "halted");
+        CHECK(session.result().eax == 0x00800000U);  // PCRTC_START readback in EAX
+        CHECK(session.nv2a().enabled());
+        CHECK(session.nv2a().pcrtcStart() == 0x00800000U);
+        CHECK(session.nv2a().pcrtcIntrEn() == 5U);
+        CHECK(session.nv2a().mmioWrites() == 2U);  // PCRTC_INTR_EN + PCRTC_START
+        CHECK(session.nv2a().mmioReads() == 1U);
+
+        // step() never touches the host framebuffer: only syncFramebuffer() does.
+        CHECK(!fb.guestActive());
+        CHECK(session.syncFramebuffer());
+        CHECK(fb.guestActive());
+        CHECK(fb.getPixel(0, 0) == 0xFF123456U);
+        CHECK(fb.getPixel(1, 0) == 0xFF654321U);
+        CHECK(fb.getPixel(2, 0) == 0xFF000000U);
+        CHECK(session.nv2a().framesFlushed() == 1U);
+        CHECK(!session.nv2a().dirty());
+        // A second sync keeps the frame alive (idempotent at render rate).
+        CHECK(session.syncFramebuffer());
+        CHECK(session.nv2a().framesFlushed() == 2U);
+        CHECK(fb.getPixel(0, 0) == 0xFF123456U);
+    }
+
+    // syncFramebuffer() before start / without framebuffer / without PCRTC_START.
+    {
+        RuntimeSession session;
+        CHECK(!session.syncFramebuffer());  // not loaded, no framebuffer
+        const std::vector<std::byte> xbeBytes =
+            buildRunnableXbe(buildHelloProgram(), {8, 165, 171, 49},
+                             {{kHelloStringVa, "Hello from CAIRNX!\n"}});
+        const MemoryReader reader(spanOf(xbeBytes));
+        Framebuffer fb(8, 8);
+        session.attachFramebuffer(&fb);
+        CHECK(!session.syncFramebuffer());  // before start
+        CHECK(session.start(reader, "hello.xbe"));
+        while (session.step(2000)) {
+        }
+        CHECK(session.result().halted);
+        CHECK(!session.nv2a().enabled());
+        CHECK(!session.syncFramebuffer());  // guest never wrote PCRTC_START
+        CHECK(!fb.guestActive());
+    }
+
+    // A guest access outside RAM and the NV2A aperture still exits with memory_fault.
+    {
+        CodeBuilder b;
+        b.emitBytes({0x8B, 0x05});
+        b.emit32(0xFCFFFFFFU);  // mov eax, [0xFCFFFFFF]
+        b.emit8(0xF4);
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(b.bytes, {}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+        RuntimeSession session;
+        CHECK(session.start(reader, "fault.xbe"));
+        while (session.step(2000)) {
+        }
+        CHECK(!session.result().halted);
+        CHECK(session.result().exitReason == "memory_fault");
+        CHECK(!session.isRunning());
+    }
+}
+
 void testStatusFrameVideoSummary() {
     Framebuffer fb;
     StatusFrameInfo info;
@@ -2952,6 +3296,8 @@ int main() {
     testRuntimeSession();
     testSessionXidInput();
     testSessionGuestFramebuffer();
+    testNv2a2D();
+    testSessionNv2a2D();
     testStatusFrameVideoSummary();
 
     if (g_failures == 0) {

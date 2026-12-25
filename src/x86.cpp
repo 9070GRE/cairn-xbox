@@ -238,6 +238,12 @@ bool X86Interpreter::decodeModRm(ModRm& out) {
     return true;
 }
 
+// All guest loads and stores (including instruction fetch and kernel HLE
+// accesses) go through GuestMemory::read/write. That bus routes the NV2A
+// aperture 0xFD000000..0xFDFFFFFF to the attached Nv2a2D MMIO device before
+// the 64 MiB RAM bounds check, so `mov eax, [0xFD600100]` or
+// `mov [0xFD600800], eax` work without special-casing opcodes here, while
+// every other out-of-RAM address still fails with MemoryFault.
 bool X86Interpreter::read8(std::uint32_t address, std::uint8_t& out) {
     std::byte byte{};
     if (!memory_.read(address, std::span<std::byte>(&byte, 1))) {

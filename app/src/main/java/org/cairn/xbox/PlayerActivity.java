@@ -17,7 +17,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.util.DisplayMetrics;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -100,7 +102,14 @@ public final class PlayerActivity extends Activity {
     private static final int COLOR_MUTED = Color.rgb(167, 178, 198);
     private static final int COLOR_ERROR = Color.rgb(255, 107, 107);
     private static final int COLOR_LOGO_RING = Color.rgb(34, 197, 94);  // #22C55E
-    private static final int LOGO_SIZE_DP = 60;
+    private static final int LOGO_SIZE_DP = 44;
+    private static final int LOGO_TOP_MARGIN_DP = 4;
+    // Phase-5 compact 3-line HUD: 10sp monospace, but capped so the widest
+    // line ("EIP 0x03E00310 EAX 0x00000037", 29 chars at 0.6em) always fits
+    // inside the top-left 21% of the screen width on both 20:9 and 16:9.
+    private static final int HUD_WIDEST_LINE_CHARS = 29;
+    private static final float HUD_MAX_WIDTH_FRACTION = 0.21f;
+    private static final int HUD_MARGIN_DP = 4;
 
     private FrameLayout rootLayout;
     private SurfaceView surfaceView;
@@ -391,10 +400,17 @@ public final class PlayerActivity extends Activity {
 
         hudView = new TextView(this);
         hudView.setTextColor(COLOR_TEXT);
-        hudView.setTextSize(11);
+        // 10sp monospace, shrunk only if needed so the widest line stays
+        // within the left 21% margin on narrower (16:9) screens.
+        final DisplayMetrics hudMetrics = getResources().getDisplayMetrics();
+        final float tenSpPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 10f, hudMetrics);
+        final float widthCappedPx =
+                (hudMetrics.widthPixels * HUD_MAX_WIDTH_FRACTION - 3f * dp(HUD_MARGIN_DP))
+                        / (HUD_WIDEST_LINE_CHARS * 0.60f);
+        hudView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Math.max(1f, Math.min(tenSpPx, widthCappedPx)));
         hudView.setTypeface(Typeface.MONOSPACE);
-        hudView.setLineSpacing(0f, 1.1f);
-        hudView.setPadding(dp(8), dp(6), dp(8), dp(6));
+        hudView.setLineSpacing(0f, 1.0f);
+        hudView.setPadding(dp(HUD_MARGIN_DP), dp(3), dp(HUD_MARGIN_DP), dp(3));
         hudView.setElevation(dp(8));
         GradientDrawable hudBackground = new GradientDrawable();
         hudBackground.setShape(GradientDrawable.RECTANGLE);
@@ -404,8 +420,8 @@ public final class PlayerActivity extends Activity {
         hudLayoutParams = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.START);
-        hudLayoutParams.leftMargin = dp(10);
-        hudLayoutParams.topMargin = dp(10);
+        hudLayoutParams.leftMargin = dp(HUD_MARGIN_DP);
+        hudLayoutParams.topMargin = dp(HUD_MARGIN_DP);
         rootLayout.addView(hudView, hudLayoutParams);
 
         // Translucent CAIRNX logo quick-menu button: circular outline clip
@@ -437,7 +453,14 @@ public final class PlayerActivity extends Activity {
         quickMenuButton.setFocusable(true);
         quickLayoutParams = new FrameLayout.LayoutParams(dp(LOGO_SIZE_DP), dp(LOGO_SIZE_DP),
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        quickLayoutParams.topMargin = dp(10);
+        // Keep the green-ring circular logo inside the top 12% band: on shorter
+        // or denser screens cap the diameter relative to screen height.
+        final int cappedLogoPx = Math.round(Math.min(
+                TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, LOGO_SIZE_DP, hudMetrics),
+                Math.max(hudMetrics.heightPixels * 0.105f, dp(30))));
+        quickLayoutParams.width = cappedLogoPx;
+        quickLayoutParams.height = cappedLogoPx;
+        quickLayoutParams.topMargin = dp(LOGO_TOP_MARGIN_DP);
         rootLayout.addView(quickMenuButton, quickLayoutParams);
         quickMenuButton.bringToFront();
 
@@ -449,17 +472,20 @@ public final class PlayerActivity extends Activity {
         if (top < 0) {
             top = 0;
         }
+        final int hudTop = dp(HUD_MARGIN_DP) + top;
+        final int logoTop = dp(LOGO_TOP_MARGIN_DP) + top;
         if (top == safeTopInset && quickLayoutParams != null
-                && quickLayoutParams.topMargin == dp(10) + top) {
+                && quickLayoutParams.topMargin == logoTop
+                && hudLayoutParams != null && hudLayoutParams.topMargin == hudTop) {
             return;
         }
         safeTopInset = top;
         if (quickLayoutParams != null && quickMenuButton != null) {
-            quickLayoutParams.topMargin = dp(10) + safeTopInset;
+            quickLayoutParams.topMargin = logoTop;
             quickMenuButton.setLayoutParams(quickLayoutParams);
         }
         if (hudLayoutParams != null && hudView != null) {
-            hudLayoutParams.topMargin = dp(10) + safeTopInset;
+            hudLayoutParams.topMargin = hudTop;
             hudView.setLayoutParams(hudLayoutParams);
         }
     }
@@ -761,11 +787,17 @@ public final class PlayerActivity extends Activity {
         if (summary == null || summary.isEmpty()) {
             summary = getString(R.string.hud_input_none);
         }
+        // Keep the third line within the same 29-column budget as the EIP/EAX
+        // line so the HUD stays inside the left 21% margin.
+        if (summary.length() > 9) {
+            summary = summary.substring(0, 8) + "…";
+        }
         final String fpsText = String.format(Locale.US, "%.1f", fps);
+        // Compact 3-line HUD (10sp): stats / registers / video-state-input.
         return getString(R.string.hud_line_stats, fpsText, steps)
-                + "\n" + getString(R.string.hud_line_video, videoPresetLabel(), running ? "RUN" : "IDLE")
                 + "\n" + getString(R.string.hud_line_regs, hex32(eip), hex32(eax))
-                + "\n" + getString(R.string.hud_input_prefix, summary);
+                + "\n" + getString(R.string.hud_line_video, videoPresetLabel(), running ? "RUN" : "IDLE")
+                + " · " + summary;
     }
 
     private String videoPresetLabel() {

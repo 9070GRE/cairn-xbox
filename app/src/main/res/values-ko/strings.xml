@@ -125,7 +125,7 @@
     <string name="quick_menu_logs">"실행 로그 보기"</string>
     <string name="quick_menu_exit">"라이브러리로 나가기"</string>
     <string name="hud_line_stats">"FPS %1$s  ·  스텝 %2$d"</string>
-    <string name="hud_line_regs">"EIP %1$s  EAX %2$s"</string>
+    <string name="hud_line_regs">"EIP %1$s EAX %2$s"</string>
     <string name="hud_input_prefix">"입력: %1$s"</string>
     <string name="hud_input_none">"없음"</string>
 
@@ -157,7 +157,7 @@
     <string name="video_filter_nearest">"Nearest"</string>
     <string name="video_filter_bilinear">"Bilinear"</string>
     <string name="video_filter_sharpen">"Sharpen"</string>
-    <string name="hud_line_video">"화질 %1$s  ·  %2$s"</string>
+    <string name="hud_line_video">"%1$s · %2$s"</string>
     <string name="session_console_header">"실시간 세션  ·  %1$s"</string>
     <string name="error_session_start">"이 파일의 실시간 세션을 시작하지 못했습니다."</string>
 

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "cairn/nv2a.hpp"
+
 namespace cairn {
 
 GuestMemory::GuestMemory(std::size_t size) : ram_(size) {
@@ -21,6 +23,9 @@ bool GuestMemory::contains(std::uint32_t address, std::size_t length) const noex
 }
 
 bool GuestMemory::read(std::uint32_t address, std::span<std::byte> destination) const noexcept {
+    if (nv2a_ != nullptr && Nv2a2D::isMmioRange(address, destination.size())) {
+        return nv2a_->mmioRead(address, destination);
+    }
     if (!contains(address, destination.size())) {
         return false;
     }
@@ -29,6 +34,9 @@ bool GuestMemory::read(std::uint32_t address, std::span<std::byte> destination) 
 }
 
 bool GuestMemory::write(std::uint32_t address, std::span<const std::byte> source) noexcept {
+    if (nv2a_ != nullptr && Nv2a2D::isMmioRange(address, source.size())) {
+        return nv2a_->mmioWrite(address, source);
+    }
     if (!contains(address, source.size())) {
         return false;
     }

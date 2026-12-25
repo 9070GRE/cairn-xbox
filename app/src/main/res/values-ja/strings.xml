@@ -125,7 +125,7 @@
     <string name="quick_menu_logs">"実行ログを見る"</string>
     <string name="quick_menu_exit">"ライブラリに戻る"</string>
     <string name="hud_line_stats">"FPS %1$s  ·  ステップ %2$d"</string>
-    <string name="hud_line_regs">"EIP %1$s  EAX %2$s"</string>
+    <string name="hud_line_regs">"EIP %1$s EAX %2$s"</string>
     <string name="hud_input_prefix">"入力: %1$s"</string>
     <string name="hud_input_none">"なし"</string>
 
@@ -157,7 +157,7 @@
     <string name="video_filter_nearest">"Nearest"</string>
     <string name="video_filter_bilinear">"Bilinear"</string>
     <string name="video_filter_sharpen">"Sharpen"</string>
-    <string name="hud_line_video">"画質 %1$s  ·  %2$s"</string>
+    <string name="hud_line_video">"%1$s · %2$s"</string>
     <string name="session_console_header">"リアルタイムセッション  ·  %1$s"</string>
     <string name="error_session_start">"このファイルのリアルタイムセッションを開始できませんでした。"</string>
 

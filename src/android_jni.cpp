@@ -134,7 +134,7 @@ Java_org_cairn_xbox_NativeBridge_nativeStatus(JNIEnv* env, jclass /* clazz */) {
     try {
         const std::string status =
             "Cairn native core " CAIRN_VERSION
-            " loaded; phase 4 live session, XID input, guest framebuffer, and video settings ready.";
+            " loaded; phase 5 live session, XID input, guest framebuffer, NV2A 2D MMIO, and video settings ready.";
         return env->NewStringUTF(status.c_str());
     } catch (...) {
         return env->NewStringUTF("Cairn native core " CAIRN_VERSION " loaded");
@@ -626,8 +626,18 @@ Java_org_cairn_xbox_NativeBridge_nativeRenderFrame(JNIEnv* env,
             return;
         }
         {
+            // Lock order: g_sessionMutex -> g_framebufferMutex -> g_runMetaMutex
+            // (RuntimeSession::syncFramebuffer takes its internal step mutex
+            // last, matching nativeStepSession).
+            std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
             std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
             const cairn::VideoSettings settings = g_videoSettings;
+            if (g_session) {
+                // Render-time NV2A 2D pull: if the guest enabled PCRTC_START
+                // (0xFD600800), copy the latest guest framebuffer from guest
+                // RAM into g_guestFramebuffer now (30 fps), never per step.
+                (void)g_session->syncFramebuffer();
+            }
             const cairn::Framebuffer* source = &g_statusFramebuffer;
             if (g_guestFramebuffer.guestActive()) {
                 source = &g_guestFramebuffer;

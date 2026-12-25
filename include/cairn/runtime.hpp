@@ -8,6 +8,7 @@
 
 #include "cairn/kernel_hle.hpp"
 #include "cairn/loader.hpp"
+#include "cairn/nv2a.hpp"
 #include "cairn/reader.hpp"
 #include "cairn/x86.hpp"
 
@@ -97,8 +98,22 @@ public:
                                   std::string* error = nullptr);
 
     // Wires live XID input reads and guest framebuffer output to the session.
+    // attachFramebuffer() also connects the NV2A 2D output: syncFramebuffer()
+    // copies the latest PCRTC_START guest frame into this Framebuffer.
     void attachInput(InputState* input);
     void attachFramebuffer(Framebuffer* framebuffer);
+
+    // Render-time NV2A 2D flush (call at ~30 fps, never per guest step).
+    // Copies the guest framebuffer selected by PCRTC_START from guest RAM into
+    // the attached Framebuffer (guest output becomes active on success).
+    // Returns false when no Framebuffer is attached or PCRTC_START has not
+    // been enabled with a valid offset.
+    [[nodiscard]] bool syncFramebuffer();
+
+    // NV2A 2D register state / MMIO device attached to this session's guest
+    // memory bus (0xFD000000..0xFDFFFFFF).
+    [[nodiscard]] Nv2a2D& nv2a();
+    [[nodiscard]] const Nv2a2D& nv2a() const;
 
     // Advances up to maxSteps guest steps (kernel trampolines count as one
     // step, exactly like runFromReader). Returns true while still running.

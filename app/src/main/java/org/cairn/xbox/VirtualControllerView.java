@@ -17,6 +17,12 @@ import android.view.View;
  * can be held at the same time. Every change is reported through
  * {@link OnStateChangedListener} using the same normalized state layout as
  * physical USB/Bluetooth pads.
+ *
+ * Phase-5 wide-phone layout (20:9 like 2340x1080 and 16:9 like 1280x720):
+ * every control lives in the left/right/top/bottom margins so the central 4:3
+ * picture key zone (x 22%..78%, y 12%..82%) stays clear, and no two hit
+ * areas overlap. All control sizes scale with screen height; horizontal
+ * anchors hug the left and right edges.
  */
 public final class VirtualControllerView extends View {
 
@@ -77,6 +83,13 @@ public final class VirtualControllerView extends View {
     private static final int COLOR_FACE_Y = Color.argb(225, 255, 212, 59);
     private static final int COLOR_BLACK_BUTTON = Color.argb(210, 74, 81, 100);
     private static final int COLOR_WHITE_BUTTON = Color.argb(215, 220, 226, 240);
+
+    // Hit-test reach expressed as a multiple of the drawn control size. Kept
+    // identical to tools/verify_ui_layout.py so the overlap validation matches
+    // what onTouchEvent actually accepts.
+    private static final float DPAD_HIT_SCALE = 1.8f;
+    private static final float STICK_HIT_SCALE = 1.3f;
+    private static final float FACE_HIT_SCALE = 1.25f;
 
     private final SparseIntArray pointerControls = new SparseIntArray(8);
 
@@ -173,39 +186,56 @@ public final class VirtualControllerView extends View {
         }
         final float width = w;
         final float height = h;
+        // Horizontal edge anchors; sizes are height-relative so the pad looks
+        // the same on 16:9 and 20:9 screens.
+        final float left = height * 0.025f;
+        final float right = width - height * 0.025f;
 
-        dpadCell = height * 0.072f;
-        dpadCx = width * 0.115f;
-        dpadCy = height * 0.71f;
+        // LEFT/RIGHT MID-UPPER: LT / RT (y 0.345..0.430), safely below the
+        // compact top-left HUD and the top-centre CAIRNX logo.
+        final float triggerWidth = height * 0.30f;
+        final float triggerHeight = height * 0.085f;
+        final float triggerTop = height * 0.345f;
+        ltRect.set(left, triggerTop, left + triggerWidth, triggerTop + triggerHeight);
+        rtRect.set(right - triggerWidth, triggerTop, right, triggerTop + triggerHeight);
 
-        stickCx = width * 0.315f;
-        stickCy = height * 0.66f;
-        stickRadius = height * 0.115f;
+        // LEFT COLUMN: L-Stick (y 0.565) stacked above the D-Pad (y 0.795) in
+        // the left margin; their hit circles keep a clear gap.
+        stickRadius = height * 0.080f;
+        stickCx = left + height * 0.098f;
+        stickCy = height * 0.565f;
 
-        faceCx = width * 0.865f;
-        faceCy = height * 0.68f;
-        faceOffset = height * 0.115f;
-        faceRadius = height * 0.056f;
+        dpadCell = height * 0.064f;
+        dpadCx = left + height * 0.098f;
+        dpadCy = height * 0.795f;
 
-        final float triggerWidth = width * 0.19f;
-        final float triggerHeight = height * 0.09f;
-        final float triggerTop = height * 0.155f;
-        ltRect.set(width * 0.025f, triggerTop, width * 0.025f + triggerWidth, triggerTop + triggerHeight);
-        rtRect.set(width - width * 0.025f - triggerWidth, triggerTop, width - width * 0.025f, triggerTop + triggerHeight);
+        // RIGHT BOTTOM: A/B/X/Y diamond anchored to the right edge
+        // (hit circles: x 0.829..0.988 on 20:9, 0.792..0.986 on 16:9 — outside x 78%).
+        faceRadius = height * 0.050f;
+        faceOffset = height * 0.110f;
+        faceCx = right - height * 0.1725f;
+        faceCy = height * 0.760f;
 
-        final float menuWidth = width * 0.075f;
-        final float menuHeight = height * 0.072f;
-        final float menuTop = height * 0.21f;
-        final float gap = width * 0.012f;
-        backRect.set(width * 0.5f - gap - menuWidth, menuTop, width * 0.5f - gap, menuTop + menuHeight);
-        startRect.set(width * 0.5f + gap, menuTop, width * 0.5f + gap + menuWidth, menuTop + menuHeight);
+        // RIGHT MID: BLACK / WHITE chips right-aligned under RT and above the
+        // Y button hit circle (y 0.442..0.504 and 0.512..0.574, x > 0.80).
+        final float chipWidth = height * 0.20f;
+        final float chipHeight = height * 0.062f;
+        final float chipLeft = right - chipWidth;
+        final float blackTop = height * 0.442f;
+        blackRect.set(chipLeft, blackTop, right, blackTop + chipHeight);
+        final float whiteTop = height * 0.512f;
+        whiteRect.set(chipLeft, whiteTop, right, whiteTop + chipHeight);
 
-        final float chipWidth = height * 0.21f;
-        final float chipHeight = height * 0.08f;
-        final float chipRight = faceCx - faceOffset - faceRadius - height * 0.035f;
-        final float chipLeft = chipRight - chipWidth;
-        blackRect.set(chipLeft, faceCy - height * 0.095f, chipRight, faceCy - height * 0.015f);
-        whiteRect.set(chipLeft, faceCy + height * 0.015f, chipRight, faceCy + height * 0.095f);
+        // BOTTOM CENTRE: compact BACK / START capsules (y 0.900..0.962), well
+        // below the EIP/EAX lines and clear of the 4:3 key zone (y <= 82%).
+        final float menuWidth = height * 0.16f;
+        final float menuHeight = height * 0.062f;
+        final float menuTop = height * 0.900f;
+        final float gap = height * 0.020f;
+        backRect.set(width * 0.5f - gap * 0.5f - menuWidth, menuTop,
+                width * 0.5f - gap * 0.5f, menuTop + menuHeight);
+        startRect.set(width * 0.5f + gap * 0.5f, menuTop,
+                width * 0.5f + gap * 0.5f + menuWidth, menuTop + menuHeight);
 
         strokeWidth = Math.max(2f, height * 0.004f);
         strokePaint.setStrokeWidth(strokeWidth);
@@ -307,17 +337,17 @@ public final class VirtualControllerView extends View {
         }
         final float dpadDx = x - dpadCx;
         final float dpadDy = y - dpadCy;
-        final float dpadReach = dpadCell * 1.85f;
+        final float dpadReach = dpadCell * DPAD_HIT_SCALE;
         if (dpadDx * dpadDx + dpadDy * dpadDy <= dpadReach * dpadReach) {
             return CONTROL_DPAD;
         }
         final float stickDx = x - stickCx;
         final float stickDy = y - stickCy;
-        final float stickReach = stickRadius * 1.35f;
+        final float stickReach = stickRadius * STICK_HIT_SCALE;
         if (stickDx * stickDx + stickDy * stickDy <= stickReach * stickReach) {
             return CONTROL_LSTICK;
         }
-        final float hitRadius = faceRadius * 1.5f;
+        final float hitRadius = faceRadius * FACE_HIT_SCALE;
         if (isNear(x, y, faceCx, faceCy - faceOffset, hitRadius)) {
             return CONTROL_Y;
         }

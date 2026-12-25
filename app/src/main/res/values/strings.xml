@@ -127,7 +127,7 @@
     <string name="quick_menu_logs">"View run log"</string>
     <string name="quick_menu_exit">"Exit to library"</string>
     <string name="hud_line_stats">"FPS %1$s  ·  STEPS %2$d"</string>
-    <string name="hud_line_regs">"EIP %1$s  EAX %2$s"</string>
+    <string name="hud_line_regs">"EIP %1$s EAX %2$s"</string>
     <string name="hud_input_prefix">"INPUT: %1$s"</string>
     <string name="hud_input_none">"none"</string>
 
@@ -159,7 +159,7 @@
     <string name="video_filter_nearest">"Nearest"</string>
     <string name="video_filter_bilinear">"Bilinear"</string>
     <string name="video_filter_sharpen">"Sharpen"</string>
-    <string name="hud_line_video">"VIDEO %1$s  ·  %2$s"</string>
+    <string name="hud_line_video">"%1$s · %2$s"</string>
     <string name="session_console_header">"Live session  ·  %1$s"</string>
     <string name="error_session_start">"Could not start the live session for this file."</string>
 

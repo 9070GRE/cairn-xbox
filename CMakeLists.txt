@@ -14,6 +14,7 @@ add_library(cairn_core STATIC
     src/runtime.cpp
     src/input.cpp
     src/display.cpp
+    src/nv2a.cpp
     src/video_settings.cpp
 )
 

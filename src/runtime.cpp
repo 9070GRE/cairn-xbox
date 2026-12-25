@@ -83,6 +83,11 @@ RunResult runFromReader(const ByteReader& reader,
 
     try {
         GuestMemory memory(kGuestRamSize);
+        // Attach the minimal NV2A 2D MMIO device so batch runs (CLI / nativeRunFd)
+        // accept the same 0xFD000000..0xFDFFFFFF register accesses as the live
+        // RuntimeSession. There is no host framebuffer here, so nothing is blitted.
+        Nv2a2D nv2a(static_cast<std::size_t>(kGuestRamSize));
+        memory.attachNv2a(&nv2a);
         LoadedImage image;
         std::string loadError;
         if (!loadXbeImage(reader, displayName, memory, image, loadError)) {
@@ -305,6 +310,7 @@ std::string toText(const RunResult& result) {
 
 struct RuntimeSession::Impl {
     std::unique_ptr<GuestMemory> memory;
+    Nv2a2D nv2a;
     LoadedImage image;
     CpuState cpu;
     std::unique_ptr<KernelHle> hle;
@@ -375,6 +381,8 @@ bool RuntimeSession::start(const ByteReader& reader,
 
     try {
         impl_->memory = std::make_unique<GuestMemory>(kGuestRamSize);
+        impl_->nv2a.reset();
+        impl_->memory->attachNv2a(&impl_->nv2a);
         std::string loadError;
         if (!loadXbeImage(reader, displayName, *impl_->memory, impl_->image, loadError)) {
             impl_->result.ok = false;
@@ -470,6 +478,25 @@ void RuntimeSession::attachFramebuffer(Framebuffer* framebuffer) {
     if (impl_->hle) {
         impl_->hle->attachFramebuffer(framebuffer);
     }
+}
+
+bool RuntimeSession::syncFramebuffer() {
+    std::lock_guard<std::mutex> lock(impl_->stepMutex);
+    if (!impl_->memory || impl_->framebuffer == nullptr || !impl_->loaded) {
+        return false;
+    }
+    if (!impl_->nv2a.enabled()) {
+        return false;
+    }
+    return impl_->nv2a.flushToFramebuffer(*impl_->memory, *impl_->framebuffer);
+}
+
+Nv2a2D& RuntimeSession::nv2a() {
+    return impl_->nv2a;
+}
+
+const Nv2a2D& RuntimeSession::nv2a() const {
+    return impl_->nv2a;
 }
 
 bool RuntimeSession::step(std::uint32_t maxSteps) {
