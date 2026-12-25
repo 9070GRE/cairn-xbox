@@ -43,6 +43,22 @@ import java.util.Locale;
  * (Nearest/Bilinear/Sharpen, 4:3/16:9, 50:50 frame interpolation) presents it
  * unchanged.
  *
+ * <p>Orientation (Phase 19): guest pixels are top-left origin, y down. The
+ * vertex shader maps guest y to NDC {@code y / HEIGHT * 2 - 1}, so guest row 0
+ * lands on FBO row 0 (= GL window y 0 = texture v 0), the scissor rectangle uses
+ * guest rows directly ({@code clipY0}, not {@code HEIGHT - clipY1}), and the
+ * presenter samples v = 0 at the top of the screen — exactly where the
+ * CPU-uploaded frame's row 0 (guest top row) sits. CPU frames and GPU FBO
+ * frames therefore share the identical "y = 0 at top-left" layout. Face culling
+ * stays disabled (GL_CULL_FACE), so flipping the vertex Y never drops a
+ * triangle. Texture snapshots are uploaded row 0 first, so guest v = 0 samples
+ * texture v = 0.
+ *
+ * <p>Combiner modes (Phase 19): the generated fragment shader takes a per-batch
+ * {@code uTexMode}: 0 = vertex colour only, 1 = vertex colour x texture 0
+ * (legacy / register-combiner modulate), 2 = texture 0 replaces the vertex
+ * colour (register-combiner replace). The mode arrives in triangle flag bit 4.
+ *
  * <p>This class is only used inside the EGL/GLES 3.0 context owned by
  * {@link GlesPresenter} on the {@code cairn-render} thread. Every failure
  * (FBO incomplete, GL error, malformed stream) returns false instead of
@@ -73,6 +89,10 @@ final class GlesPgraphRenderer {
     // Screen-space pixels (top-left origin, y down) -> clip space. z is 0..1
     // (smaller = nearer), mapped to NDC -1..1 so the default depth range puts
     // it back to 0..1 in the depth buffer, matching the CPU rasteriser.
+    // Phase 19: y uses (y / height * 2 - 1) so guest row 0 lands on FBO row 0
+    // (= texture v 0), which GlesPresenter samples at the top of the screen —
+    // the same layout as a CPU-uploaded frame (row 0 = guest top). Culling is
+    // disabled, so the winding change is irrelevant.
     private static final String VERTEX_SHADER =
             "#version 300 es\n" +
             "layout(location = 0) in vec3 aPos;\n" +
@@ -85,23 +105,29 @@ final class GlesPgraphRenderer {
             "  vColor = aColor;\n" +
             "  vUv = aUv;\n" +
             "  gl_Position = vec4(aPos.x / uViewport.x * 2.0 - 1.0,\n" +
-            "                     1.0 - aPos.y / uViewport.y * 2.0,\n" +
+            "                     aPos.y / uViewport.y * 2.0 - 1.0,\n" +
             "                     aPos.z * 2.0 - 1.0, 1.0);\n" +
             "}\n";
 
+    // uTexMode: 0 = vertex colour only, 1 = vertex colour x texture 0,
+    // 2 = texture 0 replaces the vertex colour.
     private static final String FRAGMENT_SHADER =
             "#version 300 es\n" +
             "precision highp float;\n" +
             "uniform sampler2D uTexture;\n" +
-            "uniform int uHasTexture;\n" +
+            "uniform int uTexMode;\n" +
             "in vec4 vColor;\n" +
             "in vec2 vUv;\n" +
             "out vec4 oColor;\n" +
             "void main() {\n" +
             "  vec3 rgb = vColor.rgb;\n" +
-            "  if (uHasTexture != 0) {\n" +
+            "  if (uTexMode != 0) {\n" +
             "    vec4 t = texture(uTexture, vUv);\n" +
-            "    rgb *= t.rgb;\n" +
+            "    if (uTexMode == 2) {\n" +
+            "      rgb = t.rgb;\n" +
+            "    } else {\n" +
+            "      rgb *= t.rgb;\n" +
+            "    }\n" +
             "  }\n" +
             "  oColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);\n" +
             "}\n";
@@ -109,7 +135,7 @@ final class GlesPgraphRenderer {
     private int program = 0;
     private int uViewportLoc = -1;
     private int uTextureLoc = -1;
-    private int uHasTextureLoc = -1;
+    private int uTexModeLoc = -1;
     private int fbo = 0;
     private int depthRbo = 0;
     private int vbo = 0;
@@ -213,8 +239,8 @@ final class GlesPgraphRenderer {
             }
             uViewportLoc = GLES30.glGetUniformLocation(program, "uViewport");
             uTextureLoc = GLES30.glGetUniformLocation(program, "uTexture");
-            uHasTextureLoc = GLES30.glGetUniformLocation(program, "uHasTexture");
-            if (uViewportLoc < 0 || uTextureLoc < 0 || uHasTextureLoc < 0) {
+            uTexModeLoc = GLES30.glGetUniformLocation(program, "uTexMode");
+            if (uViewportLoc < 0 || uTextureLoc < 0 || uTexModeLoc < 0) {
                 Log.w(TAG, "GLES pgraph renderer: missing shader uniform");
                 release();
                 return false;
@@ -391,7 +417,7 @@ final class GlesPgraphRenderer {
                     GLES30.glDepthMask(false);
                 }
                 GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0);
-                GLES30.glUniform1i(uHasTextureLoc, 0);
+                GLES30.glUniform1i(uTexModeLoc, 0);
                 uploadAndDraw(vertexCount);
                 ++frameQuadBatches;
                 frameQuads += items;
@@ -402,7 +428,10 @@ final class GlesPgraphRenderer {
                 final boolean bilinear = (batchTriFlags & 4) != 0;
                 final boolean hasTexture = batchTextureIndex >= 0;
                 GLES30.glEnable(GLES30.GL_SCISSOR_TEST);
-                GLES30.glScissor(batchClipX0, HEIGHT - batchClipY1,
+                // Phase 19: guest clip rows map 1:1 to FBO rows (the vertex
+                // shader puts guest y = 0 on FBO row 0), so the scissor box
+                // starts at clipY0 instead of HEIGHT - clipY1.
+                GLES30.glScissor(batchClipX0, batchClipY0,
                         batchClipX1 - batchClipX0, batchClipY1 - batchClipY0);
                 if (depthTest) {
                     GLES30.glEnable(GLES30.GL_DEPTH_TEST);
@@ -424,7 +453,8 @@ final class GlesPgraphRenderer {
                 } else {
                     GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0);
                 }
-                GLES30.glUniform1i(uHasTextureLoc, hasTexture ? 1 : 0);
+                final int texMode = hasTexture ? (((batchTriFlags & 16) != 0) ? 2 : 1) : 0;
+                GLES30.glUniform1i(uTexModeLoc, texMode);
                 uploadAndDraw(vertexCount);
                 ++frameTriBatches;
                 ++frameDrawCalls;
@@ -557,6 +587,8 @@ final class GlesPgraphRenderer {
             }
             GLES30.glViewport(0, 0, WIDTH, HEIGHT);
             GLES30.glDisable(GLES30.GL_BLEND);
+            // Culling stays off (the guest already culls on the CPU); this is
+            // also why the Phase-19 vertex Y mapping needs no front-face change.
             GLES30.glDisable(GLES30.GL_CULL_FACE);
             GLES30.glDisable(GLES30.GL_SCISSOR_TEST);
             GLES30.glDisable(GLES30.GL_DEPTH_TEST);

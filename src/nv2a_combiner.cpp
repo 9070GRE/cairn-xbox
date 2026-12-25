@@ -379,12 +379,14 @@ bool Nv2aPgraph::computeRegisterCombinerEnabled() const noexcept {
 
 // Phase 16: rebuild the cached combiner classification once per register
 // change instead of re-scanning all 8 stages on every triangle.
+// Phase 19: the cache also holds the GPU fast-path classification.
 void Nv2aPgraph::refreshCombinerCache() const noexcept {
     if (combinerCacheValid_) {
         return;
     }
     combinerEnabledCached_ = computeRegisterCombinerEnabled();
-    combinerPassthroughCached_ = computeRegisterCombinerPassthrough();
+    combinerFastPathCached_ =
+        combinerEnabledCached_ ? computeRegisterCombinerFastPath() : PgraphCombinerFastPath::None;
     combinerCacheValid_ = true;
     ++combinerCacheRebuilds_;
 }
@@ -394,49 +396,105 @@ bool Nv2aPgraph::registerCombinerEnabled() const noexcept {
     return combinerEnabledCached_;
 }
 
-bool Nv2aPgraph::computeRegisterCombinerPassthrough() const noexcept {
-    if (finalCombinerColor_ == 0U && finalCombinerAlpha_ == 0U) {
-        return false;  // no final combiner programmed -> R0 convention
-    }
+// Phase 19: classifies the programmed combiner chain into the small set of
+// GPU-executable fast paths (see PgraphCombinerFastPath in nv2a_pgraph.hpp).
+// Anything else returns None and the GPU drawlist recorder fails the frame so
+// the authoritative CPU rasteriser (runRegisterCombiner) draws it instead.
+// Both rasterisers clamp the output to 0..1 and force an opaque alpha, so only
+// the final combiner's colour word and any general stage that could overwrite
+// its colour inputs (V0 / T0 / R0) decide the classification.
+PgraphCombinerFastPath Nv2aPgraph::computeRegisterCombinerFastPath() const noexcept {
+    constexpr std::uint32_t kRegV0 = 0x04U;
+    constexpr std::uint32_t kRegT0 = 0x08U;
+    constexpr std::uint32_t kRegR0 = 0x0CU;
     auto isZeroInput = [](std::uint32_t byte) {
         const RcInput in = rcParseInput(byte);
         return in.reg == 0x00U && in.mod == 0x00U;  // ZERO, UNSIGNED_IDENTITY
     };
-    // Final colour word: A, B, C zero; D = V0 (RGB, unsigned identity).
-    if (!isZeroInput((finalCombinerColor_ >> 24) & 0xFFU) ||
-        !isZeroInput((finalCombinerColor_ >> 16) & 0xFFU) ||
-        !isZeroInput((finalCombinerColor_ >> 8) & 0xFFU)) {
-        return false;
+    auto isRegColor = [](std::uint32_t byte, std::uint32_t reg) {
+        const RcInput in = rcParseInput(byte);
+        return in.reg == reg && in.chan == 0x00U && in.mod == 0x00U;
+    };
+    if (finalCombinerColor_ == 0U && finalCombinerAlpha_ == 0U) {
+        return PgraphCombinerFastPath::None;  // no final combiner programmed -> R0 convention
     }
-    const RcInput d = rcParseInput(finalCombinerColor_ & 0xFFU);
-    if (d.reg != 0x04U || d.chan != 0U || d.mod != 0x00U) {
-        return false;
-    }
-    // Final alpha word: G = V0.a (alpha channel, unsigned identity); the low
-    // flags byte (clamp sum / complement V1 / complement R0) does not affect
-    // this path because V1R0_SUM is not read.
-    const RcInput g = rcParseInput((finalCombinerAlpha_ >> 8) & 0xFFU);
-    if (g.reg != 0x04U || g.chan != 0x10U || g.mod != 0x00U) {
-        return false;
-    }
-    // Any general stage that writes V0 (colour or alpha) would change D/G.
     const std::uint32_t stages = combinerControl_ & kNv097CombinerControlIterationMask;
-    for (std::uint32_t i = 0; i < stages && i < kNv2aCombinerStageCount; ++i) {
-        const RcOutput ocw = rcParseOutput(combinerColorOcw_[i]);
-        if (ocw.abDst == 0x04U || ocw.cdDst == 0x04U || ocw.sumDst == 0x04U) {
-            return false;
+    auto stageColorWrites = [&](std::uint32_t reg) {
+        for (std::uint32_t i = 0; i < stages && i < kNv2aCombinerStageCount; ++i) {
+            const RcOutput ocw = rcParseOutput(combinerColorOcw_[i]);
+            if (ocw.abDst == reg || ocw.cdDst == reg || ocw.sumDst == reg) {
+                return true;
+            }
         }
-        const RcOutput aocw = rcParseOutput(combinerAlphaOcw_[i]);
-        if (aocw.abDst == 0x04U || aocw.cdDst == 0x04U || aocw.sumDst == 0x04U) {
-            return false;
+        return false;
+    };
+    auto stageAlphaWrites = [&](std::uint32_t reg) {
+        for (std::uint32_t i = 0; i < stages && i < kNv2aCombinerStageCount; ++i) {
+            const RcOutput aocw = rcParseOutput(combinerAlphaOcw_[i]);
+            if (aocw.abDst == reg || aocw.cdDst == reg || aocw.sumDst == reg) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const std::uint32_t fA = (finalCombinerColor_ >> 24) & 0xFFU;
+    const std::uint32_t fB = (finalCombinerColor_ >> 16) & 0xFFU;
+    const std::uint32_t fC = (finalCombinerColor_ >> 8) & 0xFFU;
+    const std::uint32_t fD = finalCombinerColor_ & 0xFFU;
+    const RcInput g = rcParseInput((finalCombinerAlpha_ >> 8) & 0xFFU);
+
+    // 1) Diffuse passthrough (classic pbkit default): A = B = C = ZERO,
+    //    D = V0.rgb, G = V0.a, and no general stage writes V0 (colour or alpha).
+    if (isZeroInput(fA) && isZeroInput(fB) && isZeroInput(fC) && isRegColor(fD, kRegV0) &&
+        g.reg == kRegV0 && g.chan == 0x10U && g.mod == 0x00U &&
+        !stageColorWrites(kRegV0) && !stageAlphaWrites(kRegV0)) {
+        return PgraphCombinerFastPath::DiffusePassthrough;
+    }
+    // 2) Texture replace: final colour D = T0.rgb with A = B = C = ZERO, and no
+    //    stage overwrites T0's colour -> pixel = texel.
+    if (isZeroInput(fA) && isZeroInput(fB) && isZeroInput(fC) && isRegColor(fD, kRegT0) &&
+        !stageColorWrites(kRegT0)) {
+        return PgraphCombinerFastPath::TextureReplace;
+    }
+    // 3) Texture modulate, final-combiner form: rgb = D + C*(1-A) + B*A with
+    //    D = C = ZERO and (A, B) = (T0, V0) or (V0, T0) -> V0 * T0. No stage may
+    //    overwrite either input's colour.
+    if (isZeroInput(fC) && isZeroInput(fD) && !stageColorWrites(kRegT0) &&
+        !stageColorWrites(kRegV0) &&
+        ((isRegColor(fA, kRegT0) && isRegColor(fB, kRegV0)) ||
+         (isRegColor(fA, kRegV0) && isRegColor(fB, kRegT0)))) {
+        return PgraphCombinerFastPath::TextureModulate;
+    }
+    // 4) Texture modulate, one general stage: ab = T0 * V0 written to R0
+    //    (cd = ZERO * ZERO = 0, identity output mapping, no dot/mux/blue-to-alpha)
+    //    and final colour D = R0 with A = B = C = ZERO.
+    if (stages == 1U && isZeroInput(fA) && isZeroInput(fB) && isZeroInput(fC) &&
+        isRegColor(fD, kRegR0)) {
+        const RcOutput ocw = rcParseOutput(combinerColorOcw_[0]);
+        const std::uint32_t icw = combinerColorIcw_[0];
+        const std::uint32_t iA = (icw >> 24) & 0xFFU;
+        const std::uint32_t iB = (icw >> 16) & 0xFFU;
+        const std::uint32_t iC = (icw >> 8) & 0xFFU;
+        const std::uint32_t iD = icw & 0xFFU;
+        const bool mulT0V0 = (isRegColor(iA, kRegT0) && isRegColor(iB, kRegV0)) ||
+                             (isRegColor(iA, kRegV0) && isRegColor(iB, kRegT0));
+        if (mulT0V0 && isZeroInput(iC) && isZeroInput(iD) && ocw.abDst == kRegR0 &&
+            ocw.cdDst == 0x00U && ocw.sumDst == 0x00U && !ocw.abDot && !ocw.cdDot &&
+            !ocw.mux && ocw.mapping == 0x00U && !ocw.abBlueToAlpha && !ocw.cdBlueToAlpha) {
+            return PgraphCombinerFastPath::TextureModulate;
         }
     }
-    return true;
+    return PgraphCombinerFastPath::None;
 }
 
 bool Nv2aPgraph::registerCombinerIsDiffusePassthrough() const noexcept {
     refreshCombinerCache();
-    return combinerPassthroughCached_;
+    return combinerFastPathCached_ == PgraphCombinerFastPath::DiffusePassthrough;
+}
+
+PgraphCombinerFastPath Nv2aPgraph::registerCombinerFastPath() const noexcept {
+    refreshCombinerCache();
+    return combinerFastPathCached_;
 }
 
 bool Nv2aPgraph::runRegisterCombiner(const float diffuse[4], bool hasTexel,

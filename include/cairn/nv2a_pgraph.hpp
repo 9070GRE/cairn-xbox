@@ -253,6 +253,42 @@ inline constexpr std::uint32_t kNv2aGpuDrawMaxTextureBytes = 2U * 1024U * 1024U;
 inline constexpr std::uint32_t kNv2aGpuDrawMagic = 0x31444743U;   // little-endian "CGD1"
 inline constexpr std::uint32_t kNv2aGpuDrawVersion = 1U;
 
+// Phase 19 — GPU 3D orientation contract. Guest (Xbox) pixels and texels are
+// top-left origin, y down, and the GPU renderer keeps that layout end to end:
+//   * vertex position: guest pixel y -> NDC y = y / height * 2 - 1, so guest
+//     row 0 lands on FBO row 0 (= GL window y 0 = texture v 0);
+//   * clip rectangle: guest rows clipY0..clipY1 map 1:1 to FBO rows, so the GL
+//     scissor box is (clipX0, clipY0, clipX1 - clipX0, clipY1 - clipY0) — no
+//     HEIGHT - clipY1 flip;
+//   * texture snapshots: guest row 0 is stored/serialised first and uploaded
+//     with glTexImage2D row 0 first, so guest v = 0 samples texture v = 0;
+//   * GlesPresenter samples the frame texture with v = 0 at the top of the
+//     screen, which is also where the CPU-uploaded frame (row 0 = guest top)
+//     sits. CPU and GPU frames therefore have the identical orientation.
+// These helpers encode the mapping so tests can pin it; GlesPgraphRenderer.java
+// mirrors the same formulas.
+[[nodiscard]] constexpr float nv2aGpuVertexNdcY(float guestY, float height) noexcept {
+    return guestY / height * 2.0F - 1.0F;
+}
+
+struct Nv2aGpuScissorRect {
+    std::uint32_t x = 0;
+    std::uint32_t y = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
+[[nodiscard]] constexpr Nv2aGpuScissorRect nv2aGpuScissorRect(std::uint32_t clipX0,
+                                                             std::uint32_t clipY0,
+                                                             std::uint32_t clipX1,
+                                                             std::uint32_t clipY1) noexcept {
+    const std::uint32_t x0 = clipX0 < kNv2aPgraphWidth ? clipX0 : kNv2aPgraphWidth;
+    const std::uint32_t x1 = clipX1 < kNv2aPgraphWidth ? clipX1 : kNv2aPgraphWidth;
+    const std::uint32_t y0 = clipY0 < kNv2aPgraphHeight ? clipY0 : kNv2aPgraphHeight;
+    const std::uint32_t y1 = clipY1 < kNv2aPgraphHeight ? clipY1 : kNv2aPgraphHeight;
+    return Nv2aGpuScissorRect{x0, y0, x1 > x0 ? x1 - x0 : 0U, y1 > y0 ? y1 - y0 : 0U};
+}
+
 // One vertex in the recorded GPU drawlist: screen-space pixels (top-left
 // origin, y down), depth 0..1 (smaller = nearer), clamped diffuse RGBA 0..1 and
 // normalised texture coordinates.
@@ -294,6 +330,10 @@ struct PgraphDrawCommand {
     std::uint8_t colorMask = 7;  // bit0 = R, bit1 = G, bit2 = B
     std::uint16_t textureIndex = 0xFFFFU;  // 0xFFFF = untextured
     std::uint8_t textureBilinear = 0;
+    // Phase 19: 0 = diffuse x texture0 (modulate), 1 = texture0 replaces the
+    // vertex colour (register-combiner texture replace). Only meaningful when
+    // textureIndex != 0xFFFF.
+    std::uint8_t textureReplace = 0;
 };
 
 // Snapshot of texture slot 0 decoded to RGBA8888 bytes (R, G, B, A per texel)
@@ -360,6 +400,7 @@ struct PgraphGpuBatch {
     std::uint8_t depthMask = 1;
     std::uint8_t colorMask = 7;
     std::uint8_t textureBilinear = 0;
+    std::uint8_t textureReplace = 0;
     std::uint16_t textureIndex = 0xFFFFU;
     std::uint16_t clipX0 = 0;
     std::uint16_t clipY0 = 0;
@@ -370,6 +411,27 @@ struct PgraphGpuBatch {
 // Plans the GPU draw batches for one frame drawlist (Phase 18).
 [[nodiscard]] std::vector<PgraphGpuBatch> planGpuDrawBatches(
     const std::vector<PgraphDrawCommand>& commands);
+
+// Phase 19 — register-combiner fast-path classification for the GPU 3D
+// offload. Only these simple, exact configurations are executed on the GPU;
+// every other combiner program (multi-stage chains, C0/C1 factors, dot
+// products, mux, output mappings, ...) returns None and makes the frame fall
+// back to the CPU rasteriser.
+//
+//   DiffusePassthrough — final combiner passes V0 straight through (no texture).
+//   TextureReplace     — final combiner D = T0.rgb (A = B = C = ZERO); no stage
+//                        writes T0's colour -> pixel = texel.
+//   TextureModulate    — pixel = V0.rgb * T0.rgb, either as the final combiner
+//                        A = T0, B = V0 (C = D = ZERO) or as one general stage
+//                        ab = T0 * V0 -> R0 with final D = R0 (A = B = C = ZERO).
+// Alpha is always forced opaque (0xFF) by both rasterisers, so only the colour
+// word and colour inputs matter to the classification.
+enum class PgraphCombinerFastPath : std::uint8_t {
+    None = 0,
+    DiffusePassthrough = 1,
+    TextureReplace = 2,
+    TextureModulate = 3,
+};
 
 // NV097_SET_DEPTH_FUNC values (GL-style 0x200..0x207, as the NV2A expects).
 enum class PgraphDepthFunc : std::uint32_t {
@@ -628,6 +690,9 @@ public:
     // processMethod()/reset() (previously all 8 stages were re-scanned on
     // every single triangle).
     [[nodiscard]] bool registerCombinerIsDiffusePassthrough() const noexcept;
+    // Phase 19: the cached fast-path classification used by the GPU drawlist
+    // recorder (DiffusePassthrough / TextureReplace / TextureModulate) or None.
+    [[nodiscard]] PgraphCombinerFastPath registerCombinerFastPath() const noexcept;
     // Number of times the cached combiner state was rebuilt (public so tests
     // can verify that per-triangle use does not re-scan the registers).
     [[nodiscard]] std::uint64_t combinerCacheRebuilds() const noexcept {
@@ -824,7 +889,7 @@ private:
     // Phase 16: combiner register cache (dirty flag invalidated by every
     // combiner register write and by reset()).
     [[nodiscard]] bool computeRegisterCombinerEnabled() const noexcept;
-    [[nodiscard]] bool computeRegisterCombinerPassthrough() const noexcept;
+    [[nodiscard]] PgraphCombinerFastPath computeRegisterCombinerFastPath() const noexcept;
     void refreshCombinerCache() const noexcept;
     void invalidateCombinerCache() noexcept { combinerCacheValid_ = false; }
 
@@ -870,7 +935,7 @@ private:
     // Phase 16: cached registerCombinerEnabled()/registerCombinerIsDiffusePassthrough().
     mutable bool combinerCacheValid_ = false;
     mutable bool combinerEnabledCached_ = false;
-    mutable bool combinerPassthroughCached_ = false;
+    mutable PgraphCombinerFastPath combinerFastPathCached_ = PgraphCombinerFastPath::None;
     mutable std::uint64_t combinerCacheRebuilds_ = 0;
 
     // Texture slot 0.

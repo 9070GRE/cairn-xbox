@@ -7,13 +7,21 @@
 [![Original Xbox](https://img.shields.io/badge/platform-original%20Xbox-107C10?logo=xbox&logoColor=white)](#현재-동작-범위)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Languages: EN / KO / ZH / JA](https://img.shields.io/badge/languages-EN%20%7C%20KO%20%7C%20ZH%20%7C%20JA-orange)](#지원-언어)
-[![Status: Phase 18](https://img.shields.io/badge/status-phase%2018-green)](#현재-동작-범위)
+[![Status: Phase 18](https://img.shields.io/badge/status-phase%2019-green)](#현재-동작-범위)
 
 CAIRNX(네이티브 코어와 CLI 이름은 `cairn`)는 **초대 Xbox(2001)** 용 실험적 에뮬레이터로, RAM과 CPU가 넉넉하지 않은 **저사양 Android 스마트폰**을 위해 만들어졌습니다. PPSSPP를 닮은 어두운 UI, 가벼운 게임 라이브러리, 간단한 APK 설치, 4개 국어(English, 한국어, 简体中文, 日本語), 그리고 `org.cairn.xbox` 애플리케이션 ID를 사용합니다.
 
-> **현재 상태:** 18단계 구현 완료. 14단계는 실제 외부 빌드 **nxdk** `samples/triangle` 3D 돌파로 Galaxy A15에서 확인했고, 15단계는 GPU IRQ/DPC 로그 억제·로그 상한·래스터라이저 핫패스 경량화·NV2A 레지스터 컴바이너 기초를 넣었습니다. 16단계는 15단계에서 폰이 느려진 원인(Android debug APK의 네이티브 라이브러리가 최적화 없이 빌드됨 → Android 타깃 **`-O2`** 강제)을 고치고 **진짜 Early-Z**, **컴바이너 판별 캐시**, 프리젠트/필터 fast path, **OpenGL ES 3.0 GPU 프리젠터**를 추가했습니다. 17단계는 **GLES 3.0 GPU 3D 드로우 콜 오프로드(1단계)**로 NV2A PGRAPH `CLEAR_SURFACE` 사각형과 디퓨즈/텍스처 0 삼각형을 프레임 드로리스트로 기록해 GPU 오프스크린 FBO에 렌더링하고 CPU 래스터라이저로 자동 폴백합니다. 18단계는 **17단계의 폰 프레임 저하(Galaxy A15에서 `FPS 3.5`)를 고칩니다**: nxdk 디버그 텍스트는 게스트가 프레임당 약 190~640개의 흰색 `CLEAR_SURFACE` 부분 사각형으로 그리는데 17단계는 사각형마다 스크리소드 `glClear`를 한 번씩 호출했습니다. 이제 GPU 3D 렌더러가 같은 상태의 인접 CLEAR를 **배치**해 한 번의 쿼드 드로우로 그리고(전체 화면 clear는 한 번의 빠른 `glClear` 유지), 같은 상태의 인접 삼각형도 한 번의 드로우로 묶으며, 스텝 스레드는 렌더 스레드에 세션 락을 양보합니다.
+> **현재 상태:** 19단계 구현 완료. 14단계는 실제 외부 빌드 **nxdk** `samples/triangle` 3D 돌파로 Galaxy A15에서 확인했고, 15단계는 GPU IRQ/DPC 로그 억제·로그 상한·래스터라이저 핫패스 경량화·NV2A 레지스터 컴바이너 기초를 넣었습니다. 16단계는 15단계에서 폰이 느려진 원인(Android debug APK의 네이티브 라이브러리가 최적화 없이 빌드됨 → Android 타깃 **`-O2`** 강제)을 고치고 **진짜 Early-Z**, **컴바이너 판별 캐시**, 프리젠트/필터 fast path, **OpenGL ES 3.0 GPU 프리젠터**를 추가했습니다. 17단계는 **GLES 3.0 GPU 3D 드로우 콜 오프로드(1단계)**로 NV2A PGRAPH `CLEAR_SURFACE` 사각형과 디퓨즈/텍스처 0 삼각형을 프레임 드로리스트로 기록해 GPU 오프스크린 FBO에 렌더링하고 CPU 래스터라이저로 자동 폴백합니다. 18단계는 **17단계의 폰 프레임 저하(Galaxy A15에서 `FPS 3.5`)를 고칩니다**: nxdk 디버그 텍스트는 게스트가 프레임당 약 190~640개의 흰색 `CLEAR_SURFACE` 부분 사각형으로 그리는데 17단계는 사각형마다 스크리소드 `glClear`를 한 번씩 호출했습니다. 이제 GPU 3D 렌더러가 같은 상태의 인접 CLEAR를 **배치**해 한 번의 쿼드 드로우로 그리고(전체 화면 clear는 한 번의 빠른 `glClear` 유지), 같은 상태의 인접 삼각형도 한 번의 드로우로 묶으며, 스텝 스레드는 렌더 스레드에 세션 락을 양보합니다. 19단계는 18단계 Galaxy A15 스크린샷에서 보인 **GPU 3D FBO 화면의 상하 반전**을 고치고(게스트 행 0이 이제 FBO 행 0에 놓여 프리젠터의 v = 0 위쪽 샘플링과 일치), **30 / 60 FPS 상한** 설정(비디오/품질 설정)과 **1단계 텍스처 modulate/replace 레지스터 컴바이너** GPU 3D 오프로드를 추가합니다.
 
-## 18단계 새 기능 (17단계 위에)
+## 19단계 새 기능 (18단계 위에)
+
+- **화면 상하 반전 수정 (원인 확인)**: 18단계 Galaxy A15 스크린샷에서 GPU 3D 프레임 전체가 거꾸로 보였습니다. `GlesPgraphRenderer` 버텍스 셰이더가 게스트 `y = 0`(위)을 NDC `+1`(= FBO 행 `HEIGHT-1`, 텍스처 `v = 1`)로 보냈는데, `GlesPresenter`는 CPU 업로드 프레임(행 0 = 게스트 위)처럼 화면 위에서 `v = 0`을 샘플링했습니다. 이제 셰이더가 게스트 y를 NDC `y / HEIGHT * 2 - 1`로 보내 게스트 행 `y`가 FBO 행 `y`(= 텍스처 `v = y / HEIGHT`)에 놓이고, 삼각형 스크리소도 게스트 클립 행을 그대로 씁니다(`HEIGHT - clipY1` 대신 `glScissor(clipX0, clipY0, w, h)`). 컬링은 꺼져 있어 와인딩 변화로 사라지는 삼각형이 없고, 텍스처 스냅샷은 행 0을 먼저 업로드하므로 게스트 `v = 0`은 여전히 텍스처 `v = 0`을 샘플링합니다. 이제 CPU 프레임과 GPU FBO 프레임이 같은 "왼쪽 위가 원점" 배치를 씁니다. 계약은 `nv2a_pgraph.hpp`의 `nv2aGpuVertexNdcY()` / `nv2aGpuScissorRect()`에 있고, `tools/verify_gpu_batch.py`가 FBO 행 순서 + 프리젠터 UV 샘플링을 모델링해 nxdk `triangle.xbe`풍 RGB 삼각형과 `CAIRNX-3D-Demo.xbe`풍 텍스처 쿼드에서 왼쪽 위가 왼쪽 위로 남는지(반전된 프리젠터라면 실패하는지) 확인하고, Java 셰이더 소스가 해당 공식을 유지하는지 정적 검사하며, 실제 캡처한 `triangle.xbe` / `CAIRNX-3D-Demo.xbe` CGD1 프레임도 재생합니다.
+- **30 / 60 FPS 상한 (실제 해제)**: 18단계 A15 로그는 **30 FPS** 상한에서 **프레임당 8.31 ms**를 보였습니다. `비디오/품질 설정`에 `FPS 상한: 30 FPS (기본)` / `60 FPS (배터리·발열 증가)`가 추가됐고(SharedPreferences `video_fps_cap`, 게임별 프로필 `fps=`), 렌더 루프는 매 프레임 간격(`1e9 / 상한` ns)을 계산하며 Auto 프레임 스킵 기준도 같은 상한을 따릅니다. 기본은 30 FPS라 사용자가 켜기 전까지 동작은 그대로입니다.
+- **GPU 3D 오프로드 2단계 — 1단계 텍스처 레지스터 컴바이너**: `PgraphCombinerFastPath`(16단계 컴바이너 캐시와 함께 캐시)가 컴바이너 체인을 `DiffusePassthrough`(기존), `TextureReplace`(최종 컴바이너 `D = T0`, `A = B = C = ZERO`, T0를 덮어쓰는 스테이지 없음), `TextureModulate`(최종 `A = T0, B = V0` 또는 일반 스테이지 1개 `ab = T0 * V0 -> R0` + 최종 `D = R0`)로 분류합니다. 이들은 텍스처 스냅샷을 기록하고 GPU에서 `uTexMode` 1(정점 색 × 텍셀) 또는 2(텍셀만)로 실행됩니다. CGD1 삼각형 **플래그 비트 4**가 replace를 나릅니다(v1 형식의 나머지는 그대로, 이전 프레임은 계속 modulate). 다단계 체인, C0/C1 팩터, 닷 프로덕트, mux, 출력 매핑, replace에서 T0를 덮어쓰는 스테이지, 텍스처 스테이지 0이 NONE/꺼진 컴바이너 텍스처 드로우는 모두 `None`으로 남아 이전처럼 기준 CPU 래스터라이저로 폴백합니다. `textureReplace`는 `planGpuDrawBatches()`의 삼각형 배치 상태에 포함되므로 modulate/replace 삼각형이 섞여 병합되지 않습니다.
+- **테스트·비트 동일성**: `cairn_tests` **6,192개 검사** 통과(+109: 19단계 컴바이너 분류, modulate/replace CPU 기준 픽셀, CGD1 플래그 바이트, 폴백 사례, `textureReplace` 배치 분리, 방향 헬퍼). 캡처 OFF `triangle.xbe` 80M의 프레임버퍼 FNV `0xCD72D7837A8E2902`, RAM FNV `0x5DB455078989F8B9`, 로그 82줄 `0xCD92A07162DC2D04`(캐시 ON/OFF 동일), `hello.xbe` 20M `0xB31F5AC0E63223DB`, 오프로드 모드 프레임버퍼 FNV `0xC29A7452CEC88383` 모두 그대로입니다. `tools/verify_gpu_batch.py`는 합성 케이스, 방향 검사, 캡처한 `triangle.xbe`(646명령 → 13배치)와 `CAIRNX-3D-Demo.xbe`(7명령 → 3배치) 프레임 모두 통과합니다. `tools/verify_ui_layout.py` 통과(겹침 0), 4개 국어에 새 FPS 문자열 반영.
+
+### 18단계 (이전)
+
 
 - **Galaxy A15 `FPS 3.5`의 원인 (실제 드로리스트 트래픽으로 확인)**: `triangle.xbe` 호스트 캡처(80M 스텝, GPU 프레임 42개)에서 명령은 **25,684개 = CLEAR 25,291 + TRIANGLE 393**, 즉 **프레임당 193~646개(평균 611.5개)**이며 clear의 99.5%가 *부분 사각형*(`TRIANGLE DEMO / FRAMES: …` 글자 상자; 전체 화면 clear는 262개뿐)이었습니다. 17단계는 명령마다 GL 호출을 따로 했습니다 — CLEAR 하나에 약 7번(`glEnable(SCISSOR_TEST)` + `glScissor` + `glColorMask` + `glClearColor`/`glClearDepthf` + `glClear`) → **프레임당 약 4,800번의 GL 호출**, 그리고 타일 기반 GPU(Mali-G57 MC2)에서 스크리소드 `glClear`는 fast clear를 못 쓰고 타일 로드/스토어와 렌더 패스 분할을 강제합니다. 에뮬레이션은 병목이 아니었습니다: HUD의 스텝 속도는 16단계와 같은 ~6.4M/s였고, 3.5 FPS의 프레임 시간(~286 ms)은 프레임당 약 600번의 부분 clear와 맞아떨어집니다.
 - **GPU 3D 실행 배치** (`src/nv2a_gpu_drawlist.cpp`의 `planGpuDrawBatches()`를 `GlesPgraphRenderer.java`가 그대로 구현):
@@ -62,8 +70,8 @@ CAIRNX(네이티브 코어와 CLI 이름은 `cairn`)는 **초대 Xbox(2001)** �
 | 실제 nxdk `samples/triangle` (`triangle.xbe`) | Galaxy A15에서 RGB Gouraud 삼각형 + 짙은 파란 배경 + `TRIANGLE DEMO / FRAMES: …` 글자 렌더링 확인(스크린샷 `downloads/CAIRNX-nxdk-triangle-first-boot.png`, 640×480; 픽셀 확인: 좌하단 `(244,5,6)` 빨강, 꼭대기 `(5,244,6)` 초록, 우하단 `(5,5,245)` 파랑, 배경 `(16,16,96)`) — 하드코딩 없음: 버텍스 프로그램·변환 상수·정점 배열·`DRAW_ARRAYS`는 모두 게스트 바이너리에서 나옴 |
 | 실제 nxdk `samples/hello` (`hello.xbe`) | CRT + 게스트 스레드 + `XVideoSetMode` + `debugPrint`로 `Hello nxdk!` 23줄 렌더링(스크린샷 `downloads/CAIRNX-nxdk-hello-first-boot.png`) |
 | 자체 제작 데모 | `CAIRNX-Hello-Test`, `CAIRNX-ColorBar-Test`, `CAIRNX-NV2A-Demo`, `CAIRNX-VFS-Demo.xiso`, `CAIRNX-3D-Demo`, `CAIRNX-Audio-Demo`, `CAIRNX-Bench-Demo`, `CAIRNX-CRT-Demo`, `CAIRNX-SEH-TEB-Demo`, `CAIRNX-C-Homebrew-Demo` (릴리스에 올린 자체 제작 자산 10종, 전부 합성 테스트 이미지) |
-| Phase 17 GPU 3D 오프로드 (Galaxy A15) | 실제 Mali-G57 MC2에서 정확히 렌더링(GLES 폴백 경고 0건)됐지만 사각형마다 `glClear` 폭탄으로 HUD `FPS 3.5`(16단계 소프트웨어 경로 ~20~30 FPS) → 18단계 배치로 수정, 기기 확인 대기 |
-| CI | GitHub Actions `desktop-core`(6,083 검사) + `android-apk` 모두 `main`에서 성공 |
+| Phase 18 GPU 3D 오프로드 (Galaxy A15) | 실제 Mali-G57 MC2에서 배치 동작 확인: HUD `FPS 29.6 · 스텝 105990000 · 9.6M/s · 캐시 100%`; `[GPU3D] GLES3D 108 frames, 8.31 ms/frame, 9.0 drawCalls/frame, 416.5 cmds/frame (clear 44296 -> fullClear 454 + quadBatch 289 [43842 quads], tri 681 -> batch 227), 29.8 fps`. 스크린샷에서는 GPU 3D 프레임 전체가 **상하 반전**되어 보임(17단계 버그) → 19단계에서 수정(방향은 호스트에서 검증, 실기기 확인 대기) |
+| CI | GitHub Actions `desktop-core`(6,192 검사) + `android-apk` 모두 `main`에서 성공 |
 | APK 검사 | zip 무결성, `arm64-v8a` + `armeabi-v7a` 네이티브 라이브러리의 **JNI 심볼 26/26**, 4개 로케일(EN/KO/ZH/JA), 런처 아이콘 13종 |
 
 > 외부에서 빌드된 nxdk 바이너리는 테스트 입력으로만 쓰며 이 저장소와 릴리스에 재배포하지 않습니다.
@@ -72,9 +80,9 @@ CAIRNX(네이티브 코어와 CLI 이름은 `cairn`)는 **초대 Xbox(2001)** �
 
 빌드된 debug APK는 [Releases 페이지](https://github.com/9070GRE/cairn-xbox/releases)에 있습니다.
 
-**현재 Dev 릴리스(롤링):** [`dev` — CAIRNX Dev Builds (Rolling), 최신 빌드 v0.7.0-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.7.0-dev-debug.apk` (Phase 18 · 배치 GLES 3.0 GPU 3D 드로리스트, `-O2`, Early-Z & GPU 프리젠터). 모든 개발 빌드(v0.1.0-dev → v0.7.0-dev → …)는 이 하나의 롤링 Dev 릴리스에 묶이며, 정식 빌드는 별도 Stable 채널로 묶을 예정입니다.
+**현재 Dev 릴리스(롤링):** [`dev` — CAIRNX Dev Builds (Rolling), 최신 빌드 v0.8.0-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.8.0-dev-debug.apk` (Phase 19 · 상하 반전 수정, 30/60 FPS 상한, GPU 텍스처 컴바이너, 배치 GLES 3.0 GPU 3D 드로리스트, `-O2`, Early-Z & GPU 프리젠터). 모든 개발 빌드(v0.1.0-dev → v0.8.0-dev → …)는 이 하나의 롤링 Dev 릴리스에 묶이며, 정식 빌드는 별도 Stable 채널로 묶을 예정입니다.
 
-1. Android 폰에서 릴리스 페이지를 열고 **`CAIRNX-v0.7.0-dev-debug.apk`** 를 내려받습니다.
+1. Android 폰에서 릴리스 페이지를 열고 **`CAIRNX-v0.8.0-dev-debug.apk`** 를 내려받습니다.
 2. 내려받은 파일을 알림창이나 파일 관리자에서 눌러 설치를 시작합니다.
 3. Android가 설치를 막으면 사용한 브라우저/파일 관리자에 **알 수 없는 앱 설치**를 허용한 뒤 APK를 다시 누릅니다.
 4. 예전 CAIRNX가 설치되어 있다면 덮어쓰기 설치를 먼저 시도하세요. 개발 빌드는 CI마다 바뀔 수 있는 임시 debug 키로 서명되므로, Android가 **"앱이 설치되지 않음"** 이라고 하면 기존 CAIRNX를 삭제하고 다시 설치합니다.
@@ -83,12 +91,12 @@ CAIRNX(네이티브 코어와 CLI 이름은 `cairn`)는 **초대 Xbox(2001)** �
 > [!NOTE]
 > 릴리스 빌드는 Play Store용이 아닌 debug 서명 개발 APK입니다(`minSdk` 26, `targetSdk` 37). Xbox 펌웨어·BIOS·게임 파일은 들어 있지 않으며, 앱 안의 파일 선택기로 본인이 사용 권한이 있는 `.xbe` / `.xiso` 파일을 넣어야 합니다.
 
-## 현재 동작 범위 (0~18단계)
+## 현재 동작 범위 (0~19단계)
 
 - **라이브러리·검사** — PPSSPP풍 어두운 게임 카드, 지속 URI 권한을 쓰는 SAF 파일 선택기, `.xbe` / `.xiso` 메타데이터 검사, 최근 파일, 4개 국어 UI.
 - **XBE 로더·32비트 x86 인터프리터** — 64 MiB 게스트 RAM, 커널 thunk 패치, ModR/M + SIB, ALU/플래그, 문자열 명령, x87 FPU 부분 집합, SSE(MOVSS/UPS/APS, ADD/SUB/MUL/DIV, SQRT/RSQ/RCP, MIN/MAX, UCOMISS, CVT*, SHUFPS, UNPCK*, LDMXCSR/STMXCSR, 펜스), x86 기본 블록 디코드 캐시(4,096 슬롯, 자기수정 코드 안전, ON/OFF 토글), `PerfStats`.
 - **BIOS 없는 xboxkrnl HLE** — 메모리/풀/연속 할당(`0x80000000` 커널 VA 별칭 포함), 이벤트/뮤턴트/세마포어, 타이머, 협력적 게스트 스레드(`PsCreateSystemThreadEx`, `NtWaitForSingleObject`, `PsTerminateSystemThread`), 게스트 ISR/DPC 복귀 트램펄린을 쓰는 DPC/인터럽트 전달, 파일 I/O + `.xiso` `D:` / 메모리 `T:` / `U:` VFS와 호스트 저장(`HostSaveStore`), CRNS v2/v3 세이브 스테이트, 실제 xboxkrnl export 약 100종.
-- **화면·입력** — 30 fps 렌더 루프; 640×480 프레임을 위한 **OpenGL ES 3.0 GPU 프리젠터**(텍스처 업로드·스케일링·4:3/16:9·Nearest/Bilinear/Sharpen·프레임 보간을 GLSL ES 3.00 셰이더로)와 **17/18단계 GPU 3D 드로리스트 렌더러**(배치된 clear — 전체 화면 `glClear` + 병합 쿼드 드로우 — 와 배치된 디퓨즈/텍스처 0 삼각형을 오프스크린 FBO에 렌더링), 자동 소프트웨어 `SurfaceView`/`Canvas` 폴백; 3층 컨트롤러 스택(가상 터치 패드, 물리 USB/블루투스 패드, 공통 네이티브 백엔드), 실행 로그가 있는 퀵 메뉴(10초마다 `[GPU3D]` 배치 요약 줄 포함), 비디오/오디오/품질 설정(0.5x 240p~2.25x 1080p, 16:9, 프레임 스킵/보간, Nearest/Bilinear/Sharpen).
+- **화면·입력** — **30 / 60 FPS 상한** 설정이 있는 렌더 루프; 640×480 프레임을 위한 **OpenGL ES 3.0 GPU 프리젠터**(텍스처 업로드·스케일링·4:3/16:9·Nearest/Bilinear/Sharpen·프레임 보간을 GLSL ES 3.00 셰이더로)와 **17/18/19단계 GPU 3D 드로리스트 렌더러**(배치된 clear — 전체 화면 `glClear` + 병합 쿼드 드로우 — 와 배치된 디퓨즈/텍스처 0 삼각형, 1단계 텍스처 modulate/replace 레지스터 컴바이너 포함을 왼쪽 위 원점 오프스크린 FBO에 렌더링), 자동 소프트웨어 `SurfaceView`/`Canvas` 폴백; 3층 컨트롤러 스택(가상 터치 패드, 물리 USB/블루투스 패드, 공통 네이티브 백엔드), 실행 로그가 있는 퀵 메뉴(10초마다 `[GPU3D]` 배치 요약 줄 포함), 비디오/오디오/품질 설정(0.5x 240p~2.25x 1080p, 16:9, 프레임 스킵/보간, FPS 상한 30/60, Nearest/Bilinear/Sharpen).
 - **NV2A 그래픽** — 2D MMIO 프레임버퍼(`PCRTC_START`), PFIFO DMA 푸셔(PRAMIN/RAMHT/DMA 컨텍스트, jump/call/return), PGRAPH 레지스터 창 + `FIRE_INTERRUPT` 트랩, NV2A 버텍스 프로그램(VP) 인터프리터, NV097 변환/상수/배열 드로우 메서드, **레지스터 컴바이너 기초**, Z버퍼·텍스처 0·컬링·백페이스 컬링·게스트 표면 기록을 갖춘 640×480 소프트웨어 래스터라이저.
 - **오디오** — 48 kHz 스테레오 16비트 링 버퍼, `CairnAudioSubmit`/`CairnAudioTone` HLE 훅, Android `AudioTrack` 스트림.
 - **Android 앱** — `CAIRNX` 이름, 런처 아이콘, 4개 국어, JNI 심볼 26종, 지속 저장과 게임별 설정 프로필; Android 네이티브 라이브러리는 `-O2`로 빌드.
@@ -98,7 +106,7 @@ CAIRNX(네이티브 코어와 CLI 이름은 `cairn`)는 **초대 Xbox(2001)** �
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/cairn_tests          # 6,083 검사
+./build/cairn_tests          # 6,192 검사
 ./build/cairn --inspect my.xbe
 ./build/cairn --run my.xbe --max-steps 20000000
 ```
@@ -115,9 +123,9 @@ Android debug APK는 GitHub Actions(`desktop-core` + `android-apk`)로 빌드되
 - VP 인터프리터는 분기/매크로 호출/컨텍스트 쓰기가 없고, 정점 배열은 `F`/`S32K`만 지원하며, 지오메트릭 클리핑이 없습니다.
 - 레지스터 컴바이너는 픽셀별 CPU 평가기(셰이더 컴파일/캐시 없음)입니다: 텍스처 슬롯 0(`t0`)만 샘플링하고 `t1`~`t3`은 `PS_TEXTUREMODES_NONE` 유지, `v1`(스페큘러)은 0이며, 블렌딩/알파 테스트/스텐실/포그 단계는 구현되지 않았습니다.
 - 깊이/스텐실은 호스트 표면에만 있고 게스트 zeta 메모리에 쓰지 않으며, GPU 상태와 게스트 스레드는 CRNS 세이브 스테이트에 포함되지 않습니다.
-- ARM64 JIT는 없습니다 — `BasicBlockCache`는 인터프리터 위의 사전 디코드 블록 캐시입니다. GLES 3.0은 프리젠트와 (17단계 1차) NV2A PGRAPH `CLEAR_SURFACE` 사각형 + 디퓨즈/레거시 텍스처 0 삼각형을 오프스크린 640×480 FBO에 실행하며, CPU 래스터라이저는 기준 경로이자 폴백입니다(패스스루가 아닌 레지스터 컴바이너 체인, 선/점, 512px 초과·미지원 텍스처, 게스트 프레임버퍼 읽기). GPU 오프로드가 프레임을 맡는 동안 RAM의 게스트 프레임버퍼는 갱신되지 않고, 게스트 zeta 메모리 쓰기·하드웨어 클리핑은 없으며 GPU 상태는 CRNS 세이브에 포함되지 않습니다.
+- ARM64 JIT는 없습니다 — `BasicBlockCache`는 인터프리터 위의 사전 디코드 블록 캐시입니다. GLES 3.0은 프리젠트와 (17~19단계) NV2A PGRAPH `CLEAR_SURFACE` 사각형 + 디퓨즈/레거시 텍스처 0 삼각형, 1단계 텍스처 modulate/replace 레지스터 컴바이너를 오프스크린 640×480 FBO에 실행하며, CPU 래스터라이저는 기준 경로이자 폴백입니다(그 밖의 레지스터 컴바이너 체인, 선/점, 512px 초과·미지원 텍스처, 게스트 프레임버퍼 읽기). GPU 오프로드가 프레임을 맡는 동안 RAM의 게스트 프레임버퍼는 갱신되지 않고, 게스트 zeta 메모리 쓰기·하드웨어 클리핑은 없으며 GPU 상태는 CRNS 세이브에 포함되지 않습니다.
 - 오디오는 CAIRNX 자체 파이프라인만 있고 실제 MCPX APU DSP·AC'97·DirectSound는 에뮬레이션하지 않습니다. FATX 하드디스크 스택도 없습니다.
-- 16~18단계 호스트 벤치마크 수치는 **x86-64 데스크톱에서 `triangle.xbe`로 잰 값**이며 폰 측정값이 아닙니다. 17단계 GPU 3D 경로는 Galaxy A15에서 정상 렌더링됐지만 `FPS 3.5`였고, 18단계 배치 수정(캡처 프레임 646명령 → 드로우 콜 13개, 파이썬/numpy 기준 대 배치 시뮬레이션과 `planGpuDrawBatches` 테스트에서 픽셀 동일)은 호스트 검증과 CI 컴파일만 거쳤으므로 **배치 후 Galaxy A15 실기기 FPS는 기기에서 확인해야 합니다**(실행 로그의 `[GPU3D] … drawCalls/frame … cmds/frame` 줄 참고).
+- 16~18단계 호스트 벤치마크 수치는 **x86-64 데스크톱에서 `triangle.xbe`로 잰 값**이며 폰 측정값이 아닙니다. 18단계 배치는 Galaxy A15에서 확인됐습니다: HUD `FPS 29.6`, `드로우 콜 9.0/프레임`, 30 FPS 상한에서 `8.31 ms/프레임`(GPU 프레임이 16.7 ms 아래로 유지되면 이제 60 FPS 상한 설정으로 두 배 자주 표시할 수 있음). 19단계 상하 반전 수정, 30/60 FPS 상한, 1단계 텍스처 컴바이너 GPU 경로는 호스트(`cairn_tests` 6,192 검사, 합성·캡처 프레임의 `verify_gpu_batch.py` 방향 검사)와 CI 컴파일까지만 검증했으므로 **Galaxy A15 실기기 확인은 아직 남아 있습니다**(`triangle.xbe`와 `CAIRNX-3D-Demo.xbe`가 바로 서서 나오는지, `[GPU3D]` 로그의 드로우 콜 수가 예상대로인지 확인).
 
 ## 법적 고지
 

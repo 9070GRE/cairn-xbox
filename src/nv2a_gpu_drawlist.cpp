@@ -304,16 +304,34 @@ Nv2aPgraph::GpuRecordResult Nv2aPgraph::recordGpuTriangle(const PgraphVertex& a,
         }
     }
     const bool combinerEnabled = registerCombinerEnabled();
-    const bool passthrough = combinerEnabled && registerCombinerIsDiffusePassthrough();
-    if (combinerEnabled && !passthrough) {
-        // Full register-combiner chains are not compiled into a GPU shader in
-        // this phase: fall back to the CPU rasteriser.
+    const PgraphCombinerFastPath fastPath =
+        combinerEnabled ? registerCombinerFastPath() : PgraphCombinerFastPath::None;
+    if (combinerEnabled && fastPath == PgraphCombinerFastPath::None) {
+        // Full register-combiner chains are not compiled into a GPU shader:
+        // fall back to the CPU rasteriser.
         failGpuDrawList();
         return GpuRecordResult::Unsupported;
     }
-    // The legacy path multiplies texture 0; the combined passthrough path does
-    // not sample a texture at all (matches rasterizeCombinedTriangle).
-    const bool useTexture = !combinerEnabled && textureEnabled_ && memory != nullptr;
+    // Texture sampling per path:
+    //   legacy (no combiner)            -> texture 0 multiplies the diffuse colour;
+    //   DiffusePassthrough combiner     -> no texture sampled (matches
+    //                                      rasterizeCombinedTriangle);
+    //   TextureModulate / TextureReplace -> texture 0 is sampled (t0); the CPU
+    //                                      combiner reads t0 = (0,0,0,1) -> black
+    //                                      or does not sample when texture stage 0
+    //                                      is NONE / disabled / fails, so those
+    //                                      cases stay on the CPU path.
+    bool useTexture = !combinerEnabled && textureEnabled_ && memory != nullptr;
+    bool textureReplace = false;
+    if (fastPath == PgraphCombinerFastPath::TextureModulate ||
+        fastPath == PgraphCombinerFastPath::TextureReplace) {
+        if ((shaderStageProgram_ & 0x1FU) == 0U || !textureEnabled_ || memory == nullptr) {
+            failGpuDrawList();
+            return GpuRecordResult::Unsupported;
+        }
+        useTexture = true;
+        textureReplace = fastPath == PgraphCombinerFastPath::TextureReplace;
+    }
     std::uint16_t textureIndex = 0xFFFFU;
     std::uint8_t bilinear = 0;
     if (useTexture) {
@@ -364,6 +382,7 @@ Nv2aPgraph::GpuRecordResult Nv2aPgraph::recordGpuTriangle(const PgraphVertex& a,
     }
     command.textureIndex = textureIndex;
     command.textureBilinear = bilinear;
+    command.textureReplace = textureReplace ? 1U : 0U;
     gpuDrawList_.push_back(command);
     if (gpuDrawOffload_) {
         ++stats_.triangles;  // CPU rasteriser is skipped for this triangle
@@ -432,7 +451,8 @@ std::size_t Nv2aPgraph::serializeGpuDrawList(std::byte* out, std::size_t capacit
             const bool hasTexture = command.textureIndex != 0xFFFFU;
             const std::uint8_t flags = static_cast<std::uint8_t>(
                 (command.depthTest ? 1U : 0U) | (command.depthMask ? 2U : 0U) |
-                (command.textureBilinear ? 4U : 0U) | (hasTexture ? 8U : 0U));
+                (command.textureBilinear ? 4U : 0U) | (hasTexture ? 8U : 0U) |
+                (hasTexture && command.textureReplace != 0U ? 16U : 0U));  // bit4: replace
             cursor[1] = static_cast<std::byte>(flags);
             cursor[2] = static_cast<std::byte>(command.colorMask);
             cursor[3] = static_cast<std::byte>(command.depthFunc);
@@ -480,7 +500,7 @@ bool sameTriangleState(const PgraphGpuBatch& batch, const PgraphDrawCommand& c) 
            batch.clipY1 == c.clipY1 && batch.depthTest == c.depthTest &&
            batch.depthFunc == c.depthFunc && batch.depthMask == c.depthMask &&
            batch.colorMask == c.colorMask && batch.textureIndex == c.textureIndex &&
-           batch.textureBilinear == c.textureBilinear;
+           batch.textureBilinear == c.textureBilinear && batch.textureReplace == c.textureReplace;
 }
 
 }  // namespace
@@ -547,6 +567,8 @@ std::vector<PgraphGpuBatch> planGpuDrawBatches(const std::vector<PgraphDrawComma
             batch.colorMask = command.colorMask;
             batch.textureIndex = command.textureIndex;
             batch.textureBilinear = command.textureBilinear;
+            batch.textureReplace =
+                (command.textureIndex != 0xFFFFU) ? command.textureReplace : 0U;
             batches.push_back(batch);
         }
         // Unknown command types are ignored here; the GPU renderer rejects

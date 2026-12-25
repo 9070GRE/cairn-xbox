@@ -12329,7 +12329,8 @@ void testPhase18GpuBatchPlan() {
                     CHECK(batch.depthTest == c.depthTest && batch.depthFunc == c.depthFunc &&
                           batch.depthMask == c.depthMask && batch.colorMask == c.colorMask);
                     CHECK(batch.textureIndex == c.textureIndex &&
-                          batch.textureBilinear == c.textureBilinear);
+                          batch.textureBilinear == c.textureBilinear &&
+                          batch.textureReplace == c.textureReplace);
                 } else {
                     CHECK(c.type == PgraphDrawCommand::Type::Clear);
                     CHECK(batch.clearFlags == c.clearFlags && batch.channelMask == c.channelMask &&
@@ -12547,6 +12548,432 @@ void testPhase18GpuBatchPlan() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Phase 19: Y orientation contract + 1-stage texture register-combiner GPU
+// offload (modulate / replace).
+// ---------------------------------------------------------------------------
+
+void testPhase19GpuCombinerOffloadAndOrientation() {
+    GuestMemory memory(kGuestRamSize);
+    auto inp = [](std::uint32_t reg, bool alphaChan, std::uint32_t mapping = 0U) {
+        return reg | (alphaChan ? 0x10U : 0U) | mapping;
+    };
+    auto icw = [](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
+        return (a << 24) | (b << 16) | (c << 8) | d;
+    };
+    auto ocw = [](std::uint32_t cdDst, std::uint32_t abDst, std::uint32_t sumDst, std::uint32_t flags) {
+        return cdDst | (abDst << 4) | (sumDst << 8) | (flags << 12);
+    };
+    constexpr std::uint32_t kZero = 0x00U;
+    constexpr std::uint32_t kC0 = 0x01U;
+    constexpr std::uint32_t kV0 = 0x04U;
+    constexpr std::uint32_t kT0 = 0x08U;
+    constexpr std::uint32_t kR0 = 0x0CU;
+    constexpr std::uint32_t kTexAddr = 0x00910000U;
+    auto near = [](float a, float b) { return std::fabs(a - b) < 1e-4F; };
+
+    // Shared 4x4 linear A8R8G8B8 texture; texel 0 = 0xFFE03030 (opaque).
+    const std::uint32_t texels[16] = {
+        0xFFE03030U, 0xFF30C050U, 0xFF3050E0U, 0xFFE0C040U,
+        0xFF30C0D0U, 0xFFD040C0U, 0xFFF0F0F0U, 0xFF808080U,
+        0xFF102030U, 0xFF405060U, 0xFF708090U, 0xFFA0B0C0U,
+        0xFFFF0000U, 0xFF00FF00U, 0xFF0000FFU, 0xFFFFFFFFU,
+    };
+    auto setupTexture = [&](Nv2aPgraph& pg) {
+        for (std::uint32_t i = 0; i < 16U; ++i) {
+            putGuest32(memory, kTexAddr + i * 4U, texels[i]);
+        }
+        pg.processMethod(kNv097SetTextureOffset, kTexAddr, memory);
+        pg.processMethod(kNv097SetTextureFormat,
+                         (kNv097TextureColorLuImageA8R8G8B8 << 8) | (2U << 4), memory);
+        pg.processMethod(kNv097SetTextureAddress, 1U, memory);
+        pg.processMethod(kNv097SetTextureFilter, 0U, memory);
+        pg.processMethod(kNv097SetTextureImageRect, (4U << 16) | 4U, memory);
+        pg.processMethod(kNv097SetTextureControl0, kNv097TextureControl0Enable, memory);
+        pg.processMethod(kNv097SetShaderStageProgram, 1U, memory);  // texture stage 0 active
+    };
+    // 1 general stage: ab = T0 * V0 -> R0, cd = ZERO * ZERO; final D = R0.
+    auto setupModulateStage = [&](Nv2aPgraph& pg, bool swapOperands = false) {
+        pg.processMethod(kNv097SetCombinerControl, 1U, memory);
+        const std::uint32_t a = swapOperands ? kV0 : kT0;
+        const std::uint32_t b = swapOperands ? kT0 : kV0;
+        pg.processMethod(kNv097SetCombinerColorIcw,
+                         icw(inp(a, false), inp(b, false), inp(kZero, false), inp(kZero, false)),
+                         memory);
+        pg.processMethod(kNv097SetCombinerColorOcw, ocw(0, kR0, 0, 0), memory);
+        pg.processMethod(kNv097SetCombinerSpecularFogCw0, icw(0, 0, 0, inp(kR0, false)), memory);
+        pg.processMethod(kNv097SetCombinerSpecularFogCw1, icw(0, 0, inp(kR0, true), 0), memory);
+    };
+    // Final-combiner-only modulate: A = T0, B = V0, C = D = ZERO.
+    auto setupModulateFinal = [&](Nv2aPgraph& pg) {
+        pg.processMethod(kNv097SetCombinerSpecularFogCw0,
+                         icw(inp(kT0, false), inp(kV0, false), inp(kZero, false), inp(kZero, false)),
+                         memory);
+        pg.processMethod(kNv097SetCombinerSpecularFogCw1, icw(0, 0, inp(kT0, true), 0), memory);
+    };
+    // Texture replace: A = B = C = ZERO, D = T0.
+    auto setupReplaceFinal = [&](Nv2aPgraph& pg) {
+        pg.processMethod(kNv097SetCombinerSpecularFogCw0, icw(0, 0, 0, inp(kT0, false)), memory);
+        pg.processMethod(kNv097SetCombinerSpecularFogCw1, icw(0, 0, inp(kT0, true), 0), memory);
+    };
+    auto fillTriangle = [](PgraphVertex& a, PgraphVertex& b, PgraphVertex& c) {
+        auto set = [](PgraphVertex& v, float x, float y, float u, float vv) {
+            v.x = x; v.y = y; v.z = 0.5F;
+            v.r = 1.0F; v.g = 0.5F; v.b = 0.25F; v.a = 1.0F;
+            v.u = u; v.v = vv;
+        };
+        set(a, 20.0F, 20.0F, 0.0F, 0.0F);     // top-left, uv (0,0)
+        set(b, 200.0F, 20.0F, 1.0F, 0.0F);    // top-right, uv (1,0)
+        set(c, 20.0F, 200.0F, 0.0F, 1.0F);    // bottom-left, uv (0,1)
+    };
+
+    // --- 1) Fast-path classification + CPU combiner reference values -------
+    {
+        const float diff[4] = {1.0F, 0.5F, 0.25F, 1.0F};
+        const float texel0[4] = {0xE0 / 255.0F, 0x30 / 255.0F, 0x30 / 255.0F, 1.0F};
+        {
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            setupModulateStage(pg);
+            CHECK(pg.registerCombinerEnabled());
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::TextureModulate);
+            CHECK(!pg.registerCombinerIsDiffusePassthrough());
+            float out[4];
+            CHECK(pg.runRegisterCombiner(diff, true, texel0, out));
+            CHECK(near(out[0], 0xE0 / 255.0F));
+            CHECK(near(out[1], 0.5F * 0x30 / 255.0F));
+            CHECK(near(out[2], 0.25F * 0x30 / 255.0F));
+        }
+        {
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            setupModulateStage(pg, true);  // A = V0, B = T0 (commutative)
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::TextureModulate);
+        }
+        {
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            setupModulateFinal(pg);
+            CHECK(pg.registerCombinerEnabled());
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::TextureModulate);
+            float out[4];
+            CHECK(pg.runRegisterCombiner(diff, true, texel0, out));
+            CHECK(near(out[0], 0xE0 / 255.0F));
+            CHECK(near(out[1], 0.5F * 0x30 / 255.0F));
+            CHECK(near(out[2], 0.25F * 0x30 / 255.0F));
+        }
+        {
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            setupReplaceFinal(pg);
+            CHECK(pg.registerCombinerEnabled());
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::TextureReplace);
+            float out[4];
+            CHECK(pg.runRegisterCombiner(diff, true, texel0, out));
+            CHECK(near(out[0], 0xE0 / 255.0F));
+            CHECK(near(out[1], 0x30 / 255.0F));
+            CHECK(near(out[2], 0x30 / 255.0F));
+        }
+        {
+            // A pure no-op stage does not change the replace classification.
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            pg.processMethod(kNv097SetCombinerControl, 1U, memory);
+            setupReplaceFinal(pg);
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::TextureReplace);
+        }
+    }
+
+    // --- 2) Unsupported combiner programs stay on the CPU path (None) -----
+    {
+        {
+            // Two stages -> multi-stage chain is not offloaded.
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            setupModulateStage(pg);
+            pg.processMethod(kNv097SetCombinerControl, 2U, memory);
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::None);
+        }
+        {
+            // AB dot product instead of per-channel multiply.
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            setupModulateStage(pg);
+            pg.processMethod(kNv097SetCombinerColorOcw, ocw(0, kR0, 0, 0x02U), memory);
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::None);
+        }
+        {
+            // Mux selection between AB and CD.
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            setupModulateStage(pg);
+            pg.processMethod(kNv097SetCombinerColorOcw, ocw(0, kR0, 0, 0x04U), memory);
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::None);
+        }
+        {
+            // Output mapping BIAS (x - 0.5).
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            setupModulateStage(pg);
+            pg.processMethod(kNv097SetCombinerColorOcw, ocw(0, kR0, 0, 0x08U), memory);
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::None);
+        }
+        {
+            // C0 factor instead of the texture input.
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            pg.processMethod(kNv097SetCombinerControl, 1U, memory);
+            pg.processMethod(kNv097SetCombinerColorIcw,
+                             icw(inp(kC0, false), inp(kV0, false), inp(kZero, false),
+                                 inp(kZero, false)), memory);
+            pg.processMethod(kNv097SetCombinerColorOcw, ocw(0, kR0, 0, 0), memory);
+            pg.processMethod(kNv097SetCombinerSpecularFogCw0, icw(0, 0, 0, inp(kR0, false)), memory);
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::None);
+        }
+        {
+            // Stage overwrites T0 before the replace final combiner reads it.
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            setupReplaceFinal(pg);
+            pg.processMethod(kNv097SetCombinerControl, 1U, memory);
+            pg.processMethod(kNv097SetCombinerColorIcw,
+                             icw(inp(kT0, false), inp(kV0, false), inp(kZero, false),
+                                 inp(kZero, false)), memory);
+            pg.processMethod(kNv097SetCombinerColorOcw, ocw(0, kT0, 0, 0), memory);
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::None);
+        }
+        {
+            // Final D = C0 is not one of the supported paths.
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            pg.processMethod(kNv097SetCombinerSpecularFogCw0, icw(0, 0, 0, inp(kC0, false)), memory);
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::None);
+        }
+        {
+            // Unequal A = 1-A via UNSIGNED_INVERT on the replace input.
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            setupTexture(pg);
+            pg.processMethod(kNv097SetCombinerSpecularFogCw0,
+                             icw(0, 0, 0, inp(kT0, false, 0x20U)), memory);
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::None);
+        }
+    }
+
+    // --- 3) GPU capture: flags bit4, CPU reference pixels, serialisation ---
+    auto runCapture = [&](bool replace, std::uint8_t expectedFlags,
+                          PgraphCombinerFastPath expectedPath) {
+        GuestMemory mem(kGuestRamSize);
+        for (std::uint32_t i = 0; i < 16U; ++i) {
+            putGuest32(mem, kTexAddr + i * 4U, texels[i]);
+        }
+        Nv2aPgraph ref(static_cast<std::size_t>(kGuestRamSize));
+        Nv2aPgraph cap(static_cast<std::size_t>(kGuestRamSize));
+        cap.setGpuDrawCapture(true);
+        for (Nv2aPgraph* pg : {&ref, &cap}) {
+            pg->processMethod(kNv097SetColorClearValue, 0x0010203FU, mem);
+            pg->processMethod(kNv097SetZStencilClearValue, 0xFFFFFF00U, mem);
+            pg->processMethod(kNv097SetClearRectHorizontal, 0U | (639U << 16), mem);
+            pg->processMethod(kNv097SetClearRectVertical, 0U | (479U << 16), mem);
+            pg->processMethod(kNv097ClearSurface, 0x000000F1U, mem);
+            pg->processMethod(kNv097SetTextureOffset, kTexAddr, mem);
+            pg->processMethod(kNv097SetTextureFormat,
+                              (kNv097TextureColorLuImageA8R8G8B8 << 8) | (2U << 4), mem);
+            pg->processMethod(kNv097SetTextureAddress, 1U, mem);
+            pg->processMethod(kNv097SetTextureFilter, 0U, mem);
+            pg->processMethod(kNv097SetTextureImageRect, (4U << 16) | 4U, mem);
+            pg->processMethod(kNv097SetTextureControl0, kNv097TextureControl0Enable, mem);
+            pg->processMethod(kNv097SetShaderStageProgram, 1U, mem);
+            if (replace) {
+                setupReplaceFinal(*pg);
+            } else {
+                setupModulateStage(*pg);
+            }
+            PgraphVertex a;
+            PgraphVertex b;
+            PgraphVertex c;
+            fillTriangle(a, b, c);
+            pg->drawTriangle(a, b, c, &mem);
+        }
+        CHECK(cap.registerCombinerFastPath() == expectedPath);
+        CHECK(!cap.gpuDrawListFailed());
+        CHECK(cap.gpuDrawList().size() == 2U);  // clear + triangle
+        const PgraphDrawCommand& tri = cap.gpuDrawList()[1];
+        CHECK(tri.type == PgraphDrawCommand::Type::Triangle);
+        CHECK(tri.textureIndex == 0U);
+        CHECK(tri.textureReplace == (replace ? 1U : 0U));
+        CHECK(tri.textureBilinear == 0U);
+        CHECK(tri.depthTest == 0U && tri.depthMask == 1U);
+        // Vertex orientation is preserved: the top-left vertex has the smaller
+        // y and v = 0, the bottom-left vertex the larger y and v = 1.
+        CHECK(tri.v[0].y == 20.0F && tri.v[0].u == 0.0F && tri.v[0].v == 0.0F);
+        CHECK(tri.v[1].y == 20.0F && tri.v[1].u == 1.0F && tri.v[1].v == 0.0F);
+        CHECK(tri.v[2].y == 200.0F && tri.v[2].u == 0.0F && tri.v[2].v == 1.0F);
+        // Texture snapshot row 0 = guest texture row 0 (v = 0): texel 0 = 0xFFE03030.
+        CHECK(cap.gpuDrawTextures().size() == 1U);
+        const PgraphGpuTexture& snap = cap.gpuDrawTextures()[0];
+        CHECK(snap.width == 4U && snap.height == 4U);
+        CHECK(snap.rgba[0] == 0xE0U && snap.rgba[1] == 0x30U && snap.rgba[2] == 0x30U);
+        // Serialised CGD1 flags: depthMask bit1 + hasTexture bit3 (+ replace bit4).
+        std::vector<std::byte> stream(cap.gpuDrawListSerializedSize());
+        CHECK(cap.serializeGpuDrawList(stream.data(), stream.size()) == stream.size());
+        const std::size_t triOffset = 20U + 8U + 64U + 20U;  // header + texture + clear
+        CHECK(triOffset + 124U == stream.size());
+        CHECK(std::to_integer<std::uint8_t>(stream[triOffset]) == 2U);
+        CHECK(std::to_integer<std::uint8_t>(stream[triOffset + 1]) == expectedFlags);
+        auto readU16Le = [&stream](std::size_t off) {
+            return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(stream[off])) |
+                   (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(stream[off + 1])) << 8);
+        };
+        CHECK(readU16Le(triOffset + 12) == 0U);  // texture index 0
+        // CPU reference pixel (30,30) samples texel 0 (0xFFE03030) with the
+        // constant diffuse (1.0, 0.5, 0.25): modulate -> 0xFFE0180C,
+        // replace -> 0xFFE03030. Capture-only output is identical to ref.
+        const std::uint32_t expected = replace ? 0xFFE03030U : 0xFFE0180CU;
+        CHECK(ref.colorPixel(30U, 30U) == expected);
+        CHECK(cap.colorPixel(30U, 30U) == expected);
+        CHECK(ref.colorPixel(300U, 300U) == 0xFF10203FU);
+        CHECK(cap.colorPixel(300U, 300U) == 0xFF10203FU);
+    };
+    runCapture(false, 0x0AU, PgraphCombinerFastPath::TextureModulate);  // depthMask + tex
+    runCapture(true, 0x1AU, PgraphCombinerFastPath::TextureReplace);   // + bit4
+
+    // --- 4) Texture-combiner draws without a usable texel fall back to CPU --
+    {
+        GuestMemory mem(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        for (std::uint32_t i = 0; i < 16U; ++i) {
+            putGuest32(mem, kTexAddr + i * 4U, texels[i]);
+        }
+        pg.processMethod(kNv097SetTextureOffset, kTexAddr, mem);
+        pg.processMethod(kNv097SetTextureFormat,
+                         (kNv097TextureColorLuImageA8R8G8B8 << 8) | (2U << 4), mem);
+        pg.processMethod(kNv097SetTextureAddress, 1U, mem);
+        pg.processMethod(kNv097SetTextureFilter, 0U, mem);
+        pg.processMethod(kNv097SetTextureImageRect, (4U << 16) | 4U, mem);
+        pg.processMethod(kNv097SetTextureControl0, 0U, mem);  // texture disabled
+        pg.processMethod(kNv097SetShaderStageProgram, 1U, mem);
+        setupModulateStage(pg);
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        fillTriangle(a, b, c);
+        pg.drawTriangle(a, b, c, &mem);
+        CHECK(pg.gpuDrawListFailed());
+        CHECK(!pg.gpuDrawOffload());  // CPU path restored
+        CHECK(pg.gpuDrawList().empty());
+        CHECK(pg.stats().shadedPixels > 0U);
+        // CPU: t0 = (0,0,0,1) when texture 0 is disabled -> modulate gives black.
+        CHECK(pg.colorPixel(30U, 30U) == 0xFF000000U);
+    }
+    {
+        // Multi-stage combiner fails the GPU list and falls back to the CPU.
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        setupTexture(pg);
+        setupModulateStage(pg);
+        pg.processMethod(kNv097SetCombinerControl, 2U, memory);
+        CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::None);
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        fillTriangle(a, b, c);
+        pg.drawTriangle(a, b, c, &memory);
+        CHECK(pg.gpuDrawListFailed());
+        CHECK(!pg.gpuDrawOffload());
+        CHECK(pg.gpuDrawList().empty());
+        CHECK(pg.stats().shadedPixels > 0U);
+    }
+    {
+        // Texture stage program NONE (texMode0 = 0) is not offloaded either.
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        setupTexture(pg);
+        setupReplaceFinal(pg);
+        pg.processMethod(kNv097SetShaderStageProgram, 0U, memory);
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        fillTriangle(a, b, c);
+        pg.drawTriangle(a, b, c, &memory);
+        CHECK(pg.gpuDrawListFailed());
+        CHECK(!pg.gpuDrawOffload());
+        CHECK(pg.gpuDrawList().empty());
+    }
+
+    // --- 5) Batch plan: textureReplace is part of the triangle batch state ---
+    {
+        PgraphDrawCommand base;
+        base.type = PgraphDrawCommand::Type::Triangle;
+        for (int i = 0; i < 3; ++i) {
+            base.v[i].x = 10.0F + static_cast<float>(i) * 10.0F;
+            base.v[i].y = 10.0F;
+            base.v[i].z = 0.5F;
+            base.v[i].r = 1.0F;
+            base.v[i].g = 1.0F;
+            base.v[i].b = 1.0F;
+            base.v[i].a = 1.0F;
+        }
+        base.clipX0 = 0U;
+        base.clipY0 = 0U;
+        base.clipX1 = 640U;
+        base.clipY1 = 480U;
+        base.depthTest = 0U;
+        base.depthFunc = 3U;
+        base.depthMask = 1U;
+        base.colorMask = 7U;
+        base.textureIndex = 0U;
+        base.textureBilinear = 0U;
+        base.textureReplace = 0U;
+        PgraphDrawCommand replace = base;
+        replace.textureReplace = 1U;
+        PgraphDrawCommand replace2 = replace;
+        PgraphDrawCommand modulate2 = base;
+        const std::vector<PgraphDrawCommand> commands = {base, replace, replace2, modulate2};
+        const std::vector<PgraphGpuBatch> plan = planGpuDrawBatches(commands);
+        CHECK(plan.size() == 3U);
+        CHECK(plan[0].kind == PgraphGpuBatchKind::Triangles && plan[0].commandCount == 1U);
+        CHECK(plan[0].textureReplace == 0U);
+        CHECK(plan[1].kind == PgraphGpuBatchKind::Triangles && plan[1].commandCount == 2U);
+        CHECK(plan[1].textureReplace == 1U);
+        CHECK(plan[2].kind == PgraphGpuBatchKind::Triangles && plan[2].commandCount == 1U);
+        CHECK(plan[2].textureReplace == 0U);
+    }
+
+    // --- 6) Orientation contract helpers (mirrored by GlesPgraphRenderer.java)
+    CHECK(nv2aGpuVertexNdcY(0.0F, 480.0F) == -1.0F);
+    CHECK(nv2aGpuVertexNdcY(480.0F, 480.0F) == 1.0F);
+    CHECK(nv2aGpuVertexNdcY(240.0F, 480.0F) == 0.0F);
+    CHECK(nv2aGpuVertexNdcY(40.0F, 480.0F) < nv2aGpuVertexNdcY(200.0F, 480.0F));
+    // GL window row = (ndc + 1) / 2 * height: guest pixel centre row y lands on
+    // FBO row y (= texture v (y+0.5)/height), which GlesPresenter samples at
+    // screen row y because the screen top maps to v = 0.
+    auto fboRow = [](float guestY) {
+        return (nv2aGpuVertexNdcY(guestY + 0.5F, 480.0F) + 1.0F) * 0.5F * 480.0F;
+    };
+    CHECK(std::fabs(fboRow(0.0F) - 0.5F) < 1e-3F);
+    CHECK(std::fabs(fboRow(479.0F) - 479.5F) < 1e-3F);
+    auto presenterRow = [](int glRow) {
+        const float v = (static_cast<float>(glRow) + 0.5F) / 480.0F;
+        return static_cast<int>(v * 480.0F);
+    };
+    CHECK(presenterRow(0) == 0);    // FBO row 0 -> screen top row
+    CHECK(presenterRow(479) == 479);  // FBO row 479 -> screen bottom row
+    // Scissor: guest clip rows map 1:1 (no HEIGHT - clipY1 flip).
+    const Nv2aGpuScissorRect scissor = nv2aGpuScissorRect(10U, 40U, 100U, 200U);
+    CHECK(scissor.x == 10U && scissor.y == 40U && scissor.width == 90U && scissor.height == 160U);
+    const Nv2aGpuScissorRect clamped = nv2aGpuScissorRect(0U, 0U, 700U, 500U);
+    CHECK(clamped.x == 0U && clamped.y == 0U && clamped.width == 640U && clamped.height == 480U);
+    const Nv2aGpuScissorRect emptyRect = nv2aGpuScissorRect(600U, 100U, 600U, 300U);
+    CHECK(emptyRect.width == 0U && emptyRect.height == 200U);
+    const Nv2aGpuScissorRect topHalf = nv2aGpuScissorRect(0U, 0U, 640U, 240U);
+    CHECK(topHalf.y == 0U && topHalf.height == 240U);  // guest top half = FBO top half
+    const Nv2aGpuScissorRect bottomHalf = nv2aGpuScissorRect(0U, 240U, 640U, 480U);
+    CHECK(bottomHalf.y == 240U && bottomHalf.height == 240U);
+    const Nv2aGpuScissorRect beyond = nv2aGpuScissorRect(0U, 500U, 640U, 520U);
+    CHECK(beyond.y == 480U && beyond.height == 0U);
+}
+
 int main() { 
     testReaderBasics();
     testXbeRetail();
@@ -12620,6 +13047,7 @@ int main() {
     testPhase16EarlyZAndPresenter();
     testPhase17GpuDrawlistOffload();
     testPhase18GpuBatchPlan();
+    testPhase19GpuCombinerOffloadAndOrientation();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

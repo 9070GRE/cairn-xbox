@@ -148,7 +148,7 @@
     <string name="video_renderer_gles2">"OpenGL ES 2.0 (legacy fallback)"</string>
     <string name="video_renderer_supported">"supported"</string>
     <string name="video_renderer_unsupported">"not supported"</string>
-    <string name="video_renderer_notice">"※ OpenGL ES 3.0 selected: the 640×480 frame is presented by an OpenGL ES 3.0 GPU presenter (texture upload, scaling, 4:3/16:9 aspect, Nearest/Bilinear/Sharpen filter and frame interpolation in a GLSL ES 3.00 shader). NV2A PGRAPH CLEAR_SURFACE rectangles (including the nxdk debug text) and diffuse / textured-0 triangles are also executed on the GPU; non-passthrough register-combiner chains, lines/points and guest framebuffer readback automatically fall back to the authoritative CPU rasteriser. x86 CPU emulation still runs on the CPU. Vulkan / OpenGL ES 2.0 selection uses the software Canvas presenter; if EGL/GLES 3.0 init fails the app falls back to software automatically."</string>
+    <string name="video_renderer_notice">"※ OpenGL ES 3.0 selected: the 640×480 frame is presented by an OpenGL ES 3.0 GPU presenter (texture upload, scaling, 4:3/16:9 aspect, Nearest/Bilinear/Sharpen filter and frame interpolation in a GLSL ES 3.00 shader). NV2A PGRAPH CLEAR_SURFACE rectangles (including the nxdk debug text) and diffuse / textured-0 triangles — including 1-stage texture modulate and replace register combiners — are also executed on the GPU; other register-combiner chains, lines/points and guest framebuffer readback automatically fall back to the authoritative CPU rasteriser. x86 CPU emulation still runs on the CPU. Vulkan / OpenGL ES 2.0 selection uses the software Canvas presenter; if EGL/GLES 3.0 init fails the app falls back to software automatically."</string>
     <string name="video_frameskip_label">"Frame skip: %1$s"</string>
     <string name="video_frameskip_off">"OFF"</string>
     <string name="video_frameskip_auto">"Auto"</string>
@@ -161,6 +161,9 @@
     <string name="video_filter_nearest">"Nearest"</string>
     <string name="video_filter_bilinear">"Bilinear"</string>
     <string name="video_filter_sharpen">"Sharpen"</string>
+    <string name="video_fps_label">"FPS cap: %1$s"</string>
+    <string name="video_fps_30">"30 FPS (default)"</string>
+    <string name="video_fps_60">"60 FPS (more battery/heat)"</string>
     <string name="hud_line_video">"%1$s · %2$s"</string>
     <string name="session_console_header">"Live session  ·  %1$s"</string>
     <string name="error_session_start">"Could not start the live session for this file."</string>

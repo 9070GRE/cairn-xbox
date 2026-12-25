@@ -146,7 +146,7 @@
     <string name="video_renderer_gles2">"OpenGL ES 2.0（旧版回退）"</string>
     <string name="video_renderer_supported">"支持"</string>
     <string name="video_renderer_unsupported">"不支持"</string>
-    <string name="video_renderer_notice">"※ 选择 OpenGL ES 3.0 时，640×480 帧由 OpenGL ES 3.0 GPU 呈现器输出（纹理上传、缩放、4:3/16:9 比例、Nearest/Bilinear/Sharpen 滤镜和帧插值在 GLSL ES 3.00 着色器中完成）。NV2A PGRAPH 的 CLEAR_SURFACE 矩形（包括 nxdk 调试文字）以及漫反射/纹理 0 三角形也在 GPU 上执行；非直通的寄存器组合器链、线和点以及客户机帧缓冲回读会自动回退到基准 CPU 光栅化器。x86 CPU 模拟仍由 CPU 执行。选择 Vulkan / OpenGL ES 2.0 时使用软件 Canvas 呈现器；若 EGL/GLES 3.0 初始化失败会自动回退到软件呈现器。"</string>
+    <string name="video_renderer_notice">"※ 选择 OpenGL ES 3.0 时，640×480 帧由 OpenGL ES 3.0 GPU 呈现器输出（纹理上传、缩放、4:3/16:9 比例、Nearest/Bilinear/Sharpen 滤镜和帧插值在 GLSL ES 3.00 着色器中完成）。NV2A PGRAPH 的 CLEAR_SURFACE 矩形（包括 nxdk 调试文字）以及漫反射/纹理 0 三角形（包括单级纹理 modulate/replace 寄存器组合器）也在 GPU 上执行；其他寄存器组合器链、线和点以及客户机帧缓冲回读会自动回退到基准 CPU 光栅化器。x86 CPU 模拟仍由 CPU 执行。选择 Vulkan / OpenGL ES 2.0 时使用软件 Canvas 呈现器；若 EGL/GLES 3.0 初始化失败会自动回退到软件呈现器。"</string>
     <string name="video_frameskip_label">"跳帧：%1$s"</string>
     <string name="video_frameskip_off">"OFF"</string>
     <string name="video_frameskip_auto">"自动"</string>
@@ -159,6 +159,9 @@
     <string name="video_filter_nearest">"Nearest"</string>
     <string name="video_filter_bilinear">"Bilinear"</string>
     <string name="video_filter_sharpen">"Sharpen"</string>
+    <string name="video_fps_label">"帧率上限：%1$s"</string>
+    <string name="video_fps_30">"30 FPS（默认）"</string>
+    <string name="video_fps_60">"60 FPS（更耗电、发热增加）"</string>
     <string name="hud_line_video">"%1$s · %2$s"</string>
     <string name="session_console_header">"实时会话  ·  %1$s"</string>
     <string name="error_session_start">"无法为此文件启动实时会话。"</string>

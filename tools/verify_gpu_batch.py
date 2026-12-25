@@ -22,7 +22,7 @@ src/nv2a_gpu_drawlist.cpp, mirrored by GlesPgraphRenderer.java):
 This script simulates both executions in numpy on the fixed 640x480 target:
 
   * reference: one scissored clear per CLEAR command, one draw per TRIANGLE;
-  * batched:   the Phase-18 batch plan executed as the GPU renderer does.
+  * batched:   the Phase-18/19 batch plan executed as the GPU renderer does.
 
 and asserts the colour and depth buffers are identical, so batching never
 changes the picture or the command order. Synthetic drawlists cover the edge
@@ -31,10 +31,25 @@ Nv2aPgraph::serializeGpuDrawList) is replayed the same way. Texture sampling
 is NEAREST in this simulation (batching never changes the sampling state,
 which is part of the compared triangle state).
 
+Phase 19 adds two more checks:
+
+  * triangle flag bit 4 (0x10) = texture replace (register-combiner replace):
+    texture 0 replaces the vertex colour instead of multiplying it, while
+    triangles that differ only in that bit stay in separate batches;
+  * orientation: the exact FBO texture row order produced by the
+    GlesPgraphRenderer vertex shader (`aPos.y / uViewport.y * 2.0 - 1.0` ->
+    guest row y == FBO row y == texture row y) and the GlesPresenter UV
+    sampling (screen top -> v = 0) are modelled, asserting that the top-left
+    pixel stays top-left for both an nxdk triangle.xbe-like draw and a
+    CAIRNX-3D-Demo.xbe-like textured quad, and that the Java shader source in
+    this repository still carries those formulas.
+
 Usage:  python3 tools/verify_gpu_batch.py [frame.cgd1 ...]
 Exit code 0 means every check passed.
 """
 
+import math
+import os
 import struct
 import sys
 
@@ -222,9 +237,16 @@ def draw_triangle(color, depth, command, textures):
         tx = np.clip((np.clip(u, 0.0, 0.999999) * tw).astype(int), 0, tw - 1)
         ty = np.clip((np.clip(tv, 0.0, 0.999999) * th).astype(int), 0, th - 1)
         texel = texels[ty, tx].astype(np.float64) / 255.0
-        r = r * texel[..., 0]
-        g = g * texel[..., 1]
-        b = b * texel[..., 2]
+        if command.flags & 16:
+            # Phase 19 bit4: register-combiner texture replace -> texel only.
+            r = texel[..., 0].copy()
+            g = texel[..., 1].copy()
+            b = texel[..., 2].copy()
+        else:
+            # Legacy / register-combiner modulate -> vertex colour x texel.
+            r = r * texel[..., 0]
+            g = g * texel[..., 1]
+            b = b * texel[..., 2]
     z = l0 * v[0][2] + l1 * v[1][2] + l2 * v[2][2]
     passed = covered.copy()
     depth_test = (command.flags & 1) != 0
@@ -405,16 +427,218 @@ def synthetic_cases():
     ]
     yield "no-op commands", noops, (), 2
 
+    # 8) Phase 19: texture replace (flag bit4) splits batches and draws texel only.
+    texture_pixels = np.arange(4 * 4 * 4, dtype=np.uint8).reshape(4, 4, 4) * 3
+    textures = ((4, 4, texture_pixels.copy()),)
+    uv = ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0))
+    modulate_flags = 1 | 8
+    replace_flags = 1 | 8 | 16
+    replace_case = [
+        make_clear(0, 0, 639, 479, 0xFF202020, flags=3),
+        # Two modulate triangles (same state -> 1 batch), then two replace
+        # triangles (same state -> 1 batch), then one modulate again (1 batch).
+        make_triangle(20.0, 20.0, 0.5, color=(1.0, 1.0, 1.0), flags=modulate_flags,
+                      texture_index=0, uv=uv),
+        make_triangle(120.0, 20.0, 0.5, color=(1.0, 1.0, 1.0), flags=modulate_flags,
+                      texture_index=0, uv=uv),
+        make_triangle(20.0, 120.0, 0.5, color=(1.0, 0.5, 0.25), flags=replace_flags,
+                      texture_index=0, uv=uv),
+        make_triangle(120.0, 120.0, 0.5, color=(1.0, 0.5, 0.25), flags=replace_flags,
+                      texture_index=0, uv=uv),
+        make_triangle(220.0, 20.0, 0.5, color=(1.0, 1.0, 1.0), flags=modulate_flags,
+                      texture_index=0, uv=uv),
+    ]
+    yield "texture replace bit splits batches", replace_case, textures, 4
+
+
+def guest_y_to_ndc(guest_y):
+    """GlesPgraphRenderer VERTEX_SHADER (Phase 19):
+    gl_Position.y = aPos.y / uViewport.y * 2.0 - 1.0 (no `1.0 -` flip)."""
+    return guest_y / float(HEIGHT) * 2.0 - 1.0
+
+
+def ndc_y_to_fbo_row(ndc_y):
+    """GL viewport transform: window_y = (ndc_y + 1) * height / 2.
+    GL / FBO / texture row 0 is window y 0 (texture v = 0)."""
+    return int(math.floor((ndc_y + 1.0) * 0.5 * HEIGHT))
+
+
+def guest_frame_to_fbo(guest_rows):
+    """Moves every guest pixel centre (x+0.5, y+0.5) through the Phase-19
+    vertex shader into the FBO: guest row y -> NDC y -> GL row (== texture row,
+    texture v = (row + 0.5) / HEIGHT)."""
+    fbo = np.zeros_like(guest_rows)
+    for gy in range(HEIGHT):
+        row = ndc_y_to_fbo_row(guest_y_to_ndc(gy + 0.5))
+        if 0 <= row < HEIGHT:
+            fbo[row] = guest_rows[gy]
+    return fbo
+
+
+def present_fbo_texture(fbo_rows):
+    """GlesPresenter: the quad's top vertices (NDC y = +1) use UV v = 0 and the
+    bottom vertices v = 1; NEAREST sampling of texture row r = floor(v * H).
+    Returns the screen rows, screen row 0 = top."""
+    screen = np.zeros_like(fbo_rows)
+    for s in range(HEIGHT):
+        v = (s + 0.5) / HEIGHT
+        row = min(HEIGHT - 1, int(v * HEIGHT))
+        screen[s] = fbo_rows[row]
+    return screen
+
+
+def present_cpu_frame(cpu_rows):
+    """CPU path: the native frame buffer row 0 (guest top row) is uploaded with
+    glTexSubImage2D row 0 first -> texture row 0, sampled with the same UVs."""
+    return present_fbo_texture(cpu_rows)
+
+
+def check_orientation():
+    """Phase 19: top-left stays top-left through FBO + presenter for both the
+    nxdk triangle.xbe-like draw and the CAIRNX-3D-Demo.xbe-like textured quad."""
+    ok = True
+    # The mapping itself is the identity: guest row y -> FBO row y.
+    mapping_identity = all(ndc_y_to_fbo_row(guest_y_to_ndc(y + 0.5)) == y for y in range(HEIGHT))
+    print("  guest row -> FBO row identity: %s (y=0 -> row %d, y=479 -> row %d)" % (
+        "OK" if mapping_identity else "FAIL",
+        ndc_y_to_fbo_row(guest_y_to_ndc(0.5)), ndc_y_to_fbo_row(guest_y_to_ndc(479.5))))
+    ok = ok and mapping_identity
+
+    # Case A: nxdk sample-triangle style - RGB gradient triangle, apex at top.
+    triangle_draw = [
+        make_clear(0, 0, 639, 479, 0xFF10203F, depth=1.0, flags=3),
+        Command(CMD_TRIANGLE, flags=1, color_mask=7, depth_func=3,
+                clip_x0=0, clip_y0=0, clip_x1=WIDTH, clip_y1=HEIGHT,
+                texture_index=EXTERNAL_TEXTURE,
+                vertices=[
+                    (320.0, 80.0, 0.5, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0),   # top: green
+                    (80.0, 400.0, 0.5, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0),   # bottom-left: red
+                    (560.0, 400.0, 0.5, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0),  # bottom-right: blue
+                ]),
+    ]
+    guest_color, _ = execute_reference(triangle_draw, ())
+    batched_color, _ = execute_batched(plan_batches(triangle_draw), ())
+    fbo = guest_frame_to_fbo(batched_color)
+    screen = present_fbo_texture(fbo)
+    cpu_screen = present_cpu_frame(guest_color)
+    apex = screen[110, 320]      # just below the top vertex
+    lower_left = screen[390, 110]
+    lower_right = screen[390, 540]
+    sample_ok = (np.array_equal(screen, cpu_screen)
+                 and int(apex[1]) > 200 and int(apex[0]) < 80 and int(apex[2]) < 80
+                 and int(lower_left[0]) > 200 and int(lower_left[1]) < 80 and int(lower_left[2]) < 80
+                 and int(lower_right[2]) > 200 and int(lower_right[0]) < 80 and int(lower_right[1]) < 80)
+    # A vertically flipped presenter (the Phase-18 bug) must fail these checks.
+    flipped = present_fbo_texture(fbo[::-1])
+    flipped_would_fail = int(flipped[110, 320][1]) <= 200
+    print("  triangle.xbe-style orientation: apex@g=OK(110,320)=%s, lower-left r=%s, lower-right b=%s, screen==CPU: %s -> %s" % (
+        tuple(int(v) for v in apex), tuple(int(v) for v in lower_left),
+        tuple(int(v) for v in lower_right), np.array_equal(screen, cpu_screen),
+        "OK" if (sample_ok and flipped_would_fail) else "FAIL"))
+    ok = ok and sample_ok and flipped_would_fail
+
+    # Case B: CAIRNX-3D-Demo.xbe textured QUADS quad 440..600 x 40..200,
+    # uv (0,0) at the top-left vertex, (1,1) at the bottom-right vertex.
+    texture_pixels = np.zeros((4, 4, 4), dtype=np.uint8)
+    texture_pixels[:, :, 3] = 255
+    texture_pixels[0, :, :3] = (255, 0, 0)   # texture row 0 (v = 0) is red
+    texture_pixels[1, :, :3] = (0, 255, 0)
+    texture_pixels[2, :, :3] = (0, 0, 255)
+    texture_pixels[3, :, :3] = (255, 255, 255)  # texture row 3 (v = 1) is white
+    textures = ((4, 4, texture_pixels.copy()),)
+    quad = [
+        make_clear(0, 0, 639, 479, 0xFF10203F, depth=1.0, flags=3),
+        make_triangle(440.0, 40.0, 0.5, color=(1.0, 1.0, 1.0), flags=1 | 8,
+                      texture_index=0, uv=((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)), size=160.0),
+        make_triangle(440.0, 40.0, 0.5, color=(1.0, 1.0, 1.0), flags=1 | 8,
+                      texture_index=0, uv=((1.0, 0.0), (1.0, 1.0), (0.0, 1.0)), size=160.0),
+    ]
+    # Build the second triangle explicitly: vertices (600,40) uv(1,0), (600,200)
+    # uv(1,1), (440,200) uv(0,1).
+    quad[2] = Command(CMD_TRIANGLE, flags=1 | 8, color_mask=7, depth_func=3,
+                      clip_x0=0, clip_y0=0, clip_x1=WIDTH, clip_y1=HEIGHT,
+                      texture_index=0,
+                      vertices=[
+                          (600.0, 40.0, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0),
+                          (600.0, 200.0, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0),
+                          (440.0, 200.0, 0.5, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0),
+                      ])
+    guest_color, _ = execute_reference(quad, textures)
+    batched_color, _ = execute_batched(plan_batches(quad), textures)
+    screen = present_fbo_texture(guest_frame_to_fbo(batched_color))
+    cpu_screen = present_cpu_frame(guest_color)
+    top_left = screen[45, 445]       # top-left of the quad -> texture row 0 (red)
+    bottom_right = screen[195, 595]  # bottom-right -> texture row 3 (white)
+    quad_ok = (np.array_equal(screen, cpu_screen)
+               and int(top_left[0]) > 240 and int(top_left[1]) < 20 and int(top_left[2]) < 20
+               and int(bottom_right[0]) > 240 and int(bottom_right[1]) > 240 and int(bottom_right[2]) > 240)
+    flipped = present_fbo_texture(guest_frame_to_fbo(batched_color)[::-1])
+    # A flipped presenter would show background/white at the quad's top-left,
+    # never the red texture row 0.
+    flipped_would_fail = int(flipped[45, 445][0]) < 200
+    print("  3D-Demo textured quad orientation: top-left=%s (expect red), bottom-right=%s (expect white), screen==CPU: %s -> %s" % (
+        tuple(int(v) for v in top_left), tuple(int(v) for v in bottom_right),
+        np.array_equal(screen, cpu_screen), "OK" if (quad_ok and flipped_would_fail) else "FAIL"))
+    ok = ok and quad_ok and flipped_would_fail
+
+    # Static source check: the Java shaders must keep the exact formulas.
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    renderer_path = os.path.join(root, "app", "src", "main", "java", "org", "cairn", "xbox", "GlesPgraphRenderer.java")
+    presenter_path = os.path.join(root, "app", "src", "main", "java", "org", "cairn", "xbox", "GlesPresenter.java")
+    renderer_src = open(renderer_path, encoding="utf-8").read()
+    presenter_src = open(presenter_path, encoding="utf-8").read()
+    source_checks = [
+        ("renderer vertex shader y -> NDC", "aPos.y / uViewport.y * 2.0 - 1.0" in renderer_src),
+        ("renderer has no flipped y", "1.0 - aPos.y" not in renderer_src),
+        ("renderer scissor uses clipY0", "glScissor(batchClipX0, batchClipY0," in renderer_src),
+        ("renderer has no HEIGHT - clipY1", "HEIGHT - batchClipY1" not in renderer_src),
+        ("renderer fragment has replace mode", "if (uTexMode == 2)" in renderer_src),
+        ("presenter top row samples v=0", "vec2(0.0, 0.0), vec2(1.0, 0.0)" in presenter_src),
+    ]
+    for label, passed in source_checks:
+        print("  source check %-34s %s" % (label, "OK" if passed else "FAIL"))
+        ok = ok and passed
+    return ok
+
+
+def check_captured_orientation(commands, textures):
+    """Replays one captured CGD1 frame through the Phase-19 orientation chain:
+    batched guest frame -> FBO rows -> GlesPresenter screen rows, and checks
+    every textured triangle puts its smallest v (texture top row) on its
+    smallest-y (top) vertices."""
+    guest_color, _ = execute_batched(plan_batches(commands), textures)
+    screen = present_fbo_texture(guest_frame_to_fbo(guest_color))
+    cpu_screen = present_cpu_frame(guest_color)
+    screen_ok = np.array_equal(screen, cpu_screen)
+    textured = 0
+    uv_ok = True
+    for command in commands:
+        if command.kind != CMD_TRIANGLE or not (command.flags & 8):
+            continue
+        if command.texture_index >= len(textures):
+            continue
+        textured += 1
+        verts = command.vertices
+        min_y = min(v[1] for v in verts)
+        min_v = min(v[8] for v in verts)
+        for v in verts:
+            if abs(v[1] - min_y) < 1e-6 and abs(v[8] - min_v) > 1e-6:
+                uv_ok = False
+    return screen_ok and uv_ok, textured
+
 
 def main(argv):
     ok = True
     print("CGD1 batched vs reference execution check (640x480 colour + depth):")
     order_color = None
+    replace_color = None
     for name, commands, textures, expected_batches in synthetic_cases():
         passed, reference_color, _, batches = run_case(name, commands, textures)
         ok = ok and passed
         if name == "clear/triangle order":
             order_color = reference_color
+        if name == "texture replace bit splits batches":
+            replace_color = reference_color
         if expected_batches is not None and len(batches) != expected_batches:
             print("    FAIL: expected %d batches, got %d" % (expected_batches, len(batches)))
             ok = False
@@ -431,6 +655,16 @@ def main(argv):
         print("    FAIL: order spot check (later clear/triangle must overwrite earlier ones)")
         ok = False
 
+    # Phase 19: texture replace draws the texel only. At (x=100, y=125) inside
+    # the replace triangle the texel is (36, 39, 42); modulate by the diffuse
+    # (1.0, 0.5, 0.25) would have produced about (36, 20, 10) instead.
+    if replace_color is None or tuple(int(v) for v in replace_color[125, 100]) != (36, 39, 42):
+        print("    FAIL: texture replace spot check (texel must not be multiplied by diffuse)")
+        ok = False
+
+    print("\nOrientation check (FBO row order + GlesPresenter UV sampling):")
+    ok = check_orientation() and ok
+
     for path in argv[1:]:
         with open(path, "rb") as handle:
             data = handle.read()
@@ -439,6 +673,10 @@ def main(argv):
             path, len(data), len(textures), len(commands)))
         passed, _, _, batches = run_case("frame replay", commands, textures)
         ok = ok and passed
+        orient_ok, textured = check_captured_orientation(commands, textures)
+        print("    orientation: screen==CPU and v=0 on top vertices (%d textured tri): %s" % (
+            textured, "OK" if orient_ok else "FAIL"))
+        ok = ok and orient_ok
         if batches:
             merged = sum(len(b["commands"]) for b in batches if b["kind"] != BATCH_FULL_CLEAR)
             print("    collapsed %d non-fullscreen commands into %d batched draws" % (

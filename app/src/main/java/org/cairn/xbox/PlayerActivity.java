@@ -59,7 +59,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Phase-4 player screen: a live RuntimeSession (nativeStartSessionFd ->
  * nativeStepSession loop) drives guest execution on a background thread while
- * a SurfaceView render loop (30 fps, frame-skip aware) presents either the
+ * a SurfaceView render loop (selectable 30 / 60 FPS frame cap, frame-skip aware) presents either the
  * guest framebuffer (XID/frame HLE hooks) or the live status/controller
  * screen at the chosen video preset (0.5x 240p .. 2.25x 1080p, 16:9 wide)
  * with frame interpolation and Nearest/Bilinear/Sharpen filters. The screen
@@ -101,12 +101,17 @@ public final class PlayerActivity extends Activity {
     public static final String EXTRA_TITLE_ID = "org.cairn.xbox.extra.TITLE_ID";
 
     private static final String TAG = "CAIRNX";
-    private static final int TARGET_FPS = 30;
-    private static final long FRAME_INTERVAL_NS = 1_000_000_000L / TARGET_FPS;
+    // Phase 19: the render loop's frame-rate cap is a user setting (30 / 60 FPS)
+    // persisted in SharedPreferences and the per-game profile. 30 FPS stays the
+    // default; 60 FPS lets a phone whose GPU frame is cheaper than 16.7 ms
+    // (e.g. the Galaxy A15 after the Phase-18 batching, ~8.3 ms/frame) present
+    // twice as often. The frame interval is derived per frame in the loop.
+    private static final int DEFAULT_FPS_CAP = 30;
+    private static final int MAX_FPS_CAP = 60;
     // Phase 18: 20,000-step batches held the native session lock for ~3 ms at
     // a time, stalling the cairn-render thread behind whole emulation batches.
-    // 5,000 steps keeps the lock hold around ~0.8 ms so the 30 fps render
-    // (and its drawlist pull) is not queued behind heavy emulation.
+    // 5,000 steps keeps the lock hold around ~0.8 ms so the render loop
+    // (30/60 fps) is not queued behind heavy emulation.
     private static final int STEP_BATCH = 5_000;
     private static final float STICK_DEADZONE = 0.15f;
     // Phase 18: how often the GPU 3D batch summary is written (one line).
@@ -129,6 +134,7 @@ public final class PlayerActivity extends Activity {
     private static final String KEY_VIDEO_INTERP = "video_frame_interp";
     private static final String KEY_VIDEO_FILTER = "video_filter";
     private static final String KEY_VIDEO_WIDESCREEN = "video_widescreen";
+    private static final String KEY_VIDEO_FPS_CAP = "video_fps_cap";
     private static final String KEY_AUDIO_MUTED = "audio_muted";
     private static final String KEY_AUDIO_VOLUME = "audio_volume_percent";
     // Phase 9: x86 basic-block decode cache ON/OFF (quick-menu video dialog).
@@ -214,6 +220,8 @@ public final class PlayerActivity extends Activity {
     private volatile boolean videoFrameInterp = false;
     private volatile int videoFilter = 0;
     private volatile boolean videoWidescreen = false;
+    // Phase 19: 30 or 60 FPS frame pacing cap (Java render loop only).
+    private volatile int videoFpsCap = DEFAULT_FPS_CAP;
 
     // Phase-8 audio settings and the cairn-audio AudioTrack thread state.
     private volatile boolean audioMuted = false;
@@ -308,6 +316,7 @@ public final class PlayerActivity extends Activity {
             videoFrameInterp = prefs.getBoolean(KEY_VIDEO_INTERP, false);
             videoFilter = clampInt(prefs.getInt(KEY_VIDEO_FILTER, 0), 0, 2);
             videoWidescreen = prefs.getBoolean(KEY_VIDEO_WIDESCREEN, false);
+            videoFpsCap = normalizeFpsCap(prefs.getInt(KEY_VIDEO_FPS_CAP, DEFAULT_FPS_CAP));
             audioMuted = prefs.getBoolean(KEY_AUDIO_MUTED, false);
             audioVolumePercent = clampInt(prefs.getInt(KEY_AUDIO_VOLUME, 100), 0, 100);
             blockCacheEnabled = prefs.getBoolean(KEY_BLOCK_CACHE, true);
@@ -704,6 +713,11 @@ public final class PlayerActivity extends Activity {
         return Math.max(low, Math.min(high, value));
     }
 
+    // Phase 19: only 30 and 60 FPS are valid caps; anything else falls back to 30.
+    private static int normalizeFpsCap(int fps) {
+        return fps >= MAX_FPS_CAP ? MAX_FPS_CAP : DEFAULT_FPS_CAP;
+    }
+
     private static int targetHeight(int scale) {
         return SCALE_HEIGHTS[clampInt(scale, 0, 3)];
     }
@@ -753,6 +767,9 @@ public final class PlayerActivity extends Activity {
         try {
             while (renderRunning) {
                 final long frameStartNs = System.nanoTime();
+                // Phase 19: frame pacing uses the live FPS cap setting (30/60)
+                // for both the loop sleep and the Auto frame-skip budget.
+                final long frameIntervalNs = 1_000_000_000L / normalizeFpsCap(videoFpsCap);
 
                 // Resolution/quality settings may change from the dialog at any
                 // time. The software presenter allocates its pixel array and
@@ -810,7 +827,7 @@ public final class PlayerActivity extends Activity {
 
                 // Frame skip: Off renders every frame; One skips 1 of every 2
                 // render slots; Two skips 2 of every 3; Auto skips the next frame
-                // only after the previous render overran the 30 fps budget.
+                // only after the previous render overran the current FPS cap budget.
                 final int skipMode = videoFrameSkip;
                 boolean skipThisFrame = false;
                 if (skipMode == 2) {
@@ -1014,7 +1031,7 @@ public final class PlayerActivity extends Activity {
 
                     if (skipMode == 1) {
                         final long renderNs = System.nanoTime() - frameStartNs;
-                        autoSkipNext = renderNs > FRAME_INTERVAL_NS;
+                        autoSkipNext = renderNs > frameIntervalNs;
                     }
                 } else {
                     // Skipped slot: keep the HUD usable (auto mode can skip one
@@ -1036,7 +1053,7 @@ public final class PlayerActivity extends Activity {
 
                 slotIndex++;
                 final long elapsedNs = System.nanoTime() - frameStartNs;
-                final long sleepNs = FRAME_INTERVAL_NS - elapsedNs;
+                final long sleepNs = frameIntervalNs - elapsedNs;
                 if (sleepNs > 0L) {
                     try {
                         Thread.sleep(sleepNs / 1_000_000L, (int) (sleepNs % 1_000_000L));
@@ -1341,6 +1358,8 @@ public final class PlayerActivity extends Activity {
             final Button skipButton = menuButton(videoFrameSkipLabel(), Color.rgb(45, 58, 86));
             final Button interpButton = menuButton(videoInterpLabel(), Color.rgb(45, 58, 86));
             final Button filterButton = menuButton(videoFilterLabel(), Color.rgb(45, 58, 86));
+            // Phase 19: 30 / 60 FPS target cap (real unlock for the upgraded GPU path).
+            final Button fpsButton = menuButton(videoFpsLabel(), Color.rgb(45, 58, 86));
             final Button cacheButton = menuButton(blockCacheLabel(), Color.rgb(45, 58, 86));
             // Phase 10: global defaults vs this game's override profile.
             final Button profileButton = menuButton(profileModeLabel(), Color.rgb(45, 58, 86));
@@ -1365,6 +1384,7 @@ public final class PlayerActivity extends Activity {
             box.addView(skipButton, menuButtonParams(8, false));
             box.addView(interpButton, menuButtonParams(8, false));
             box.addView(filterButton, menuButtonParams(8, false));
+            box.addView(fpsButton, menuButtonParams(8, false));
             box.addView(cacheButton, menuButtonParams(8, false));
             box.addView(profileButton, menuButtonParams(8, false));
             box.addView(notice, new LinearLayout.LayoutParams(
@@ -1411,6 +1431,12 @@ public final class PlayerActivity extends Activity {
                 saveVideoPrefs();
                 filterButton.setText(videoFilterLabel());
             });
+            fpsButton.setOnClickListener(view -> {
+                videoFpsCap = normalizeFpsCap(videoFpsCap) == MAX_FPS_CAP
+                        ? DEFAULT_FPS_CAP : MAX_FPS_CAP;
+                saveVideoPrefs();
+                fpsButton.setText(videoFpsLabel());
+            });
             cacheButton.setOnClickListener(view -> {
                 // Phase 9: x86 basic-block decode cache ON/OFF (persisted; phase
                 // 10 routes the change into the per-game override when active).
@@ -1435,6 +1461,7 @@ public final class PlayerActivity extends Activity {
                 skipButton.setText(videoFrameSkipLabel());
                 interpButton.setText(videoInterpLabel());
                 filterButton.setText(videoFilterLabel());
+                fpsButton.setText(videoFpsLabel());
                 cacheButton.setText(blockCacheLabel());
             });
             closeButton.setOnClickListener(view -> dialog.dismiss());
@@ -1910,6 +1937,12 @@ public final class PlayerActivity extends Activity {
         return getString(R.string.video_filter_label, getString(labelRes));
     }
 
+    private String videoFpsLabel() {
+        return getString(R.string.video_fps_label,
+                getString(normalizeFpsCap(videoFpsCap) == MAX_FPS_CAP
+                        ? R.string.video_fps_60 : R.string.video_fps_30));
+    }
+
     private void saveVideoPrefs() {
         if (profileOverrideActive) {
             writeProfileOverride();
@@ -1921,6 +1954,7 @@ public final class PlayerActivity extends Activity {
                     .putBoolean(KEY_VIDEO_INTERP, videoFrameInterp)
                     .putInt(KEY_VIDEO_FILTER, clampInt(videoFilter, 0, 2))
                     .putBoolean(KEY_VIDEO_WIDESCREEN, videoWidescreen)
+                    .putInt(KEY_VIDEO_FPS_CAP, normalizeFpsCap(videoFpsCap))
                     .apply();
         }
         applyVideoSettingsToNative();
@@ -1974,8 +2008,8 @@ public final class PlayerActivity extends Activity {
     }
 
     // profile_override_<id> value: "v1|scale=..|renderer=..|skip=..|interp=0/1|
-    // filter=..|wide=0/1|cache=0/1|muted=0/1|volume=.." (one SharedPreferences
-    // String per game).
+    // filter=..|wide=0/1|cache=0/1|muted=0/1|volume=..|fps=30/60" (one
+    // SharedPreferences String per game; fps is Phase 19).
     private String encodeProfileOverride() {
         return PROFILE_OVERRIDE_VERSION
                 + "|scale=" + clampInt(videoScale, 0, 3)
@@ -1986,7 +2020,8 @@ public final class PlayerActivity extends Activity {
                 + "|wide=" + (videoWidescreen ? 1 : 0)
                 + "|cache=" + (blockCacheEnabled ? 1 : 0)
                 + "|muted=" + (audioMuted ? 1 : 0)
-                + "|volume=" + clampInt(audioVolumePercent, 0, 100);
+                + "|volume=" + clampInt(audioVolumePercent, 0, 100)
+                + "|fps=" + normalizeFpsCap(videoFpsCap);
     }
 
     private void applyProfileOverrideIfPresent(SharedPreferences prefs) {
@@ -2006,6 +2041,7 @@ public final class PlayerActivity extends Activity {
         boolean wide = videoWidescreen;
         boolean cache = blockCacheEnabled;
         boolean muted = audioMuted;
+        int fps = videoFpsCap;
         for (String part : raw.split("\\|")) {
             final int eq = part.indexOf('=');
             if (eq <= 0) {
@@ -2024,6 +2060,7 @@ public final class PlayerActivity extends Activity {
                     case "cache": cache = "1".equals(value) || "true".equals(value); break;
                     case "muted": muted = "1".equals(value) || "true".equals(value); break;
                     case "volume": volume = Integer.parseInt(value); break;
+                    case "fps": fps = Integer.parseInt(value); break;
                     default: break;
                 }
             } catch (NumberFormatException ignored) {
@@ -2039,6 +2076,7 @@ public final class PlayerActivity extends Activity {
         blockCacheEnabled = cache;
         audioMuted = muted;
         audioVolumePercent = clampInt(volume, 0, 100);
+        videoFpsCap = normalizeFpsCap(fps);
         profileOverrideActive = true;
     }
 
@@ -2070,6 +2108,7 @@ public final class PlayerActivity extends Activity {
         videoFrameInterp = prefs.getBoolean(KEY_VIDEO_INTERP, false);
         videoFilter = clampInt(prefs.getInt(KEY_VIDEO_FILTER, 0), 0, 2);
         videoWidescreen = prefs.getBoolean(KEY_VIDEO_WIDESCREEN, false);
+        videoFpsCap = normalizeFpsCap(prefs.getInt(KEY_VIDEO_FPS_CAP, DEFAULT_FPS_CAP));
         audioMuted = prefs.getBoolean(KEY_AUDIO_MUTED, false);
         audioVolumePercent = clampInt(prefs.getInt(KEY_AUDIO_VOLUME, 100), 0, 100);
         blockCacheEnabled = prefs.getBoolean(KEY_BLOCK_CACHE, true);

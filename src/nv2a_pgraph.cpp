@@ -453,7 +453,7 @@ void Nv2aPgraph::reset() noexcept {
     shaderOtherStageInput_ = 0U;
     combinerCacheValid_ = false;
     combinerEnabledCached_ = false;
-    combinerPassthroughCached_ = false;
+    combinerFastPathCached_ = PgraphCombinerFastPath::None;
 
     std::memset(inlineAttributes_, 0, sizeof(inlineAttributes_));
     inlineAttributes_[kNv2aVertexAttrPosition][0] = 0.0F;
