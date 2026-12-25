@@ -84,6 +84,39 @@ bool writeZeros(GuestMemory& memory, std::uint32_t address, std::uint32_t length
     return true;
 }
 
+// Phase 12: prepares the 4 KiB guest TEB/TLS page reached through FS:[...].
+// Every write is bounds checked; a failure leaves a readable error.
+bool writeInitialTeb(GuestMemory& memory,
+                     std::uint32_t stackTop,
+                     std::uint32_t stackBottom,
+                     std::string& error) {
+    if (!writeZeros(memory, kTebBase, kTebSize, error)) {
+        return false;
+    }
+    const std::uint32_t tlsBlock = kTebBase + kTebTlsBlockOffset;
+    const std::uint32_t fields[][2] = {
+        {0x00U, 0xFFFFFFFFU},       // ExceptionList: end of SEH chain
+        {0x04U, stackTop},          // StackBase (high address)
+        {0x08U, stackBottom},       // StackLimit (low address)
+        {0x14U, 0U},                // ArbitraryUserPointer
+        {0x18U, kTebBase},          // NT_TIB.Self
+        {0x1CU, kTebBase},          // KPCR self pointer
+        {0x20U, kTebProcessId},     // ClientId.UniqueProcess
+        {0x24U, kTebThreadId},      // ClientId.UniqueThread
+        {0x28U, tlsBlock},          // TLS pointer (CAIRNX brief: FS:[0x28])
+        {0x2CU, tlsBlock},          // NT ThreadLocalStoragePointer mirror
+        {0x30U, 0U},                // PEB pointer (not modelled)
+        {0x34U, 0U},                // LastErrorValue
+    };
+    for (const auto& field : fields) {
+        if (!writeGuestU32(memory, kTebBase + field[0], field[1])) {
+            error = "failed to initialize TEB field at " + hex32(kTebBase + field[0]);
+            return false;
+        }
+    }
+    return true;
+}
+
 // Phase 11: writes the initial value of a kernel DATA export at its
 // kernelDataAddress() slot. XboxHardwareInfo is a retail-console description
 // (Flags = 0, GPU revision 0xA1, MCPX revision 0xB1) so homebrew that reads
@@ -356,6 +389,11 @@ bool loadXbeImage(const ByteReader& reader,
     out.initialEsp = kInitialEsp;
     if (!writeGuestU32(memory, out.initialEsp, kHostExitAddress)) {
         error = "failed to prepare the initial stack frame";
+        return false;
+    }
+
+    // Phase 12: initialize the guest TEB/TLS page (FS.base = kTebBase).
+    if (!writeInitialTeb(memory, out.stackTop, out.stackBottom, error)) {
         return false;
     }
 

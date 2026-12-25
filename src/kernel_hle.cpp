@@ -374,6 +374,18 @@ bool KernelHle::isImplementedOrdinal(std::uint32_t ordinal) noexcept {
         case kOrdinalRtlEqualString:
         case kOrdinalRtlInitUnicodeString:
         case kOrdinalRtlUnicodeStringToAnsiString:
+        case kOrdinalKeBugCheck:
+        case kOrdinalKeInitializeDpc:
+        case kOrdinalKeInitializeTimerEx:
+        case kOrdinalKeSetTimer:
+        case kOrdinalObReferenceObjectByHandle:
+        case kOrdinalObfDereferenceObject:
+        case kOrdinalPsCreateSystemThreadEx:
+        case kOrdinalPsTerminateSystemThread:
+        case kOrdinalRtlAnsiStringToUnicodeString:
+        case kOrdinalRtlAppendStringToString:
+        case kOrdinalRtlFreeAnsiString:
+        case kOrdinalRtlSnprintf:
         case kOrdinalXboxHardwareInfo:  // data export (patched by the loader)
         case kOrdinalCairnXidRead:
         case kOrdinalCairnFramePresent:
@@ -490,25 +502,31 @@ bool KernelHle::argAddress(std::uint32_t esp, std::size_t index, std::uint32_t& 
     return true;
 }
 
-bool KernelHle::formatDbgPrint(const std::string& format,
-                               std::uint32_t esp,
-                               std::string& output,
-                               std::string& error) {
-    constexpr std::size_t kMaxOutput = 512;
+// Shared printf-style formatter for variadic kernel exports (DbgPrint and
+// RtlSnprintf). firstArgIndex is the stack argument index where the variadic
+// arguments start (for DbgPrint arg 0 is the format; for RtlSnprintf arg 0 is
+// the destination, arg 1 the size and arg 2 the format, so 3).
+bool KernelHle::formatPrintf(const std::string& format,
+                             std::uint32_t esp,
+                             std::size_t firstArgIndex,
+                             std::size_t maxOutput,
+                             const char* apiName,
+                             std::string& output,
+                             std::string& error) {
     output.clear();
     error.clear();
-    std::size_t argIndex = 1;  // Argument 0 is the format string pointer.
+    std::size_t argIndex = firstArgIndex;
     bool truncated = false;
 
     auto nextArg = [&](std::uint32_t& value) -> bool {
         std::uint32_t address = 0;
         if (!argAddress(esp, argIndex, address)) {
-            error = "DbgPrint: argument address overflow";
+            error = std::string(apiName) + ": argument address overflow";
             return false;
         }
         ++argIndex;
         if (!readU32(address, value)) {
-            error = "DbgPrint: argument read out of bounds at " + hex32(address);
+            error = std::string(apiName) + ": argument read out of bounds at " + hex32(address);
             return false;
         }
         return true;
@@ -517,7 +535,7 @@ bool KernelHle::formatDbgPrint(const std::string& format,
         if (truncated) {
             return;
         }
-        const std::size_t remaining = output.size() < kMaxOutput ? kMaxOutput - output.size() : 0;
+        const std::size_t remaining = output.size() < maxOutput ? maxOutput - output.size() : 0;
         if (text.size() > remaining) {
             output.append(text, 0, remaining);
             truncated = true;
@@ -586,7 +604,7 @@ bool KernelHle::formatDbgPrint(const std::string& format,
                 } else {
                     std::string text;
                     if (!readCString(value, 256, text)) {
-                        error = "DbgPrint: %s string read out of bounds at " + hex32(value);
+                        error = std::string(apiName) + ": %s string read out of bounds at " + hex32(value);
                         return false;
                     }
                     piece = text;
@@ -1185,7 +1203,7 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
         }
         std::string output;
         std::string formatError;
-        if (!formatDbgPrint(format, esp, output, formatError)) {
+        if (!formatPrintf(format, esp, 1, 512, "DbgPrint", output, formatError)) {
             result.exit = ExitReason::MemoryFault;
             result.error = formatError;
             return result;
@@ -2179,6 +2197,343 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             addLog("[HLE] RtlUnicodeStringToAnsiString -> \"" + ansi + "\" (" +
                    (allocated ? "allocated" : "caller buffer") + ")");
             finishStdCall(esp, returnAddress, 12, kStatusSuccess);
+            return result;
+        }
+        // --- Phase 12: xboxkrnl runtime exports (nxdk cross-checked) ---
+        case kOrdinalKeBugCheck: {
+            std::uint32_t code = 0;
+            if (!readArg(0, code)) {
+                return result;
+            }
+            addLog("[HLE] KeBugCheck(" + hex32(code) + ") -> halted (bugcheck)");
+            result.exit = ExitReason::Halted;
+            result.error = "KeBugCheck(" + hex32(code) + ")";
+            return result;
+        }
+        case kOrdinalKeInitializeDpc: {
+            std::uint32_t dpc = 0;
+            std::uint32_t routine = 0;
+            std::uint32_t context = 0;
+            if (!readArg(0, dpc) || !readArg(1, routine) || !readArg(2, context)) {
+                return result;
+            }
+            // KDPC is 28 bytes in xboxkrnl.h: header (4) + LIST_ENTRY (8) +
+            // DeferredRoutine (12) + DeferredContext (16) + SystemArgument1/2.
+            if (!writeZeros(dpc, 28) || !writeU32(dpc + 12U, routine) ||
+                !writeU32(dpc + 16U, context)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "KeInitializeDpc: DPC object out of bounds at " + hex32(dpc);
+                return result;
+            }
+            addLog("[HLE] KeInitializeDpc(" + hex32(dpc) + ", routine=" + hex32(routine) +
+                   ", ctx=" + hex32(context) + ")");
+            finishStdCall(esp, returnAddress, 12, 0);
+            return result;
+        }
+        case kOrdinalKeInitializeTimerEx: {
+            std::uint32_t timer = 0;
+            std::uint32_t type = 0;
+            if (!readArg(0, timer) || !readArg(1, type)) {
+                return result;
+            }
+            // KTIMER is 40 bytes (DISPATCHER_HEADER 16 + DueTime 8 +
+            // LIST_ENTRY 8 + Dpc 4 + Period 4).
+            if (!writeZeros(timer, 40) || !writeU8(timer, static_cast<std::uint8_t>(type & 0xFFU))) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "KeInitializeTimerEx: timer object out of bounds at " + hex32(timer);
+                return result;
+            }
+            addLog("[HLE] KeInitializeTimerEx(" + hex32(timer) + ", type=" +
+                   std::to_string(type) + ")");
+            finishStdCall(esp, returnAddress, 8, 0);
+            return result;
+        }
+        case kOrdinalKeSetTimer: {
+            std::uint32_t timer = 0;
+            std::uint32_t dueLow = 0;
+            std::uint32_t dueHigh = 0;
+            std::uint32_t dpc = 0;
+            if (!readArg(0, timer) || !readArg(1, dueLow) || !readArg(2, dueHigh) ||
+                !readArg(3, dpc)) {
+                return result;
+            }
+            addLog("[HLE] KeSetTimer(" + hex32(timer) + ", due=" + hex32(dueHigh) + ":" +
+                   hex32(dueLow) + ", dpc=" + hex32(dpc) +
+                   ") -> 0 (not scheduled; no timer DPC dispatch)");
+            finishStdCall(esp, returnAddress, 16, 0);
+            return result;
+        }
+        case kOrdinalObReferenceObjectByHandle: {
+            std::uint32_t handle = 0;
+            std::uint32_t objectType = 0;
+            std::uint32_t returnedObject = 0;
+            if (!readArg(0, handle) || !readArg(1, objectType) || !readArg(2, returnedObject)) {
+                return result;
+            }
+            (void)objectType;
+            addLog("[HLE] ObReferenceObjectByHandle(" + hex32(handle) +
+                   ") -> STATUS_NOT_SUPPORTED (no object manager)");
+            finishStdCall(esp, returnAddress, 12, kStatusNotSupported);
+            return result;
+        }
+        case kOrdinalObfDereferenceObject: {
+            // FASTCALL: the object pointer is in ECX, no stack argument bytes.
+            const std::uint32_t object = cpu_.ecx;
+            addLog("[HLE] ObfDereferenceObject(" + hex32(object) + ") -> no-op (stub)");
+            finishStdCall(esp, returnAddress, 0, 0);
+            return result;
+        }
+        case kOrdinalPsCreateSystemThreadEx: {
+            std::uint32_t threadHandlePtr = 0;
+            std::uint32_t extensionSize = 0;
+            std::uint32_t stackSize = 0;
+            std::uint32_t tlsSize = 0;
+            std::uint32_t threadIdPtr = 0;
+            std::uint32_t startRoutine = 0;
+            std::uint32_t startContext = 0;
+            std::uint32_t createSuspended = 0;
+            std::uint32_t debuggerThread = 0;
+            std::uint32_t systemRoutine = 0;
+            if (!readArg(0, threadHandlePtr) || !readArg(1, extensionSize) ||
+                !readArg(2, stackSize) || !readArg(3, tlsSize) || !readArg(4, threadIdPtr) ||
+                !readArg(5, startRoutine) || !readArg(6, startContext) ||
+                !readArg(7, createSuspended) || !readArg(8, debuggerThread) ||
+                !readArg(9, systemRoutine)) {
+                return result;
+            }
+            (void)extensionSize;
+            (void)stackSize;
+            (void)tlsSize;
+            (void)createSuspended;
+            (void)debuggerThread;
+            (void)systemRoutine;
+            if (threadHandlePtr == 0) {
+                addLog("[HLE] PsCreateSystemThreadEx(ThreadHandle=NULL) -> STATUS_INVALID_PARAMETER");
+                finishStdCall(esp, returnAddress, 40, kStatusInvalidParameter);
+                return result;
+            }
+            // Safe non-blocking stub: hand back a pseudo handle and thread id
+            // but do not schedule a guest thread yet (single-threaded HLE).
+            constexpr std::uint32_t kStubThreadHandle = 0xFFFFF001U;
+            const std::uint32_t stubThreadId = kTebThreadId + 1U;
+            if (!writeU32(threadHandlePtr, kStubThreadHandle) ||
+                (threadIdPtr != 0 && !writeU32(threadIdPtr, stubThreadId))) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "PsCreateSystemThreadEx: output pointer out of bounds at " +
+                               hex32(threadHandlePtr);
+                return result;
+            }
+            addLog("[HLE] PsCreateSystemThreadEx(start=" + hex32(startRoutine) + ", ctx=" +
+                   hex32(startContext) + ") -> handle=" + hex32(kStubThreadHandle) +
+                   " tid=" + std::to_string(stubThreadId) + " (stub: thread not scheduled)");
+            finishStdCall(esp, returnAddress, 40, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalPsTerminateSystemThread: {
+            std::uint32_t status = 0;
+            if (!readArg(0, status)) {
+                return result;
+            }
+            addLog("[HLE] PsTerminateSystemThread(status=" + hex32(status) +
+                   ") -> halted (single-thread HLE)");
+            result.exit = ExitReason::Halted;
+            result.error.clear();
+            return result;
+        }
+        case kOrdinalRtlAnsiStringToUnicodeString: {
+            std::uint32_t destination = 0;
+            std::uint32_t source = 0;
+            std::uint32_t allocateDestination = 0;
+            if (!readArg(0, destination) || !readArg(1, source) ||
+                !readArg(2, allocateDestination)) {
+                return result;
+            }
+            std::uint16_t sourceLength = 0;
+            std::uint16_t sourceMaximum = 0;
+            std::uint32_t sourceBuffer = 0;
+            if (!readU16(source, sourceLength) || !readU16(source + 2U, sourceMaximum) ||
+                !readU32(source + 4U, sourceBuffer)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlAnsiStringToUnicodeString: source descriptor out of bounds";
+                return result;
+            }
+            (void)sourceMaximum;
+            const std::uint32_t charCount = sourceLength;
+            if (charCount > 32767U) {
+                finishStdCall(esp, returnAddress, 12, kStatusInvalidParameter);
+                return result;
+            }
+            std::string ansi;
+            ansi.reserve(charCount);
+            for (std::uint32_t i = 0; i < charCount; ++i) {
+                std::uint8_t ch = 0;
+                if (!readU8(sourceBuffer + i, ch)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "RtlAnsiStringToUnicodeString: source buffer out of bounds at " +
+                                   hex32(sourceBuffer);
+                    return result;
+                }
+                ansi.push_back(static_cast<char>(ch));
+            }
+            const std::uint32_t neededBytes = charCount * 2U + 2U;
+            std::uint32_t destinationBuffer = 0;
+            std::uint16_t destinationMaximum = 0;
+            bool allocated = false;
+            if (allocateDestination != 0) {
+                destinationBuffer = allocateHeap(neededBytes, kDefaultPoolAlignment, heapBase_, heapLimit_);
+                if (destinationBuffer == 0) {
+                    addLog("[HLE] RtlAnsiStringToUnicodeString -> STATUS_NO_MEMORY");
+                    finishStdCall(esp, returnAddress, 12, kStatusNoMemory);
+                    return result;
+                }
+                destinationMaximum = static_cast<std::uint16_t>(neededBytes);
+                allocated = true;
+            } else {
+                if (!readU16(destination + 2U, destinationMaximum) ||
+                    !readU32(destination + 4U, destinationBuffer)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "RtlAnsiStringToUnicodeString: destination descriptor out of bounds";
+                    return result;
+                }
+                if (destinationBuffer == 0 || destinationMaximum < neededBytes) {
+                    addLog("[HLE] RtlAnsiStringToUnicodeString -> STATUS_BUFFER_TOO_SMALL");
+                    finishStdCall(esp, returnAddress, 12, kStatusBufferTooSmall);
+                    return result;
+                }
+            }
+            for (std::uint32_t i = 0; i < charCount; ++i) {
+                if (!writeU16(destinationBuffer + i * 2U,
+                              static_cast<std::uint16_t>(static_cast<std::uint8_t>(ansi[i])))) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "RtlAnsiStringToUnicodeString: destination buffer out of bounds";
+                    return result;
+                }
+            }
+            if (!writeU16(destinationBuffer + charCount * 2U, 0) ||
+                !writeU16(destination, static_cast<std::uint16_t>(charCount * 2U)) ||
+                !writeU16(destination + 2U, destinationMaximum) ||
+                !writeU32(destination + 4U, destinationBuffer)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlAnsiStringToUnicodeString: destination descriptor out of bounds";
+                return result;
+            }
+            addLog("[HLE] RtlAnsiStringToUnicodeString -> \"" + ansi + "\" (" +
+                   (allocated ? "allocated" : "caller buffer") + ")");
+            finishStdCall(esp, returnAddress, 12, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalRtlAppendStringToString: {
+            std::uint32_t destination = 0;
+            std::uint32_t source = 0;
+            if (!readArg(0, destination) || !readArg(1, source)) {
+                return result;
+            }
+            std::uint16_t destLength = 0;
+            std::uint16_t destMaximum = 0;
+            std::uint32_t destBuffer = 0;
+            std::uint16_t srcLength = 0;
+            std::uint32_t srcBuffer = 0;
+            if (!readU16(destination, destLength) || !readU16(destination + 2U, destMaximum) ||
+                !readU32(destination + 4U, destBuffer) || !readU16(source, srcLength) ||
+                !readU32(source + 4U, srcBuffer)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlAppendStringToString: string descriptor out of bounds";
+                return result;
+            }
+            const std::uint32_t combined = static_cast<std::uint32_t>(destLength) + srcLength;
+            if (destBuffer == 0 || combined + 1U > destMaximum) {
+                addLog("[HLE] RtlAppendStringToString -> STATUS_BUFFER_TOO_SMALL");
+                finishStdCall(esp, returnAddress, 8, kStatusBufferTooSmall);
+                return result;
+            }
+            for (std::uint32_t i = 0; i < srcLength; ++i) {
+                std::uint8_t ch = 0;
+                if (!readU8(srcBuffer + i, ch) ||
+                    !writeU8(destBuffer + destLength + i, ch)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "RtlAppendStringToString: string buffer out of bounds";
+                    return result;
+                }
+            }
+            if (!writeU8(destBuffer + combined, 0) ||
+                !writeU16(destination, static_cast<std::uint16_t>(combined))) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlAppendStringToString: destination out of bounds";
+                return result;
+            }
+            addLog("[HLE] RtlAppendStringToString -> length=" + std::to_string(combined));
+            finishStdCall(esp, returnAddress, 8, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalRtlFreeAnsiString: {
+            std::uint32_t ansiString = 0;
+            if (!readArg(0, ansiString)) {
+                return result;
+            }
+            std::uint32_t buffer = 0;
+            if (!readU32(ansiString + 4U, buffer)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlFreeAnsiString: descriptor out of bounds at " + hex32(ansiString);
+                return result;
+            }
+            bool freed = false;
+            if (buffer != 0) {
+                freed = freeHeap(buffer);
+                if (freed) {
+                    memory_.invalidateCodeCacheAll();
+                }
+            }
+            if (!writeZeros(ansiString, 8)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlFreeAnsiString: descriptor out of bounds at " + hex32(ansiString);
+                return result;
+            }
+            addLog(std::string("[HLE] RtlFreeAnsiString(") + hex32(buffer) + ") -> " +
+                   (buffer == 0 ? "empty" : (freed ? "freed" : "ignored unknown pointer")));
+            finishStdCall(esp, returnAddress, 4, 0);
+            return result;
+        }
+        case kOrdinalRtlSnprintf: {
+            std::uint32_t destination = 0;
+            std::uint32_t size = 0;
+            std::uint32_t formatAddress = 0;
+            if (!readArg(0, destination) || !readArg(1, size) || !readArg(2, formatAddress)) {
+                return result;
+            }
+            std::string format;
+            if (formatAddress == 0 || !readCString(formatAddress, 1024, format)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlSnprintf: format string read out of bounds at " + hex32(formatAddress);
+                return result;
+            }
+            const std::size_t maxOutput =
+                (size > 1U) ? std::min<std::size_t>(static_cast<std::size_t>(size - 1U), 1024U) : 0U;
+            std::string output;
+            std::string formatError;
+            if (!formatPrintf(format, esp, 3, maxOutput, "RtlSnprintf", output, formatError)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = formatError;
+                return result;
+            }
+            if (destination != 0 && size > 0) {
+                for (std::size_t i = 0; i < output.size(); ++i) {
+                    if (!writeU8(destination + static_cast<std::uint32_t>(i),
+                                 static_cast<std::uint8_t>(output[i]))) {
+                        result.exit = ExitReason::MemoryFault;
+                        result.error = "RtlSnprintf: destination buffer out of bounds at " + hex32(destination);
+                        return result;
+                    }
+                }
+                if (!writeU8(destination + static_cast<std::uint32_t>(output.size()), 0)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "RtlSnprintf: destination buffer out of bounds at " + hex32(destination);
+                    return result;
+                }
+            }
+            addLog("[HLE] RtlSnprintf(\"" + format + "\") -> \"" + output + "\"");
+            // CDECL: the caller removes the arguments, only the return address
+            // is popped by the HLE.
+            finishStdCall(esp, returnAddress, 0, static_cast<std::uint32_t>(output.size()));
             return result;
         }
         case kOrdinalCairnXidRead: {

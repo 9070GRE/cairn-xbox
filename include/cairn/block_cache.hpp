@@ -15,6 +15,7 @@ inline constexpr std::uint8_t HasModRm = 0x08;    // instruction carries a ModR/
 inline constexpr std::uint8_t RegOperand = 0x10;  // ModR/M mod == 3 (register operand)
 inline constexpr std::uint8_t Terminator = 0x20;  // ends a basic block (branch/call/ret/hlt/int3/loop/string op)
 inline constexpr std::uint8_t Repne = 0x40;       // 0xF2 prefix seen (REPNE/REPNZ for CMPS/SCAS; REP also set)
+inline constexpr std::uint8_t FsPrefix = 0x80;    // 0x64 FS: segment-override prefix seen (phase 12 TEB/TLS access)
 }  // namespace insn_flags
 
 // Phase-9 pre-decoded x86 instruction. Produced once by the interpreter's

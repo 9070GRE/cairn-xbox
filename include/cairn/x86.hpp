@@ -52,6 +52,18 @@ struct X87State {
     std::uint8_t top = 0;                // stack top index (0..7)
 };
 
+// Phase 12: minimal SSE register file. Eight 128-bit XMM registers (stored as
+// 16 little-endian bytes each) plus MXCSR, reset to the architectural 0x1F80
+// default. Only the compatibility subset in x86.cpp touches this state, but
+// it is saved/restored by CRNS v3 save states like the GPRs and x87 file.
+struct XmmState {
+    static constexpr int kRegCount = 8;
+    static constexpr int kRegBytes = 16;
+    static constexpr std::uint32_t kDefaultMxcsr = 0x1F80U;
+    std::uint8_t regs[kRegCount][kRegBytes] = {};
+    std::uint32_t mxcsr = kDefaultMxcsr;
+};
+
 // 32-bit x86 general registers and flags. Register indices follow the x86
 // encoding order (0=EAX, 1=ECX, 2=EDX, 3=EBX, 4=ESP, 5=EBP, 6=ESI, 7=EDI).
 struct CpuState { 
@@ -66,6 +78,23 @@ struct CpuState {
     std::uint32_t eip = 0;
     std::uint32_t eflags = 0;
     X87State x87;
+    // Phase 12: XMM0..XMM7 + MXCSR.
+    XmmState xmm;
+    // Phase 12: x86 segment selectors and the FS.base linear address. FS:[...]
+    // addressing adds fsBase (the guest TEB page) to the ModR/M offset.
+    // The literal matches cairn::kTebBase in loader.hpp (static_assert in
+    // x86.cpp keeps the two in sync).
+    std::uint16_t cs = 0x001BU;
+    std::uint16_t ds = 0x0023U;
+    std::uint16_t es = 0x0023U;
+    std::uint16_t fs = 0x0038U;
+    std::uint16_t gs = 0x0023U;
+    std::uint16_t ss = 0x0023U;
+    std::uint32_t fsBase = 0x03E20000U;
+    // Phase 12: synthetic, deterministic time-stamp counter returned by RDTSC
+    // (EDX:EAX) and advanced by a fixed stride per call so cache ON/OFF runs
+    // stay bit-identical and save states replay exactly.
+    std::uint64_t tsc = 0x0000000010000000ULL;
 
     [[nodiscard]] std::uint32_t reg(std::uint32_t index) const noexcept;
     [[nodiscard]] std::uint32_t& reg(std::uint32_t index) noexcept;
@@ -187,6 +216,13 @@ private:
     // FILD/FISTP, FCOM/FCOMP). Fills failed_/error_ and returns false on an
     // unsupported form, stack overflow/underflow or memory fault.
     bool executeX87(const DecodedInsn& insn, const ModRm& m, std::uint32_t startEip);
+
+    // Phase-12 minimal SSE executor for the legacy 0x0F opcodes used by
+    // nxdk/LLVM CRT startup: MOVUPS/MOVAPS/MOVSS loads and stores, XORPS,
+    // ADDSS/SUBSS/MULSS/DIVSS (plus the packed PS forms), LDMXCSR/STMXCSR
+    // and LFENCE/MFENCE/SFENCE no-ops. Calls fail() on memory faults and
+    // unsupported 66/F2 encodings.
+    bool executeSse(const DecodedInsn& insn, const ModRm& m, std::uint32_t startEip);
 
     GuestMemory& memory_;
     CpuState& state_;

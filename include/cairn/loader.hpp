@@ -17,6 +17,7 @@ namespace cairn {
 //   heapBase   .. 0x03E00000      HLE heap (bump/free-block allocator)
 //   0x03E00000 .. 0x03E10000      HLE kernel trampolines (one 16-byte slot per ordinal)
 //   0x03E10000 .. 0x03E20000      HLE kernel DATA exports (phase 11: XboxHardwareInfo)
+//   0x03E20000 .. 0x03E21000      guest TEB / TLS page (phase 12, FS.base = kTebBase)
 //   0x03EFF000                    host return sentinel (RET from the entry point stops cleanly)
 //   0x03F00000 .. 0x04000000      guest stack (1 MiB, grows down)
 inline constexpr std::uint32_t kGuestRamSize = 64U * 1024U * 1024U;
@@ -33,6 +34,25 @@ inline constexpr std::uint32_t kHostExitAddress = 0x03EFF000U;
 inline constexpr std::uint32_t kKernelDataBase = 0x03E10000U;
 inline constexpr std::uint32_t kKernelDataStride = 16U;
 inline constexpr std::uint32_t kOrdinalXboxHardwareInfo = 322U;  // XBOX_HARDWARE_INFO (8 bytes)
+
+// Phase-12 guest TEB / TLS page reached through the FS: segment override.
+// The loader zeroes this 4 KiB page and fills the fields nxdk-style CRT
+// startup code reads first:
+//   FS:[0x00] = 0xFFFFFFFF            SEH chain head (end of chain)
+//   FS:[0x04] = kStackTop             stack base (high address)
+//   FS:[0x08] = kStackBottom          stack limit (low address)
+//   FS:[0x18] = kTebBase              NT_TIB.Self / linear TEB pointer
+//   FS:[0x1C] = kTebBase              KPCR self pointer (Xbox uses FS for KPCR)
+//   FS:[0x20] = kTebProcessId         ClientId.UniqueProcess
+//   FS:[0x24] = kTebThreadId          ClientId.UniqueThread
+//   FS:[0x28] = kTebBase + 0x100      TLS pointer (256-byte TLS block)
+//   FS:[0x2C] = kTebBase + 0x100      NT ThreadLocalStoragePointer mirror
+inline constexpr std::uint32_t kTebBase = 0x03E20000U;
+inline constexpr std::uint32_t kTebSize = 4096U;
+inline constexpr std::uint32_t kTebTlsBlockOffset = 0x100U;
+inline constexpr std::uint32_t kTebTlsBlockSize = 0x100U;
+inline constexpr std::uint32_t kTebProcessId = 0x00000100U;
+inline constexpr std::uint32_t kTebThreadId = 0x00000104U;
 
 [[nodiscard]] constexpr std::uint32_t kernelTrampolineAddress(std::uint32_t ordinal) noexcept {
     return kTrampolineBase + ordinal * kTrampolineStride;

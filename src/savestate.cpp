@@ -289,6 +289,20 @@ bool saveState(RuntimeSession& session,
         payload.u32(cpu.x87.statusWord);
         payload.u32(cpu.x87.tagWord);
         payload.u32(cpu.x87.top);
+        // Phase 12 (CRNS v3): segment selectors, FS.base (TEB), synthetic TSC,
+        // XMM0..XMM7 and MXCSR.
+        payload.u32(cpu.cs);
+        payload.u32(cpu.ds);
+        payload.u32(cpu.es);
+        payload.u32(cpu.fs);
+        payload.u32(cpu.gs);
+        payload.u32(cpu.ss);
+        payload.u32(cpu.fsBase);
+        payload.u64(cpu.tsc);
+        for (int i = 0; i < XmmState::kRegCount; ++i) {
+            payload.raw(cpu.xmm.regs[i], XmmState::kRegBytes);
+        }
+        payload.u32(cpu.xmm.mxcsr);
 
         // NV2A 2D register model.
         const Nv2a2DState nv2a = session.nv2a().saveState();
@@ -523,6 +537,51 @@ bool loadState(RuntimeSession& session,
             cpu.x87.statusWord = static_cast<std::uint16_t>(sw);
             cpu.x87.tagWord = static_cast<std::uint16_t>(tw);
             cpu.x87.top = static_cast<std::uint8_t>(top);
+        }
+        {
+            std::uint32_t cs = 0;
+            std::uint32_t ds = 0;
+            std::uint32_t es = 0;
+            std::uint32_t fs = 0;
+            std::uint32_t gs = 0;
+            std::uint32_t ss = 0;
+            std::uint32_t fsBase = 0;
+            std::uint64_t tsc = 0;
+            std::uint32_t mxcsr = 0;
+            if (!reader.u32(cs) || !reader.u32(ds) || !reader.u32(es) || !reader.u32(fs) ||
+                !reader.u32(gs) || !reader.u32(ss)) {
+                return fail(error, "corrupt save state: segment selectors");
+            }
+            if (cs > 0xFFFFU || ds > 0xFFFFU || es > 0xFFFFU || fs > 0xFFFFU ||
+                gs > 0xFFFFU || ss > 0xFFFFU) {
+                return fail(error, "corrupt save state: invalid segment selector");
+            }
+            if (!reader.u32(fsBase) || !reader.u64(tsc)) {
+                return fail(error, "corrupt save state: TEB base / TSC");
+            }
+            if (fsBase != kTebBase) {
+                return fail(error, "save state has an invalid TEB base (FS.base)");
+            }
+            for (int i = 0; i < XmmState::kRegCount; ++i) {
+                if (!reader.raw(cpu.xmm.regs[i], XmmState::kRegBytes)) {
+                    return fail(error, "corrupt save state: XMM registers");
+                }
+            }
+            if (!reader.u32(mxcsr)) {
+                return fail(error, "corrupt save state: MXCSR");
+            }
+            if (mxcsr > 0xFFFFU) {
+                return fail(error, "corrupt save state: invalid MXCSR");
+            }
+            cpu.cs = static_cast<std::uint16_t>(cs);
+            cpu.ds = static_cast<std::uint16_t>(ds);
+            cpu.es = static_cast<std::uint16_t>(es);
+            cpu.fs = static_cast<std::uint16_t>(fs);
+            cpu.gs = static_cast<std::uint16_t>(gs);
+            cpu.ss = static_cast<std::uint16_t>(ss);
+            cpu.fsBase = fsBase;
+            cpu.tsc = tsc;
+            cpu.xmm.mxcsr = mxcsr;
         }
 
         Nv2a2DState nv2a;
@@ -779,6 +838,15 @@ bool loadState(RuntimeSession& session,
         liveCpu.eip = cpu.eip;
         liveCpu.eflags = cpu.eflags;
         liveCpu.x87 = cpu.x87;
+        liveCpu.xmm = cpu.xmm;
+        liveCpu.cs = cpu.cs;
+        liveCpu.ds = cpu.ds;
+        liveCpu.es = cpu.es;
+        liveCpu.fs = cpu.fs;
+        liveCpu.gs = cpu.gs;
+        liveCpu.ss = cpu.ss;
+        liveCpu.fsBase = cpu.fsBase;
+        liveCpu.tsc = cpu.tsc;
 
         if (!session.nv2a().restoreState(nv2a)) {
             return fail(error, "failed to restore NV2A registers");

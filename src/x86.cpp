@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <span>
 #include <string>
@@ -27,6 +28,16 @@ constexpr int kWidthDword = 4;
 // Larger counts fail safely with StepLimit instead of looping for minutes on a
 // low-end phone; the limit is far above typical phase-2 synthetic programs.
 constexpr std::uint32_t kMaxRepIterations = 1048576U;
+
+// Phase 12: deterministic RDTSC stride and CPUID identity (Pentium III
+// Coppermine style: FPU + TSC + CMOV + FXSR + SSE, no MMX/SSE2 because those
+// instruction sets are not emulated yet).
+constexpr std::uint64_t kTscStride = 0x1000ULL;
+constexpr std::uint32_t kCpuidMaxBasicLeaf = 2U;
+constexpr std::uint32_t kCpuidSignature = 0x00000686U;  // family 6, model 8 (Coppermine), stepping 6
+constexpr std::uint32_t kCpuidFeatureEdx = 0x03008011U;  // FPU|TSC|CMOV|FXSR|SSE
+
+static_assert(kTebBase == CpuState{}.fsBase, "CpuState::fsBase must match cairn::kTebBase");
 
 std::string hex32(std::uint32_t value) {
     char buffer[16] = {};
@@ -529,6 +540,7 @@ std::uint32_t X86Interpreter::shiftValue(std::uint8_t subop,
                                          int width) {
     const std::uint32_t mask = maskForWidth(width);
     const std::uint32_t sign = signBitForWidth(width);
+    const std::uint32_t bits = static_cast<std::uint32_t>(width) * 8U;
     value &= mask;
     count &= 0x1FU;
     if (count == 0) {
@@ -537,6 +549,46 @@ std::uint32_t X86Interpreter::shiftValue(std::uint8_t subop,
     bool cf = false;
     bool of = false;
     std::uint32_t result = value;
+    if (subop <= 3U) {
+        // Phase 12: rotates ROL/ROR/RCL/RCR. Only CF and OF are defined;
+        // ZF/SF/PF are left untouched. The rotate distance wraps at the
+        // operand width (count mod 8/16/32); a zero effective distance
+        // leaves the flags unchanged.
+        const std::uint32_t effective = count % bits;
+        if (effective == 0U) {
+            return value;
+        }
+        bool carry = state_.flag(cpu_flags::CF);
+        for (std::uint32_t i = 0; i < effective; ++i) {
+            if (subop == 0U) {  // ROL
+                carry = (result & sign) != 0;
+                result = ((result << 1) | (carry ? 1U : 0U)) & mask;
+            } else if (subop == 1U) {  // ROR
+                carry = (result & 1U) != 0;
+                result = (result >> 1) | (carry ? sign : 0U);
+            } else if (subop == 2U) {  // RCL
+                const bool newCarry = (result & sign) != 0;
+                result = ((result << 1) | (carry ? 1U : 0U)) & mask;
+                carry = newCarry;
+            } else {  // RCR
+                const bool newCarry = (result & 1U) != 0;
+                result = (result >> 1) | (carry ? sign : 0U);
+                carry = newCarry;
+            }
+        }
+        if (count == 1U) {
+            if (subop == 0U || subop == 2U) {
+                of = ((result & sign) != 0) != carry;  // MSB(result) XOR CF
+            } else {
+                of = (((result >> (bits - 2U)) & 3U) == 1U || ((result >> (bits - 2U)) & 3U) == 2U);
+            }
+        }
+        state_.setFlag(cpu_flags::CF, carry);
+        if (count == 1U) {
+            state_.setFlag(cpu_flags::OF, of);
+        }
+        return result & mask;
+    }
     if (subop == 4U) {  // SHL/SAL
         for (std::uint32_t i = 0; i < count; ++i) {
             cf = (result & sign) != 0;
@@ -604,6 +656,7 @@ bool X86Interpreter::decodeInstruction(std::uint32_t startEip, DecodedInsn& out)
     bool opsize16 = false;
     bool rep = false;
     bool repne = false;
+    bool fsPrefix = false;
     int prefixCount = 0;
     std::uint8_t opcode = 0;
 
@@ -618,9 +671,13 @@ bool X86Interpreter::decodeInstruction(std::uint32_t startEip, DecodedInsn& out)
         } else if (opcode == 0xF2U) {
             rep = true;
             repne = true;
+        } else if (opcode == 0x64U) {
+            // Phase 12: FS: selects the guest TEB/TLS page (fsBase) for the
+            // instruction's ModR/M or moffs memory operand.
+            fsPrefix = true;
         } else if (opcode == 0xF0U || opcode == 0x26U || opcode == 0x2EU || opcode == 0x36U ||
-                   opcode == 0x3EU || opcode == 0x64U || opcode == 0x65U) {
-            // Lock and segment-override prefixes are accepted and ignored.
+                   opcode == 0x3EU || opcode == 0x65U) {
+            // Lock and ES/CS/SS/DS/GS override prefixes are accepted and ignored.
         } else if (opcode == 0x67U) {
             fail(ExitReason::UnimplementedOpcode,
                  "address-size prefix 0x67 is not supported at 0x" + hex32(startEip));
@@ -639,7 +696,8 @@ bool X86Interpreter::decodeInstruction(std::uint32_t startEip, DecodedInsn& out)
     out.opcode = opcode;
     out.flags = static_cast<std::uint8_t>((opsize16 ? insn_flags::Opsize16 : 0U) |
                                           (rep ? insn_flags::Rep : 0U) |
-                                          (repne ? insn_flags::Repne : 0U));
+                                          (repne ? insn_flags::Repne : 0U) |
+                                          (fsPrefix ? insn_flags::FsPrefix : 0U));
     const int opWidth = opsize16 ? kWidthWord : kWidthDword;
 
     auto readImm = [&](int width) -> bool {
@@ -729,6 +787,29 @@ bool X86Interpreter::decodeInstruction(std::uint32_t startEip, DecodedInsn& out)
                     return false;
                 }
                 break;
+            // Phase 12: CPUID, RDTSC, PUSH/POP FS/GS (no ModR/M).
+            case 0x31:  // RDTSC
+            case 0xA2:  // CPUID
+            case 0xA0:
+            case 0xA1:  // PUSH FS / POP FS
+            case 0xA8:
+            case 0xA9:  // PUSH GS / POP GS
+                break;
+            // Phase 12: minimal SSE group (ModR/M operand).
+            case 0x10:
+            case 0x11:  // MOVUPS / MOVSS
+            case 0x28:
+            case 0x29:  // MOVAPS
+            case 0x57:  // XORPS
+            case 0x58:  // ADDPS / ADDSS
+            case 0x59:  // MULPS / MULSS
+            case 0x5C:  // SUBPS / SUBSS
+            case 0x5E:  // DIVPS / DIVSS
+            case 0xAE:  // LDMXCSR / STMXCSR / LFENCE / MFENCE / SFENCE
+                if (!markModRm()) {
+                    return false;
+                }
+                break;
             default:
                 fail(ExitReason::UnimplementedOpcode,
                      "unimplemented opcode 0x0F 0x" + hex8(second));
@@ -810,6 +891,36 @@ bool X86Interpreter::decodeInstruction(std::uint32_t startEip, DecodedInsn& out)
         case 0x60:  // PUSHAD
         case 0x61:  // POPAD
         case 0xC9:  // LEAVE
+        case 0x9E:  // SAHF
+        case 0x9F:  // LAHF
+        case 0x9C:  // PUSHF / PUSHFD
+        case 0x9D:  // POPF / POPFD
+        case 0x06:  // PUSH ES
+        case 0x0E:  // PUSH CS
+        case 0x16:  // PUSH SS
+        case 0x1E:  // PUSH DS
+        case 0x07:  // POP ES
+        case 0x17:  // POP SS
+        case 0x1F:  // POP DS
+            return finishDecode();
+        case 0xC8: {  // ENTER imm16, imm8
+            if (!readImm(kWidthWord)) {
+                return false;
+            }
+            std::uint8_t nesting = 0;
+            if (!fetchByteAt(pos, nesting)) {
+                return false;
+            }
+            out.sib = nesting;  // ENTER has no ModR/M; reuse sib for nesting level.
+            return finishDecode();
+        }
+        case 0xA0:
+        case 0xA1:
+        case 0xA2:
+        case 0xA3:  // MOV AL/eAX, moffs and MOV moffs, AL/eAX
+            if (!readImm(kWidthDword)) {
+                return false;
+            }
             return finishDecode();
         case 0xF4:  // HLT
         case 0xCC:  // INT3
@@ -893,6 +1004,8 @@ bool X86Interpreter::decodeInstruction(std::uint32_t startEip, DecodedInsn& out)
         case 0x89:
         case 0x8A:
         case 0x8B:  // MOV r/m, r and MOV r, r/m
+        case 0x8C:
+        case 0x8E:  // MOV r/m16, Sreg and MOV Sreg, r/m16
         case 0x8D:  // LEA
         case 0x8F:  // POP r/m16/r32
             if (!markModRm()) {
@@ -1001,6 +1114,12 @@ X86Interpreter::ModRm X86Interpreter::makeModRm(const DecodedInsn& insn) const n
         }
     } else if (!(rm == 5U && mod == 0U)) {
         address += state_.reg(rm);
+    }
+    // Phase 12: FS: adds the TEB linear base to the ModR/M offset (wraps at
+    // 32 bits like the real segment base addition). LEA removes it again
+    // because LEA ignores segment bases.
+    if ((insn.flags & insn_flags::FsPrefix) != 0) {
+        address += state_.fsBase;
     }
     m.address = address;
     return m;
@@ -1539,6 +1658,204 @@ bool X86Interpreter::executeX87(const DecodedInsn& insn, const ModRm& m, std::ui
     return x87Fail(ExitReason::UnimplementedOpcode, "unimplemented x87 opcode 0x" + hex8(opcode));
 }
 
+bool X86Interpreter::executeSse(const DecodedInsn& insn, const ModRm& m, std::uint32_t startEip) {
+    const bool opsize16 = (insn.flags & insn_flags::Opsize16) != 0;
+    const bool rep = (insn.flags & insn_flags::Rep) != 0;      // 0xF3 (also set for 0xF2)
+    const bool repne = (insn.flags & insn_flags::Repne) != 0;  // 0xF2
+    const std::uint8_t second = insn.opcode2;
+    const std::uint8_t reg = m.reg;
+
+    auto unsupported = [&](const char* why) -> bool {
+        fail(ExitReason::UnimplementedOpcode,
+             std::string("unsupported SSE form ") + why + " (0x0F 0x" + hex8(second) +
+                 ") at 0x" + hex32(startEip));
+        return false;
+    };
+    auto readMem = [&](std::uint32_t address, std::uint8_t* out, std::size_t length) -> bool {
+        if (length == 0 || length > 16) {
+            return true;
+        }
+        std::array<std::byte, 16> bytes{};
+        if (!memory_.read(address, std::span<std::byte>(bytes.data(), length))) {
+            fail(ExitReason::MemoryFault, "SSE memory read out of bounds at 0x" + hex32(address) +
+                                              " (" + std::to_string(length) + " bytes)");
+            return false;
+        }
+        std::memcpy(out, bytes.data(), length);
+        return true;
+    };
+    auto writeMem = [&](std::uint32_t address, const std::uint8_t* data, std::size_t length) -> bool {
+        std::array<std::byte, 16> bytes{};
+        if (length > bytes.size()) {
+            return false;
+        }
+        std::memcpy(bytes.data(), data, length);
+        if (!memory_.write(address, std::span<const std::byte>(bytes.data(), length))) {
+            fail(ExitReason::MemoryFault, "SSE memory write out of bounds at 0x" + hex32(address) +
+                                              " (" + std::to_string(length) + " bytes)");
+            return false;
+        }
+        return true;
+    };
+    auto loadSource = [&](std::uint8_t* out, std::size_t length) -> bool {
+        if (m.isMemory) {
+            return readMem(m.address, out, length);
+        }
+        std::memcpy(out, state_.xmm.regs[m.rm], length);
+        return true;
+    };
+    auto storeRm = [&](const std::uint8_t* data, std::size_t length) -> bool {
+        if (m.isMemory) {
+            return writeMem(m.address, data, length);
+        }
+        std::memcpy(state_.xmm.regs[m.rm], data, length);
+        return true;
+    };
+    auto scalarAlu = [&](float a, float b) -> float {
+        switch (second) {
+            case 0x58: return a + b;
+            case 0x59: return a * b;
+            case 0x5C: return a - b;
+            default: return a / b;
+        }
+    };
+
+    if (second == 0x10U) {  // MOVUPS load / MOVSS load
+        if (repne) {
+            return unsupported("MOVSD is part of SSE2");
+        }
+        if (rep) {
+            if (opsize16) {
+                return unsupported("F3 66 0F 10");
+            }
+            std::uint8_t source[4] = {};
+            if (!loadSource(source, sizeof(source))) {
+                return false;
+            }
+            if (m.isMemory) {
+                // Legacy MOVSS xmm, m32 clears bits 127:32 of the destination.
+                std::memset(state_.xmm.regs[reg], 0, XmmState::kRegBytes);
+            }
+            std::memcpy(state_.xmm.regs[reg], source, sizeof(source));
+            return true;
+        }
+        if (opsize16) {
+            return unsupported("MOVUPD is part of SSE2");
+        }
+        std::uint8_t source[16] = {};
+        if (!loadSource(source, sizeof(source))) {
+            return false;
+        }
+        std::memcpy(state_.xmm.regs[reg], source, sizeof(source));
+        return true;
+    }
+    if (second == 0x11U) {  // MOVUPS store / MOVSS store
+        if (repne) {
+            return unsupported("MOVSD is part of SSE2");
+        }
+        if (rep) {
+            if (opsize16) {
+                return unsupported("F3 66 0F 11");
+            }
+            // Store the low 32 bits; a register destination keeps its upper
+            // 96 bits (legacy MOVSS xmm2, xmm1).
+            return storeRm(state_.xmm.regs[reg], 4);
+        }
+        if (opsize16) {
+            return unsupported("MOVUPD is part of SSE2");
+        }
+        return storeRm(state_.xmm.regs[reg], XmmState::kRegBytes);
+    }
+    if (second == 0x28U || second == 0x29U) {  // MOVAPS load / store
+        if (opsize16 || rep || repne) {
+            return unsupported("MOVAPD/MOVAPS with a 66/F2/F3 prefix");
+        }
+        if (second == 0x28U) {
+            std::uint8_t source[16] = {};
+            if (!loadSource(source, sizeof(source))) {
+                return false;
+            }
+            std::memcpy(state_.xmm.regs[reg], source, sizeof(source));
+            return true;
+        }
+        return storeRm(state_.xmm.regs[reg], XmmState::kRegBytes);
+    }
+    if (second == 0x57U) {  // XORPS xmm1, xmm2/m128
+        if (opsize16 || rep || repne) {
+            return unsupported("XORPS with a 66/F2/F3 prefix");
+        }
+        std::uint8_t source[16] = {};
+        if (!loadSource(source, sizeof(source))) {
+            return false;
+        }
+        for (int i = 0; i < XmmState::kRegBytes; ++i) {
+            state_.xmm.regs[reg][i] = static_cast<std::uint8_t>(state_.xmm.regs[reg][i] ^ source[i]);
+        }
+        return true;
+    }
+    if (second == 0x58U || second == 0x59U || second == 0x5CU || second == 0x5EU) {
+        // ADD/MUL/SUB/DIV: F3 selects the scalar SS form (upper 96 bits of
+        // the destination are preserved); no prefix selects the packed PS
+        // form. 66 (PD) and F2 (SD) are SSE2 and not implemented yet.
+        if (opsize16) {
+            return unsupported("packed double-precision arithmetic is SSE2");
+        }
+        if (repne) {
+            return unsupported("scalar double-precision arithmetic is SSE2");
+        }
+        if (rep) {
+            std::uint8_t source[4] = {};
+            if (!loadSource(source, sizeof(source))) {
+                return false;
+            }
+            float a = 0.0F;
+            float b = 0.0F;
+            std::memcpy(&a, state_.xmm.regs[reg], 4);
+            std::memcpy(&b, source, 4);
+            const float result = scalarAlu(a, b);
+            std::memcpy(state_.xmm.regs[reg], &result, 4);
+            return true;
+        }
+        std::uint8_t source[16] = {};
+        if (!loadSource(source, sizeof(source))) {
+            return false;
+        }
+        for (int lane = 0; lane < 4; ++lane) {
+            float a = 0.0F;
+            float b = 0.0F;
+            std::memcpy(&a, state_.xmm.regs[reg] + lane * 4, 4);
+            std::memcpy(&b, source + lane * 4, 4);
+            const float result = scalarAlu(a, b);
+            std::memcpy(state_.xmm.regs[reg] + lane * 4, &result, 4);
+        }
+        return true;
+    }
+    if (second == 0xAEU) {
+        if (m.reg == 2U) {  // LDMXCSR m32
+            if (!m.isMemory) {
+                return unsupported("LDMXCSR with a register operand");
+            }
+            std::uint32_t value = 0;
+            if (!read32(m.address, value)) {
+                return false;
+            }
+            state_.xmm.mxcsr = value & 0xFFFFU;
+            return true;
+        }
+        if (m.reg == 3U) {  // STMXCSR m32
+            if (!m.isMemory) {
+                return unsupported("STMXCSR with a register operand");
+            }
+            return write32(m.address, state_.xmm.mxcsr);
+        }
+        if (!m.isMemory && (insn.modrm == 0xE8U || insn.modrm == 0xF0U || insn.modrm == 0xF8U)) {
+            return true;  // LFENCE (E8) / MFENCE (F0) / SFENCE (F8): no-ops in order
+        }
+        return unsupported("0x0F 0xAE form");
+    }
+    return unsupported("opcode");
+}
+
 ExitReason X86Interpreter::executeDecoded(const DecodedInsn& insn,
                                           std::uint32_t startEip,
                                           std::string& error) {
@@ -1560,6 +1877,30 @@ ExitReason X86Interpreter::executeDecoded(const DecodedInsn& insn,
             return failReason_;
         }
         return ExitReason::None;
+    };
+
+    const bool fsPrefix = (insn.flags & insn_flags::FsPrefix) != 0;
+    auto segmentValue = [this](std::uint8_t segment) -> std::uint32_t {
+        switch (segment & 7U) {
+            case 0: return state_.es;
+            case 1: return state_.cs;
+            case 2: return state_.ss;
+            case 3: return state_.ds;
+            case 4: return state_.fs;
+            case 5: return state_.gs;
+            default: return 0U;
+        }
+    };
+    auto setSegmentValue = [this](std::uint8_t segment, std::uint16_t value) {
+        switch (segment & 7U) {
+            case 0: state_.es = value; break;
+            case 1: state_.cs = value; break;
+            case 2: state_.ss = value; break;
+            case 3: state_.ds = value; break;
+            case 4: state_.fs = value; break;  // fsBase stays on the guest TEB
+            case 5: state_.gs = value; break;
+            default: break;
+        }
     };
 
     if ((insn.flags & insn_flags::TwoByte) != 0) {  // 0x0F opcode2
@@ -1629,6 +1970,72 @@ ExitReason X86Interpreter::executeDecoded(const DecodedInsn& insn,
             return true;
         };
         switch (second) {
+            case 0x31: {  // Phase 12: RDTSC (deterministic synthetic counter)
+                const std::uint64_t value = state_.tsc;
+                state_.eax = static_cast<std::uint32_t>(value);
+                state_.edx = static_cast<std::uint32_t>(value >> 32);
+                state_.tsc += kTscStride;
+                return finish();
+            }
+            case 0xA2: {  // Phase 12: CPUID — Pentium III Coppermine identity
+                const std::uint32_t leaf = state_.eax;
+                if (leaf == 0U) {
+                    state_.eax = kCpuidMaxBasicLeaf;
+                    state_.ebx = 0x756E6547U;  // "Genu"
+                    state_.edx = 0x49656E69U;  // "ineI"
+                    state_.ecx = 0x6C65746EU;  // "ntel"
+                } else if (leaf == 1U) {
+                    state_.eax = kCpuidSignature;
+                    state_.ebx = 0U;
+                    state_.ecx = 0U;
+                    state_.edx = kCpuidFeatureEdx;
+                } else if (leaf == 0x80000000U) {
+                    state_.eax = 0x80000000U;  // no extended feature leaves yet
+                    state_.ebx = 0U;
+                    state_.ecx = 0U;
+                    state_.edx = 0U;
+                } else {
+                    state_.eax = 0U;
+                    state_.ebx = 0U;
+                    state_.ecx = 0U;
+                    state_.edx = 0U;
+                }
+                return finish();
+            }
+            case 0xA0:  // PUSH FS
+                pushValue(opWidth, state_.fs & maskForWidth(opWidth));
+                return finish();
+            case 0xA1: {  // POP FS
+                std::uint32_t value = 0;
+                if (popValue(opWidth, value)) {
+                    state_.fs = static_cast<std::uint16_t>(value & 0xFFFFU);
+                }
+                return finish();
+            }
+            case 0xA8:  // PUSH GS
+                pushValue(opWidth, state_.gs & maskForWidth(opWidth));
+                return finish();
+            case 0xA9: {  // POP GS
+                std::uint32_t value = 0;
+                if (popValue(opWidth, value)) {
+                    state_.gs = static_cast<std::uint16_t>(value & 0xFFFFU);
+                }
+                return finish();
+            }
+            case 0x10:
+            case 0x11:
+            case 0x28:
+            case 0x29:
+            case 0x57:
+            case 0x58:
+            case 0x59:
+            case 0x5C:
+            case 0x5E:
+            case 0xAE: {  // Phase 12: minimal SSE
+                const ModRm m = makeModRm(insn);
+                (void)executeSse(insn, m, startEip);
+                return finish();
+            }
             case 0x1F:  // multi-byte NOP r/m
                 return finish();
             case 0xB6:
@@ -1897,6 +2304,156 @@ ExitReason X86Interpreter::executeDecoded(const DecodedInsn& insn,
     switch (opcode) {
         case 0x90:  // NOP
             return finish();
+        case 0x9E: {  // SAHF: AH -> SF/ZF/AF/PF/CF
+            const std::uint8_t ah = state_.reg8(4);
+            state_.setFlag(cpu_flags::CF, (ah & 0x01U) != 0U);
+            state_.setFlag(cpu_flags::PF, (ah & 0x04U) != 0U);
+            state_.setFlag(cpu_flags::AF, (ah & 0x10U) != 0U);
+            state_.setFlag(cpu_flags::ZF, (ah & 0x40U) != 0U);
+            state_.setFlag(cpu_flags::SF, (ah & 0x80U) != 0U);
+            return finish();
+        }
+        case 0x9F:  // LAHF: SF/ZF/AF/PF/CF -> AH (bit 1 always set)
+            state_.setReg8(4, static_cast<std::uint8_t>((state_.eflags & 0xD5U) | 0x02U));
+            return finish();
+        case 0x9C:  // PUSHF / PUSHFD
+            pushValue(opWidth, state_.eflags & maskForWidth(opWidth));
+            return finish();
+        case 0x9D: {  // POPF / POPFD (privileged bits are masked out)
+            std::uint32_t value = 0;
+            if (popValue(opWidth, value)) {
+                if (opWidth == kWidthWord) {
+                    state_.eflags = ((value & 0xFFFFU) & 0x7FD5U) | 0x00000002U;
+                } else {
+                    state_.eflags = (value & 0x00257FD5U) | 0x00000002U;
+                }
+            }
+            return finish();
+        }
+        case 0x06:  // PUSH ES
+        case 0x0E:  // PUSH CS
+        case 0x16:  // PUSH SS
+        case 0x1E: {  // PUSH DS
+            const std::uint8_t segment =
+                (opcode == 0x06U) ? 0U : (opcode == 0x0EU) ? 1U : (opcode == 0x16U) ? 2U : 3U;
+            pushValue(opWidth, segmentValue(segment) & maskForWidth(opWidth));
+            return finish();
+        }
+        case 0x07:  // POP ES
+        case 0x17:  // POP SS
+        case 0x1F: {  // POP DS
+            std::uint32_t value = 0;
+            if (popValue(opWidth, value)) {
+                const std::uint8_t segment = (opcode == 0x07U) ? 0U : (opcode == 0x17U) ? 2U : 3U;
+                setSegmentValue(segment, static_cast<std::uint16_t>(value & 0xFFFFU));
+            }
+            return finish();
+        }
+        case 0x8C: {  // MOV r/m16/32, Sreg
+            const ModRm m = makeModRm(insn);
+            if (m.reg > 5U) {
+                fail(ExitReason::InvalidInstruction,
+                     "unsupported opcode 0x8C /" + std::to_string(m.reg) + " at 0x" + hex32(startEip));
+                return finish();
+            }
+            writeRm(m, opWidth, segmentValue(m.reg) & maskForWidth(opWidth));
+            return finish();
+        }
+        case 0x8E: {  // MOV Sreg, r/m16
+            const ModRm m = makeModRm(insn);
+            if (m.reg > 5U) {
+                fail(ExitReason::InvalidInstruction,
+                     "unsupported opcode 0x8E /" + std::to_string(m.reg) + " at 0x" + hex32(startEip));
+                return finish();
+            }
+            std::uint32_t value = 0;
+            if (readRm(m, kWidthWord, value)) {
+                setSegmentValue(m.reg, static_cast<std::uint16_t>(value & 0xFFFFU));
+            }
+            return finish();
+        }
+        case 0xC8: {  // ENTER imm16, imm8
+            const std::uint32_t allocSize = insn.imm & 0xFFFFU;
+            const std::uint32_t nesting = insn.sib & 0x1FU;
+            if (!pushValue(opWidth, state_.reg(5) & maskForWidth(opWidth))) {
+                return finish();
+            }
+            const std::uint32_t frameTemp = state_.esp;
+            if (nesting == 0U) {
+                if (opWidth == kWidthWord) {
+                    state_.setReg16(5, static_cast<std::uint16_t>(frameTemp));
+                } else {
+                    state_.ebp = frameTemp;
+                }
+            } else {
+                std::uint32_t savedEbp = state_.ebp & maskForWidth(opWidth);
+                for (std::uint32_t i = 1; i < nesting; ++i) {
+                    if (savedEbp < static_cast<std::uint32_t>(opWidth)) {
+                        fail(ExitReason::StackOverflow, "enter: frame chain underflow at 0x" + hex32(startEip));
+                        return finish();
+                    }
+                    savedEbp -= static_cast<std::uint32_t>(opWidth);
+                    std::uint32_t value = 0;
+                    if (!readMemoryValue(savedEbp, opWidth, value)) {
+                        return finish();
+                    }
+                    if (!pushValue(opWidth, value)) {
+                        return finish();
+                    }
+                }
+                if (!pushValue(opWidth, frameTemp & maskForWidth(opWidth))) {
+                    return finish();
+                }
+                if (opWidth == kWidthWord) {
+                    state_.setReg16(5, static_cast<std::uint16_t>(frameTemp));
+                } else {
+                    state_.ebp = frameTemp;
+                }
+            }
+            if (allocSize != 0U) {
+                if (state_.esp < allocSize) {
+                    fail(ExitReason::StackOverflow, "enter: stack allocation underflow at 0x" + hex32(startEip));
+                    return finish();
+                }
+                const std::uint32_t newEsp = state_.esp - allocSize;
+                if (!checkStack(newEsp, allocSize, "enter")) {
+                    return finish();
+                }
+                state_.esp = newEsp;
+            }
+            return finish();
+        }
+        case 0xA0: {  // MOV AL, moffs8
+            const std::uint32_t address = insn.imm + (fsPrefix ? state_.fsBase : 0U);
+            std::uint8_t value = 0;
+            if (read8(address, value)) {
+                state_.setReg8(0, value);
+            }
+            return finish();
+        }
+        case 0xA1: {  // MOV eAX/AX, moffs
+            const std::uint32_t address = insn.imm + (fsPrefix ? state_.fsBase : 0U);
+            std::uint32_t value = 0;
+            if (readMemoryValue(address, opWidth, value)) {
+                if (opWidth == kWidthWord) {
+                    state_.setReg16(0, static_cast<std::uint16_t>(value));
+                } else {
+                    state_.eax = value;
+                }
+            }
+            return finish();
+        }
+        case 0xA2: {  // MOV moffs8, AL
+            const std::uint32_t address = insn.imm + (fsPrefix ? state_.fsBase : 0U);
+            write8(address, state_.reg8(0));
+            return finish();
+        }
+        case 0xA3: {  // MOV moffs, eAX/AX
+            const std::uint32_t address = insn.imm + (fsPrefix ? state_.fsBase : 0U);
+            const std::uint32_t value = (opWidth == kWidthWord) ? state_.reg16(0) : state_.eax;
+            writeMemoryValue(address, opWidth, value);
+            return finish();
+        }
         case 0xF4:  // HLT
             return ExitReason::Halted;
         case 0xCC: {  // INT3
@@ -2114,7 +2671,10 @@ ExitReason X86Interpreter::executeDecoded(const DecodedInsn& insn,
                 fail(ExitReason::InvalidInstruction, "LEA with a register operand at 0x" + hex32(startEip));
                 return finish();
             }
-            writeRegField(m, opWidth, m.address & maskForWidth(opWidth));
+            // LEA computes the effective offset only; a segment override (FS:)
+            // does not contribute its base address.
+            const std::uint32_t offsetAddress = m.address - (fsPrefix ? state_.fsBase : 0U);
+            writeRegField(m, opWidth, offsetAddress & maskForWidth(opWidth));
             return finish();
         }
         case 0x8F: {  // POP r/m16/r32
@@ -2171,7 +2731,7 @@ ExitReason X86Interpreter::executeDecoded(const DecodedInsn& insn,
             } else {
                 count = state_.ecx & 0xFFU;
             }
-            if (m.reg != 4U && m.reg != 5U && m.reg != 7U) {
+            if (m.reg == 6U) {
                 fail(ExitReason::UnimplementedOpcode,
                      "unimplemented shift opcode 0x" + hex8(opcode) + " /" + std::to_string(m.reg));
                 return finish();

@@ -71,6 +71,23 @@ inline constexpr std::uint32_t kOrdinalRtlEqualString = 279;             // BOOL
 inline constexpr std::uint32_t kOrdinalRtlInitUnicodeString = 290;       // VOID NTAPI RtlInitUnicodeString(PUNICODE_STRING DestinationString, PCWSTR SourceString) @8
 inline constexpr std::uint32_t kOrdinalRtlUnicodeStringToAnsiString = 308;  // NTSTATUS NTAPI RtlUnicodeStringToAnsiString(PSTRING DestinationString, PUNICODE_STRING SourceString, BOOLEAN AllocateDestinationString) @12
 
+// Phase-12 xboxkrnl exports (cross-checked against the nxdk
+// xboxkrnl.exe.def @N stdcall byte counts / @ fastcall marker and the
+// xboxkrnl.h prototypes). These cover the runtime calls nxdk-style CRT and
+// homebrew startup code hit right after the TEB/SEH prologue.
+inline constexpr std::uint32_t kOrdinalKeBugCheck = 95;                     // VOID NTAPI KeBugCheck(ULONG BugCheckCode) @4
+inline constexpr std::uint32_t kOrdinalKeInitializeDpc = 107;               // VOID NTAPI KeInitializeDpc(KDPC*, PKDEFERRED_ROUTINE, PVOID) @12
+inline constexpr std::uint32_t kOrdinalKeInitializeTimerEx = 113;           // VOID NTAPI KeInitializeTimerEx(PKTIMER, TIMER_TYPE) @8
+inline constexpr std::uint32_t kOrdinalKeSetTimer = 149;                    // BOOLEAN NTAPI KeSetTimer(PKTIMER, LARGE_INTEGER, PKDPC) @16
+inline constexpr std::uint32_t kOrdinalObReferenceObjectByHandle = 246;     // NTSTATUS NTAPI ObReferenceObjectByHandle(HANDLE, POBJECT_TYPE, PVOID*) @12
+inline constexpr std::uint32_t kOrdinalObfDereferenceObject = 250;          // VOID FASTCALL ObfDereferenceObject(PVOID) (ECX arg, 0 stack bytes)
+inline constexpr std::uint32_t kOrdinalPsCreateSystemThreadEx = 255;        // NTSTATUS NTAPI PsCreateSystemThreadEx(10 args) @40
+inline constexpr std::uint32_t kOrdinalPsTerminateSystemThread = 258;       // VOID NTAPI PsTerminateSystemThread(NTSTATUS) @4
+inline constexpr std::uint32_t kOrdinalRtlAnsiStringToUnicodeString = 260;  // NTSTATUS NTAPI RtlAnsiStringToUnicodeString(PUNICODE_STRING, PSTRING, BOOLEAN) @12
+inline constexpr std::uint32_t kOrdinalRtlAppendStringToString = 261;       // NTSTATUS NTAPI RtlAppendStringToString(PSTRING Destination, PSTRING Source) @8
+inline constexpr std::uint32_t kOrdinalRtlFreeAnsiString = 286;             // VOID NTAPI RtlFreeAnsiString(PSTRING) @4
+inline constexpr std::uint32_t kOrdinalRtlSnprintf = 361;                   // INT CDECL RtlSnprintf(CHAR*, SIZE_T, CONST CHAR*, ...)
+
 // Hardcoded stock-Xbox KeQueryPerformanceFrequency value (733.33 MHz Pentium
 // III time base, 0x2BB5C755). Games commonly compare against this literal.
 inline constexpr std::uint64_t kXboxPerformanceFrequency = 733333333ULL;
@@ -185,10 +202,13 @@ private:
     bool writeU32(std::uint32_t address, std::uint32_t value);
     bool writeZeros(std::uint32_t address, std::uint32_t length);
     bool readCString(std::uint32_t address, std::size_t maxLength, std::string& out);
-    bool formatDbgPrint(const std::string& format,
-                        std::uint32_t esp,
-                        std::string& output,
-                        std::string& error);
+    bool formatPrintf(const std::string& format,
+                      std::uint32_t esp,
+                      std::size_t firstArgIndex,
+                      std::size_t maxOutput,
+                      const char* apiName,
+                      std::string& output,
+                      std::string& error);
     bool argAddress(std::uint32_t esp, std::size_t index, std::uint32_t& address) const;
 
     std::uint32_t allocateHeap(std::uint32_t bytes,
