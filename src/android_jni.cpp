@@ -134,7 +134,7 @@ Java_org_cairn_xbox_NativeBridge_nativeStatus(JNIEnv* env, jclass /* clazz */) {
     try {
         const std::string status =
             "Cairn native core " CAIRN_VERSION
-            " loaded; phase 5 live session, XID input, guest framebuffer, NV2A 2D MMIO, and video settings ready.";
+            " loaded; phase 6 live session, D:/T:/U: VFS, file I/O HLE, timers, XID input, guest framebuffer, NV2A 2D MMIO, and video settings ready.";
         return env->NewStringUTF(status.c_str());
     } catch (...) {
         return env->NewStringUTF("Cairn native core " CAIRN_VERSION " loaded");
@@ -360,7 +360,10 @@ Java_org_cairn_xbox_NativeBridge_nativeStartSessionFd(JNIEnv* env,
         const std::string name = jstringToStd(env, displayName);
         const std::uint64_t fallbackSize =
             fileSize > 0 ? static_cast<std::uint64_t>(fileSize) : 0ULL;
-        cairn::FdReader reader(static_cast<int>(fd), fallbackSize);
+        // The session takes ownership of the FdReader so guest D:\ file I/O
+        // can keep reading the mounted .xiso after this call returns (Java
+        // closes the ParcelFileDescriptor right away).
+        auto reader = std::make_unique<cairn::FdReader>(static_cast<int>(fd), fallbackSize);
 
         std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
         if (g_session && g_session->isRunning()) {
@@ -386,7 +389,7 @@ Java_org_cairn_xbox_NativeBridge_nativeStartSessionFd(JNIEnv* env,
         g_runProgress.eip.store(0);
         g_runProgress.eax.store(0);
 
-        if (!reader.isOpen()) {
+        if (!reader->isOpen()) {
             g_sessionLogText = "[SESSION] load_error: failed to duplicate or stat the file descriptor\n";
             std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
             g_lastExitReason = "load_error";
@@ -397,7 +400,7 @@ Java_org_cairn_xbox_NativeBridge_nativeStartSessionFd(JNIEnv* env,
         session->attachInput(&g_inputState);
         session->attachFramebuffer(&g_guestFramebuffer);
         std::string error;
-        if (!session->start(reader, name, &error)) {
+        if (!session->startOwned(std::move(reader), name, &error)) {
             g_sessionLogText = "[SESSION] load_error: " +
                                (error.empty() ? std::string("failed to load image") : error) + "\n";
             std::lock_guard<std::mutex> metaLock(g_runMetaMutex);

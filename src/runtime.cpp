@@ -112,12 +112,23 @@ RunResult runFromReader(const ByteReader& reader,
         result.heapBase = image.heapBase;
         result.heapLimit = image.heapLimit;
 
+        // Phase-6 VFS: mount D:\ from the .xiso image (T:\/U:\ are always
+        // present in memory). The reader stays alive for the whole run.
+        VirtualFileSystem vfs;
+        if (image.fromXiso) {
+            std::string vfsError;
+            (void)vfs.mountDiscImage(reader, &vfsError);
+        }
+        result.vfsMounted = vfs.discMounted();
+        result.vfsFileCount = static_cast<std::uint32_t>(vfs.discFileCount());
+
         CpuState cpu;
         cpu.eip = image.entryPoint;
         cpu.esp = image.initialEsp;
         cpu.eflags = 0x00000202U;  // reserved bit + IF; DF/CF/PF/ZF/SF/OF clear
 
         KernelHle hle(memory, cpu, image.heapBase, image.heapLimit, kMaxLogLines);
+        hle.attachVfs(&vfs);
         CpuLimits limits;
         limits.stackLow = image.stackBottom;
         limits.stackHigh = image.stackTop;
@@ -250,6 +261,8 @@ std::string toJson(const RunResult& result) {
     numberField("heapBase", result.heapBase);
     numberField("heapLimit", result.heapLimit);
     numberField("logsDropped", result.logsDropped);
+    boolField("vfsMounted", result.vfsMounted);
+    numberField("vfsFileCount", result.vfsFileCount);
     stringField("error", result.error);
 
     separator();
@@ -290,6 +303,10 @@ std::string toText(const RunResult& result) {
         line("Sections: " + std::to_string(result.sectionsLoaded));
         line("Kernel imports: " + std::to_string(result.kernelImports));
         line("Kernel calls: " + std::to_string(result.kernelCalls));
+        line(std::string("VFS: ") + (result.vfsMounted
+                                          ? "D:\\ mounted (" + std::to_string(result.vfsFileCount) +
+                                                " files), T:\\/U:\\ in-memory"
+                                          : std::string("T:\\/U:\\ in-memory (D:\\ not mounted)")));
     }
     if (!result.error.empty()) {
         line("Error: " + result.error);
@@ -313,6 +330,8 @@ struct RuntimeSession::Impl {
     Nv2a2D nv2a;
     LoadedImage image;
     CpuState cpu;
+    std::unique_ptr<ByteReader> ownedReader;  // declared before vfs so vfs is destroyed first
+    std::unique_ptr<VirtualFileSystem> vfs;
     std::unique_ptr<KernelHle> hle;
     std::unique_ptr<X86Interpreter> interpreter;
     RunProgress progress;
@@ -349,7 +368,9 @@ struct RuntimeSession::Impl {
     }
 };
 
-RuntimeSession::RuntimeSession() : impl_(std::make_unique<Impl>()) {}
+RuntimeSession::RuntimeSession() : impl_(std::make_unique<Impl>()) {
+    impl_->vfs = std::make_unique<VirtualFileSystem>();
+}
 
 RuntimeSession::~RuntimeSession() {
     if (impl_) {
@@ -361,6 +382,35 @@ RuntimeSession::~RuntimeSession() {
 bool RuntimeSession::start(const ByteReader& reader,
                            const std::string& displayName,
                            std::string* error) {
+    impl_->vfs.reset();
+    impl_->ownedReader.reset();
+    return startFromReader(reader, displayName, error);
+}
+
+bool RuntimeSession::startOwned(std::unique_ptr<ByteReader> reader,
+                                const std::string& displayName,
+                                std::string* error) {
+    if (!reader) {
+        if (error != nullptr) {
+            *error = "no reader supplied";
+        }
+        return false;
+    }
+    impl_->ownedReader = std::move(reader);
+    return startFromReader(*impl_->ownedReader, displayName, error);
+}
+
+VirtualFileSystem& RuntimeSession::vfs() {
+    return *impl_->vfs;
+}
+
+const VirtualFileSystem& RuntimeSession::vfs() const {
+    return *impl_->vfs;
+}
+
+bool RuntimeSession::startFromReader(const ByteReader& reader,
+                                     const std::string& displayName,
+                                     std::string* error) {
     std::lock_guard<std::mutex> lock(impl_->stepMutex);
     impl_->running.store(false);
     impl_->stopRequested.store(false);
@@ -373,6 +423,7 @@ bool RuntimeSession::start(const ByteReader& reader,
     impl_->loaded = false;
     impl_->hle.reset();
     impl_->interpreter.reset();
+    impl_->vfs = std::make_unique<VirtualFileSystem>();
     impl_->image = LoadedImage{};
     impl_->cpu = CpuState{};
     impl_->result = RunResult{};
@@ -412,6 +463,15 @@ bool RuntimeSession::start(const ByteReader& reader,
         impl_->result.heapLimit = image.heapLimit;
         impl_->result.exitReason = exitReasonToString(ExitReason::None);
 
+        // Phase-6 VFS: D:\ is mounted read-only from the .xiso image;
+        // T:\ and U:\ are always present in memory.
+        if (image.fromXiso) {
+            std::string vfsError;
+            (void)impl_->vfs->mountDiscImage(reader, &vfsError);
+        }
+        impl_->result.vfsMounted = impl_->vfs->discMounted();
+        impl_->result.vfsFileCount = static_cast<std::uint32_t>(impl_->vfs->discFileCount());
+
         impl_->cpu.eip = image.entryPoint;
         impl_->cpu.esp = image.initialEsp;
         impl_->cpu.eflags = 0x00000202U;
@@ -420,6 +480,7 @@ bool RuntimeSession::start(const ByteReader& reader,
                                                  image.heapLimit, kSessionMaxLogLines);
         impl_->hle->attachInput(impl_->input);
         impl_->hle->attachFramebuffer(impl_->framebuffer);
+        impl_->hle->attachVfs(impl_->vfs.get());
         CpuLimits limits;
         limits.stackLow = image.stackBottom;
         limits.stackHigh = image.stackTop;

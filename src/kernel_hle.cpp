@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <span>
 #include <string>
 #include <vector>
@@ -16,10 +18,147 @@ namespace cairn {
 namespace {
 
 constexpr std::uint32_t kStatusSuccess = 0x00000000U;
+constexpr std::uint32_t kStatusInfoLengthMismatch = 0xC0000004U;
+constexpr std::uint32_t kStatusAccessViolation = 0xC0000005U;
+constexpr std::uint32_t kStatusInvalidHandle = 0xC0000008U;
 constexpr std::uint32_t kStatusInvalidParameter = 0xC000000DU;
+constexpr std::uint32_t kStatusEndOfFile = 0xC0000011U;
 constexpr std::uint32_t kStatusNoMemory = 0xC0000017U;
+constexpr std::uint32_t kStatusAccessDenied = 0xC0000022U;
+constexpr std::uint32_t kStatusBufferTooSmall = 0xC0000023U;
+constexpr std::uint32_t kStatusObjectNameInvalid = 0xC0000033U;
+constexpr std::uint32_t kStatusObjectNameNotFound = 0xC0000034U;
+constexpr std::uint32_t kStatusObjectNameCollision = 0xC0000035U;
+constexpr std::uint32_t kStatusObjectPathNotFound = 0xC000003AU;
+constexpr std::uint32_t kStatusSharingViolation = 0xC0000043U;
+constexpr std::uint32_t kStatusDiskFull = 0xC000007FU;
+constexpr std::uint32_t kStatusFileIsADirectory = 0xC00000BAU;
+constexpr std::uint32_t kStatusNotSupported = 0xC00000BBU;
+constexpr std::uint32_t kStatusNotADirectory = 0xC0000103U;
+constexpr std::uint32_t kStatusBufferOverflow = 0x80000005U;
+constexpr std::uint32_t kStatusTimeout = 0x00000102U;
+constexpr std::uint32_t kStatusNotImplemented = 0xC0000002U;
+constexpr std::uint32_t kStatusUnsuccessful = 0xC0000001U;
 constexpr std::uint32_t kDefaultPoolAlignment = 16U;
 constexpr std::uint32_t kPageSize = 4096U;
+
+// CreateDisposition values (ntdll FILE_* constants, nxdk xboxkrnl.h).
+constexpr std::uint32_t kFileSupersede = 0U;
+constexpr std::uint32_t kFileOpen = 1U;
+constexpr std::uint32_t kFileCreate = 2U;
+constexpr std::uint32_t kFileOpenIf = 3U;
+constexpr std::uint32_t kFileOverwrite = 4U;
+constexpr std::uint32_t kFileOverwriteIf = 5U;
+
+// IoStatusBlock Information values.
+constexpr std::uint32_t kFileOpened = 1U;
+constexpr std::uint32_t kFileCreated = 2U;
+constexpr std::uint32_t kFileOverwritten = 3U;
+
+// CreateOptions (FILE_* flags from nxdk xboxkrnl.h).
+constexpr std::uint32_t kFileDirectoryFile = 0x00000001U;
+
+// DesiredAccess bits.
+constexpr std::uint32_t kAccessGenericAll = 0x10000000U;
+constexpr std::uint32_t kAccessGenericWrite = 0x40000000U;
+constexpr std::uint32_t kAccessWriteBits = 0x00000002U | 0x00000004U | 0x00000010U | 0x00000100U |
+                                           0x00010000U | 0x00040000U | 0x00080000U | kAccessGenericWrite |
+                                           kAccessGenericAll;
+
+// FILE_INFORMATION_CLASS values (nxdk xboxkrnl.h).
+constexpr std::uint32_t kFileBasicInformation = 4U;
+constexpr std::uint32_t kFileStandardInformation = 5U;
+constexpr std::uint32_t kFileInternalInformation = 6U;
+constexpr std::uint32_t kFileEaInformation = 7U;
+constexpr std::uint32_t kFileAccessInformation = 8U;
+constexpr std::uint32_t kFileNameInformation = 9U;
+constexpr std::uint32_t kFilePositionInformation = 14U;
+constexpr std::uint32_t kFileModeInformation = 16U;
+constexpr std::uint32_t kFileAlignmentInformation = 17U;
+constexpr std::uint32_t kFileEndOfFileInformation = 20U;
+constexpr std::uint32_t kFileNetworkOpenInformation = 33U;
+
+std::uint32_t ntStatusFromVfs(VfsStatus status) {
+    switch (status) {
+        case VfsStatus::Ok: return kStatusSuccess;
+        case VfsStatus::NotFound: return kStatusObjectNameNotFound;
+        case VfsStatus::AlreadyExists: return kStatusObjectNameCollision;
+        case VfsStatus::AccessDenied: return kStatusAccessDenied;
+        case VfsStatus::InvalidPath: return kStatusObjectNameInvalid;
+        case VfsStatus::IsDirectory: return kStatusFileIsADirectory;
+        case VfsStatus::NotDirectory: return kStatusNotADirectory;
+        case VfsStatus::TooLarge: return kStatusDiskFull;
+        case VfsStatus::NoMemory: return kStatusNoMemory;
+        case VfsStatus::TooManyHandles: return kStatusNoMemory;
+        case VfsStatus::InvalidHandle: return kStatusInvalidHandle;
+        case VfsStatus::NotSupported: return kStatusNotSupported;
+        case VfsStatus::IoError: return kStatusUnsuccessful;
+        default: return kStatusUnsuccessful;
+    }
+}
+
+std::string hex32(std::uint32_t value);
+
+const char* ntStatusName(std::uint32_t status) {
+    switch (status) {
+        case kStatusSuccess: return "STATUS_SUCCESS";
+        case kStatusTimeout: return "STATUS_TIMEOUT";
+        case kStatusUnsuccessful: return "STATUS_UNSUCCESSFUL";
+        case kStatusNotImplemented: return "STATUS_NOT_IMPLEMENTED";
+        case kStatusInfoLengthMismatch: return "STATUS_INFO_LENGTH_MISMATCH";
+        case kStatusAccessViolation: return "STATUS_ACCESS_VIOLATION";
+        case kStatusInvalidHandle: return "STATUS_INVALID_HANDLE";
+        case kStatusInvalidParameter: return "STATUS_INVALID_PARAMETER";
+        case kStatusEndOfFile: return "STATUS_END_OF_FILE";
+        case kStatusNoMemory: return "STATUS_NO_MEMORY";
+        case kStatusAccessDenied: return "STATUS_ACCESS_DENIED";
+        case kStatusBufferTooSmall: return "STATUS_BUFFER_TOO_SMALL";
+        case kStatusObjectNameInvalid: return "STATUS_OBJECT_NAME_INVALID";
+        case kStatusObjectNameNotFound: return "STATUS_OBJECT_NAME_NOT_FOUND";
+        case kStatusObjectNameCollision: return "STATUS_OBJECT_NAME_COLLISION";
+        case kStatusObjectPathNotFound: return "STATUS_OBJECT_PATH_NOT_FOUND";
+        case kStatusSharingViolation: return "STATUS_SHARING_VIOLATION";
+        case kStatusDiskFull: return "STATUS_DISK_FULL";
+        case kStatusFileIsADirectory: return "STATUS_FILE_IS_A_DIRECTORY";
+        case kStatusNotSupported: return "STATUS_NOT_SUPPORTED";
+        case kStatusNotADirectory: return "STATUS_NOT_A_DIRECTORY";
+        case kStatusBufferOverflow: return "STATUS_BUFFER_OVERFLOW";
+        default: return "NTSTATUS";
+    }
+}
+
+std::string ntStatusText(std::uint32_t status) {
+    const char* name = ntStatusName(status);
+    if (std::strcmp(name, "NTSTATUS") == 0) {
+        return hex32(status);
+    }
+    return name;
+}
+
+void storeU32LE(std::vector<std::byte>& out, std::size_t offset, std::uint32_t value) {
+    if (offset + 4 > out.size()) {
+        return;
+    }
+    out[offset] = static_cast<std::byte>(value & 0xFFU);
+    out[offset + 1] = static_cast<std::byte>((value >> 8) & 0xFFU);
+    out[offset + 2] = static_cast<std::byte>((value >> 16) & 0xFFU);
+    out[offset + 3] = static_cast<std::byte>((value >> 24) & 0xFFU);
+}
+
+void storeU64LE(std::vector<std::byte>& out, std::size_t offset, std::uint64_t value) {
+    storeU32LE(out, offset, static_cast<std::uint32_t>(value & 0xFFFFFFFFULL));
+    storeU32LE(out, offset + 4, static_cast<std::uint32_t>(value >> 32));
+}
+
+std::string printableAscii(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char raw : text) {
+        const unsigned char c = static_cast<unsigned char>(raw);
+        out.push_back((c >= 0x20 && c < 0x7F) ? raw : '?');
+    }
+    return out;
+}
 
 std::string hex32(std::uint32_t value) {
     char buffer[16] = {};
@@ -63,7 +202,118 @@ KernelHle::KernelHle(GuestMemory& memory,
       maxLogLines_(maxLogLines == 0 ? 1 : maxLogLines),
       heapBase_(heapBase),
       heapLimit_(heapLimit),
-      heapBump_(heapBase) {}
+      heapBump_(heapBase),
+      perfEpoch_(std::chrono::steady_clock::now()) {}
+
+void KernelHle::attachVfs(VirtualFileSystem* vfs) {
+    vfs_ = vfs;
+    if (vfs_ == nullptr) {
+        return;
+    }
+    if (vfs_->discMounted()) {
+        addLog("[VFS] mount D:\\ (.xiso read-only, " + std::to_string(vfs_->discFileCount()) + " files)");
+        addLog("[VFS] mount T:\\ and U:\\ (in-memory, 16 MiB per-file limit)");
+    } else if (!vfs_->discError().empty()) {
+        addLog("[VFS] mount D:\\ failed: " + vfs_->discError());
+        addLog("[VFS] mount T:\\ and U:\\ (in-memory, 16 MiB per-file limit)");
+    }
+    // A plain .xbe boot keeps T:\/U:\ available silently until a file call occurs.
+}
+
+bool KernelHle::eventState(std::uint32_t eventAddress) const noexcept {
+    auto it = events_.find(eventAddress);
+    return it != events_.end() && it->second;
+}
+
+std::uint64_t KernelHle::performanceCounterNow() {
+    // Host steady_clock scaled to the stock Xbox 733.33 MHz time base. The
+    // counter is kept strictly increasing so guest code that expects a
+    // monotonic QPC (std::chrono::steady_clock) never sees a repeated or
+    // backwards value, even for two calls inside the same host tick.
+    const auto elapsed = std::chrono::steady_clock::now() - perfEpoch_;
+    const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    std::uint64_t counter = 0;
+    if (nanos > 0) {
+        const std::uint64_t n = static_cast<std::uint64_t>(nanos);
+        const std::uint64_t whole = n / 1000000000ULL;
+        const std::uint64_t rem = n % 1000000000ULL;
+        counter = whole * kXboxPerformanceFrequency +
+                  (rem * kXboxPerformanceFrequency) / 1000000000ULL;
+    }
+    if (counter <= lastPerformanceCounter_) {
+        counter = lastPerformanceCounter_ + 1ULL;
+    }
+    lastPerformanceCounter_ = counter;
+    return counter;
+}
+
+void KernelHle::finishStdCall64(std::uint32_t esp,
+                                std::uint32_t returnAddress,
+                                std::uint32_t popBytes,
+                                std::uint64_t returnValue) {
+    cpu_.eax = static_cast<std::uint32_t>(returnValue & 0xFFFFFFFFULL);
+    cpu_.edx = static_cast<std::uint32_t>(returnValue >> 32);
+    cpu_.eip = returnAddress;
+    cpu_.esp = esp + 4U + popBytes;
+}
+
+bool KernelHle::writeIoStatusBlock(std::uint32_t ioStatusBlock,
+                                   std::uint32_t status,
+                                   std::uint32_t information) {
+    if (ioStatusBlock == 0) {
+        return true;  // optional pointer: nothing to write
+    }
+    return writeU32(ioStatusBlock, status) && writeU32(ioStatusBlock + 4U, information);
+}
+
+bool KernelHle::readGuestI64(std::uint32_t address, std::int64_t& out) {
+    std::uint32_t low = 0;
+    std::uint32_t high = 0;
+    if (!readU32(address, low) || !readU32(address + 4U, high)) {
+        return false;
+    }
+    out = static_cast<std::int64_t>((static_cast<std::uint64_t>(high) << 32) | low);
+    return true;
+}
+
+bool KernelHle::moveGuestMemory(std::uint32_t destination,
+                                std::uint32_t source,
+                                std::uint32_t length) {
+    if (length == 0) {
+        return true;
+    }
+    const std::uint64_t destEnd = static_cast<std::uint64_t>(destination) + length;
+    const std::uint64_t srcEnd = static_cast<std::uint64_t>(source) + length;
+    if (destEnd > memory_.size() || srcEnd > memory_.size()) {
+        return false;
+    }
+    constexpr std::uint32_t kChunk = 4096U;
+    std::array<std::byte, kChunk> buffer{};
+    const bool backwards = destination > source && destination < source + length;
+    if (!backwards) {
+        std::uint32_t copied = 0;
+        while (copied < length) {
+            const std::uint32_t chunk = std::min<std::uint32_t>(length - copied, kChunk);
+            if (!memory_.read(source + copied, std::span<std::byte>(buffer.data(), chunk)) ||
+                !memory_.write(destination + copied, std::span<const std::byte>(buffer.data(), chunk))) {
+                return false;
+            }
+            copied += chunk;
+        }
+        return true;
+    }
+    std::uint32_t remaining = length;
+    while (remaining > 0) {
+        const std::uint32_t chunk = std::min<std::uint32_t>(remaining, kChunk);
+        const std::uint32_t offset = remaining - chunk;
+        if (!memory_.read(source + offset, std::span<std::byte>(buffer.data(), chunk)) ||
+            !memory_.write(destination + offset, std::span<const std::byte>(buffer.data(), chunk))) {
+            return false;
+        }
+        remaining = offset;
+    }
+    return true;
+}
 
 bool KernelHle::isTrampolineAddress(std::uint32_t address, std::uint32_t& ordinal) noexcept {
     if (address < kTrampolineBase) {
@@ -88,8 +338,12 @@ bool KernelHle::isImplementedOrdinal(std::uint32_t ordinal) noexcept {
         case kOrdinalExAllocatePoolWithTag:
         case kOrdinalExFreePool:
         case kOrdinalHalReturnToFirmware:
+        case kOrdinalKeDelayExecutionThread:
         case kOrdinalKeInitializeEvent:
+        case kOrdinalKeQueryPerformanceCounter:
+        case kOrdinalKeQueryPerformanceFrequency:
         case kOrdinalKeQuerySystemTime:
+        case kOrdinalKeResetEvent:
         case kOrdinalKeSetEvent:
         case kOrdinalKeTickCount:
         case kOrdinalKeWaitForSingleObject:
@@ -97,8 +351,16 @@ bool KernelHle::isImplementedOrdinal(std::uint32_t ordinal) noexcept {
         case kOrdinalMmAllocateContiguousMemoryEx:
         case kOrdinalMmFreeContiguousMemory:
         case kOrdinalNtAllocateVirtualMemory:
+        case kOrdinalNtClose:
+        case kOrdinalNtCreateFile:
         case kOrdinalNtFreeVirtualMemory:
+        case kOrdinalNtOpenFile:
+        case kOrdinalNtQueryInformationFile:
+        case kOrdinalNtReadFile:
+        case kOrdinalNtWriteFile:
         case kOrdinalRtlInitAnsiString:
+        case kOrdinalRtlMoveMemory:
+        case kOrdinalRtlZeroMemory:
         case kOrdinalCairnXidRead:
         case kOrdinalCairnFramePresent:
         case kOrdinalCairnFramePattern:
@@ -569,6 +831,306 @@ bool KernelHle::freeHeap(std::uint32_t address) {
     return true;
 }
 
+std::uint32_t KernelHle::createFileCore(bool openOnly,
+                                        std::uint32_t fileHandlePtr,
+                                        std::uint32_t desiredAccess,
+                                        std::uint32_t objectAttributes,
+                                        std::uint32_t ioStatusBlock,
+                                        std::uint32_t shareAccess,
+                                        std::uint32_t createDisposition,
+                                        std::uint32_t createOptions,
+                                        DispatchResult& result) {
+    const char* api = openOnly ? "NtOpenFile" : "NtCreateFile";
+    (void)shareAccess;
+
+    auto fail = [&](std::uint32_t status, const std::string& path, const std::string& detail) {
+        addLog(std::string("[FILE] ") + api + "(\"" + printableAscii(path) + "\") -> " +
+               ntStatusText(status) + " (" + detail + ")");
+        if (fileHandlePtr != 0 && !writeU32(fileHandlePtr, 0)) {
+            result.exit = ExitReason::MemoryFault;
+            result.error = std::string(api) + ": FileHandle pointer out of bounds at " + hex32(fileHandlePtr);
+            return kStatusAccessViolation;
+        }
+        if (!writeIoStatusBlock(ioStatusBlock, status, 0)) {
+            result.exit = ExitReason::MemoryFault;
+            result.error = std::string(api) + ": IoStatusBlock out of bounds at " + hex32(ioStatusBlock);
+            return kStatusAccessViolation;
+        }
+        return status;
+    };
+
+    if (vfs_ == nullptr) {
+        return fail(kStatusNotSupported, "", "no VFS attached");
+    }
+    if (objectAttributes == 0) {
+        return fail(kStatusInvalidParameter, "", "ObjectAttributes is NULL");
+    }
+    std::uint32_t rootDirectory = 0;
+    std::uint32_t objectNamePtr = 0;
+    std::uint32_t attributes = 0;
+    if (!readU32(objectAttributes, rootDirectory) || !readU32(objectAttributes + 4U, objectNamePtr) ||
+        !readU32(objectAttributes + 8U, attributes)) {
+        result.exit = ExitReason::MemoryFault;
+        result.error = std::string(api) + ": ObjectAttributes out of bounds at " + hex32(objectAttributes);
+        return kStatusAccessViolation;
+    }
+    (void)rootDirectory;  // relative opens use a fully qualified drive path here
+    (void)attributes;
+    if (objectNamePtr == 0) {
+        return fail(kStatusInvalidParameter, "", "ObjectName is NULL");
+    }
+    std::uint16_t nameLength = 0;
+    std::uint16_t maximumLength = 0;
+    std::uint32_t nameBuffer = 0;
+    if (!readU16(objectNamePtr, nameLength) || !readU16(objectNamePtr + 2U, maximumLength) ||
+        !readU32(objectNamePtr + 4U, nameBuffer)) {
+        result.exit = ExitReason::MemoryFault;
+        result.error = std::string(api) + ": ANSI_STRING out of bounds at " + hex32(objectNamePtr);
+        return kStatusAccessViolation;
+    }
+    (void)maximumLength;
+    if (nameLength == 0 || nameLength > 520 || nameBuffer == 0) {
+        return fail(kStatusObjectNameInvalid, "", "empty or oversized ObjectName");
+    }
+    std::vector<std::byte> nameBytes(nameLength);
+    if (!memory_.read(nameBuffer, std::span<std::byte>(nameBytes.data(), nameBytes.size()))) {
+        result.exit = ExitReason::MemoryFault;
+        result.error = std::string(api) + ": ObjectName buffer out of bounds at " + hex32(nameBuffer);
+        return kStatusAccessViolation;
+    }
+    std::string rawPath;
+    rawPath.reserve(nameLength);
+    for (const std::byte byte : nameBytes) {
+        const char c = static_cast<char>(std::to_integer<std::uint8_t>(byte));
+        if (c == '\0') {
+            break;
+        }
+        rawPath.push_back(c);
+    }
+
+    const std::uint32_t disposition = openOnly ? kFileOpen : createDisposition;
+    if (disposition > kFileOverwriteIf) {
+        return fail(kStatusInvalidParameter, rawPath, "invalid CreateDisposition " + std::to_string(createDisposition));
+    }
+    if ((createOptions & kFileDirectoryFile) != 0) {
+        return fail(kStatusNotSupported, rawPath, "directory handles are not implemented yet");
+    }
+
+    VfsOpenOptions options;
+    options.read = true;
+    switch (disposition) {
+        case kFileSupersede:
+            options.create = true;
+            options.truncate = true;
+            options.write = true;
+            break;
+        case kFileOpen:
+            break;
+        case kFileCreate:
+            options.create = true;
+            options.createNew = true;
+            options.write = true;
+            break;
+        case kFileOpenIf:
+            options.create = true;
+            options.write = true;
+            break;
+        case kFileOverwrite:
+            options.truncate = true;
+            options.write = true;
+            break;
+        case kFileOverwriteIf:
+            options.create = true;
+            options.truncate = true;
+            options.write = true;
+            break;
+        default:
+            return fail(kStatusInvalidParameter, rawPath,
+                        "invalid CreateDisposition " + std::to_string(createDisposition));
+    }
+    if ((desiredAccess & kAccessWriteBits) != 0) {
+        options.write = true;
+    }
+
+    const VfsPath normalized = normalizeXboxPath(rawPath);
+    if (!normalized.valid) {
+        return fail(kStatusObjectNameInvalid, rawPath, "invalid path");
+    }
+    const VfsOpenResult opened = vfs_->open(rawPath, options);
+    if (opened.status != VfsStatus::Ok) {
+        return fail(ntStatusFromVfs(opened.status), rawPath,
+                    std::string("vfs ") + vfsStatusToString(opened.status));
+    }
+    if (fileHandlePtr == 0) {
+        (void)vfs_->close(opened.handle);
+        return fail(kStatusInvalidParameter, rawPath, "FileHandle is NULL");
+    }
+    if (!writeU32(fileHandlePtr, opened.handle)) {
+        (void)vfs_->close(opened.handle);
+        result.exit = ExitReason::MemoryFault;
+        result.error = std::string(api) + ": FileHandle pointer out of bounds at " + hex32(fileHandlePtr);
+        return kStatusAccessViolation;
+    }
+    const std::uint32_t information =
+        opened.created ? kFileCreated : (opened.truncated ? kFileOverwritten : kFileOpened);
+    if (!writeIoStatusBlock(ioStatusBlock, kStatusSuccess, information)) {
+        result.exit = ExitReason::MemoryFault;
+        result.error = std::string(api) + ": IoStatusBlock out of bounds at " + hex32(ioStatusBlock);
+        return kStatusAccessViolation;
+    }
+    addLog(std::string("[FILE] ") + api + "(\"" + printableAscii(rawPath) + "\", access=" +
+           hex32(desiredAccess) + (openOnly ? std::string() : ", disp=" + std::to_string(createDisposition)) +
+           ", opts=" + hex32(createOptions) + ") -> handle " + hex32(opened.handle) + " " +
+           ntStatusText(kStatusSuccess) + " (" +
+           (information == kFileCreated ? "FILE_CREATED" : (information == kFileOverwritten ? "FILE_OVERWRITTEN" : "FILE_OPENED")) +
+           ")");
+    return kStatusSuccess;
+}
+
+std::uint32_t KernelHle::queryInformationFileCore(std::uint32_t handle,
+                                                  std::uint32_t ioStatusBlock,
+                                                  std::uint32_t fileInformation,
+                                                  std::uint32_t length,
+                                                  std::uint32_t informationClass,
+                                                  DispatchResult& result) {
+    auto finish = [&](std::uint32_t status,
+                      const std::vector<std::byte>& data,
+                      const char* className) -> std::uint32_t {
+        std::uint32_t written = 0;
+        if ((status == kStatusSuccess || status == kStatusBufferOverflow) && !data.empty()) {
+            if (fileInformation == 0 ||
+                !memory_.write(fileInformation, std::span<const std::byte>(data.data(), data.size()))) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "NtQueryInformationFile: FileInformation out of bounds at " + hex32(fileInformation);
+                return kStatusAccessViolation;
+            }
+            written = static_cast<std::uint32_t>(data.size());
+        }
+        if (!writeIoStatusBlock(ioStatusBlock, status, written)) {
+            result.exit = ExitReason::MemoryFault;
+            result.error = "NtQueryInformationFile: IoStatusBlock out of bounds at " + hex32(ioStatusBlock);
+            return kStatusAccessViolation;
+        }
+        addLog("[FILE] NtQueryInformationFile(" + hex32(handle) + ", class=" +
+               std::to_string(informationClass) + " " + className + ", length=" + std::to_string(length) +
+               ") -> " + ntStatusText(status) + " info=" + std::to_string(written));
+        return status;
+    };
+
+    if (vfs_ == nullptr) {
+        return finish(kStatusNotSupported, {}, "NoVfs");
+    }
+    VfsFileInfo info;
+    if (!vfs_->isOpen(handle) || !vfs_->infoOfHandle(handle, info)) {
+        return finish(kStatusInvalidHandle, {}, "InvalidHandle");
+    }
+    std::uint64_t size = 0;
+    std::uint64_t position = 0;
+    (void)vfs_->sizeOf(handle, size);
+    (void)vfs_->positionOf(handle, position);
+    const std::uint32_t fileAttributes = info.readOnly ? 0x21U : 0x20U;  // READONLY|ARCHIVE or ARCHIVE
+    const std::uint64_t allocationSize = (size + kPageSize - 1ULL) & ~static_cast<std::uint64_t>(kPageSize - 1ULL);
+
+    std::vector<std::byte> data;
+    const char* className = "Unknown";
+    std::uint32_t overflowStatus = kStatusSuccess;
+    switch (informationClass) {
+        case kFileBasicInformation: {
+            className = "FileBasicInformation";
+            data.assign(40, std::byte{0});
+            for (std::size_t i = 0; i < 4; ++i) {
+                storeU64LE(data, i * 8U, systemTime_);
+            }
+            storeU32LE(data, 32, fileAttributes);
+            break;
+        }
+        case kFileStandardInformation: {
+            className = "FileStandardInformation";
+            data.assign(24, std::byte{0});
+            storeU64LE(data, 0, allocationSize);
+            storeU64LE(data, 8, size);
+            storeU32LE(data, 16, 1U);  // NumberOfLinks
+            // DeletePending (20) and Directory (21) stay zero.
+            break;
+        }
+        case kFileInternalInformation: {
+            className = "FileInternalInformation";
+            data.assign(8, std::byte{0});
+            storeU64LE(data, 0, static_cast<std::uint64_t>(handle));
+            break;
+        }
+        case kFileEaInformation: {
+            className = "FileEaInformation";
+            data.assign(4, std::byte{0});
+            break;
+        }
+        case kFileAccessInformation: {
+            className = "FileAccessInformation";
+            data.assign(4, std::byte{0});
+            storeU32LE(data, 0, 0x001F01FFU);  // FILE_ALL_ACCESS
+            break;
+        }
+        case kFileNameInformation: {
+            className = "FileNameInformation";
+            if (length < 4) {
+                return finish(kStatusInfoLengthMismatch, {}, className);
+            }
+            const std::string fullName = "\\??\\" + info.displayPath;
+            const std::size_t room = static_cast<std::size_t>(length) - 4U;
+            const std::size_t copyLength = std::min(room, fullName.size());
+            data.assign(4 + copyLength, std::byte{0});
+            storeU32LE(data, 0, static_cast<std::uint32_t>(fullName.size()));
+            if (copyLength > 0) {
+                std::memcpy(data.data() + 4, fullName.data(), copyLength);
+            }
+            if (copyLength < fullName.size()) {
+                overflowStatus = kStatusBufferOverflow;
+            }
+            return finish(overflowStatus, data, className);
+        }
+        case kFilePositionInformation: {
+            className = "FilePositionInformation";
+            data.assign(8, std::byte{0});
+            storeU64LE(data, 0, position);
+            break;
+        }
+        case kFileModeInformation: {
+            className = "FileModeInformation";
+            data.assign(4, std::byte{0});
+            break;
+        }
+        case kFileAlignmentInformation: {
+            className = "FileAlignmentInformation";
+            data.assign(4, std::byte{0});
+            break;
+        }
+        case kFileEndOfFileInformation: {
+            className = "FileEndOfFileInformation";
+            data.assign(8, std::byte{0});
+            storeU64LE(data, 0, size);
+            break;
+        }
+        case kFileNetworkOpenInformation: {
+            className = "FileNetworkOpenInformation";
+            data.assign(56, std::byte{0});
+            for (std::size_t i = 0; i < 4; ++i) {
+                storeU64LE(data, i * 8U, systemTime_);
+            }
+            storeU64LE(data, 32, allocationSize);
+            storeU64LE(data, 40, size);
+            storeU32LE(data, 48, fileAttributes);
+            break;
+        }
+        default:
+            return finish(kStatusNotSupported, {}, "UnsupportedClass");
+    }
+
+    if (data.size() > static_cast<std::size_t>(length)) {
+        return finish(kStatusInfoLengthMismatch, {}, className);
+    }
+    return finish(overflowStatus, data, className);
+}
+
 KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
     DispatchResult result;
     ++kernelCalls_;
@@ -894,6 +1456,356 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             }
             addLog("[HLE] RtlInitAnsiString(" + hex32(destination) + ", " + hex32(source) +
                    ") len=" + std::to_string(length));
+            finishStdCall(esp, returnAddress, 8, 0);
+            return result;
+        }
+        case kOrdinalKeDelayExecutionThread: {
+            // Cooperative, non-blocking delay stub: guest time advances by the
+            // requested interval (clamped to 10 s) so time-based loops make
+            // progress without stalling the single-threaded interpreter.
+            std::uint32_t waitMode = 0;
+            std::uint32_t alertable = 0;
+            std::uint32_t intervalPtr = 0;
+            if (!readArg(0, waitMode) || !readArg(1, alertable) || !readArg(2, intervalPtr)) {
+                return result;
+            }
+            std::int64_t interval = 0;
+            bool hasInterval = false;
+            if (intervalPtr != 0) {
+                if (!readGuestI64(intervalPtr, interval)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "KeDelayExecutionThread: Interval out of bounds at " + hex32(intervalPtr);
+                    return result;
+                }
+                hasInterval = true;
+            }
+            std::uint64_t delta100ns = 0;
+            if (hasInterval && interval != 0) {
+                if (interval < 0) {
+                    delta100ns = static_cast<std::uint64_t>(-(interval + 1)) + 1ULL;
+                } else if (static_cast<std::uint64_t>(interval) > systemTime_) {
+                    delta100ns = static_cast<std::uint64_t>(interval) - systemTime_;
+                }
+                constexpr std::uint64_t kMaxDelay100ns = 10ULL * 1000ULL * 1000ULL * 10ULL;  // 10 seconds
+                delta100ns = std::min(delta100ns, kMaxDelay100ns);
+            }
+            if (delta100ns > 0) {
+                systemTime_ += delta100ns;
+                tickCount_ += delta100ns / 10000ULL;
+                lastPerformanceCounter_ += (delta100ns * kXboxPerformanceFrequency) / 10000000ULL;
+            }
+            addLog("[HLE] KeDelayExecutionThread(mode=" + std::to_string(waitMode) +
+                   ", alertable=" + std::to_string(alertable) + ", interval=" +
+                   (hasInterval ? std::to_string(interval) : std::string("NULL")) +
+                   ") -> STATUS_SUCCESS (non-blocking stub, advanced " +
+                   std::to_string(delta100ns / 10000ULL) + " ms)");
+            finishStdCall(esp, returnAddress, 12, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalKeQueryPerformanceCounter: {
+            const std::uint64_t counter = performanceCounterNow();
+            addLog("[HLE] KeQueryPerformanceCounter() -> " + std::to_string(counter));
+            finishStdCall64(esp, returnAddress, 0, counter);
+            return result;
+        }
+        case kOrdinalKeQueryPerformanceFrequency: {
+            addLog("[HLE] KeQueryPerformanceFrequency() -> " + std::to_string(kXboxPerformanceFrequency));
+            finishStdCall64(esp, returnAddress, 0, kXboxPerformanceFrequency);
+            return result;
+        }
+        case kOrdinalKeResetEvent: {
+            std::uint32_t event = 0;
+            if (!readArg(0, event)) {
+                return result;
+            }
+            auto it = events_.find(event);
+            const bool previous = (it != events_.end()) ? it->second : false;
+            events_[event] = false;
+            addLog("[HLE] KeResetEvent(" + hex32(event) + ") -> " + (previous ? "1" : "0"));
+            finishStdCall(esp, returnAddress, 4, previous ? 1U : 0U);
+            return result;
+        }
+        case kOrdinalNtCreateFile: {
+            std::uint32_t fileHandlePtr = 0;
+            std::uint32_t desiredAccess = 0;
+            std::uint32_t objectAttributes = 0;
+            std::uint32_t ioStatusBlock = 0;
+            std::uint32_t allocationSize = 0;
+            std::uint32_t fileAttributes = 0;
+            std::uint32_t shareAccess = 0;
+            std::uint32_t createDisposition = 0;
+            std::uint32_t createOptions = 0;
+            if (!readArg(0, fileHandlePtr) || !readArg(1, desiredAccess) ||
+                !readArg(2, objectAttributes) || !readArg(3, ioStatusBlock) ||
+                !readArg(4, allocationSize) || !readArg(5, fileAttributes) ||
+                !readArg(6, shareAccess) || !readArg(7, createDisposition) ||
+                !readArg(8, createOptions)) {
+                return result;
+            }
+            (void)allocationSize;
+            (void)fileAttributes;
+            const std::uint32_t status = createFileCore(
+                false, fileHandlePtr, desiredAccess, objectAttributes, ioStatusBlock, shareAccess,
+                createDisposition, createOptions, result);
+            if (result.exit != ExitReason::None) {
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 36, status);
+            return result;
+        }
+        case kOrdinalNtOpenFile: {
+            std::uint32_t fileHandlePtr = 0;
+            std::uint32_t desiredAccess = 0;
+            std::uint32_t objectAttributes = 0;
+            std::uint32_t ioStatusBlock = 0;
+            std::uint32_t shareAccess = 0;
+            std::uint32_t openOptions = 0;
+            if (!readArg(0, fileHandlePtr) || !readArg(1, desiredAccess) ||
+                !readArg(2, objectAttributes) || !readArg(3, ioStatusBlock) ||
+                !readArg(4, shareAccess) || !readArg(5, openOptions)) {
+                return result;
+            }
+            const std::uint32_t status = createFileCore(
+                true, fileHandlePtr, desiredAccess, objectAttributes, ioStatusBlock, shareAccess,
+                kFileOpen, openOptions, result);
+            if (result.exit != ExitReason::None) {
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 24, status);
+            return result;
+        }
+        case kOrdinalNtReadFile: {
+            std::uint32_t handle = 0;
+            std::uint32_t event = 0;
+            std::uint32_t apcRoutine = 0;
+            std::uint32_t apcContext = 0;
+            std::uint32_t ioStatusBlock = 0;
+            std::uint32_t buffer = 0;
+            std::uint32_t length = 0;
+            std::uint32_t byteOffsetPtr = 0;
+            if (!readArg(0, handle) || !readArg(1, event) || !readArg(2, apcRoutine) ||
+                !readArg(3, apcContext) || !readArg(4, ioStatusBlock) || !readArg(5, buffer) ||
+                !readArg(6, length) || !readArg(7, byteOffsetPtr)) {
+                return result;
+            }
+            (void)event;
+            (void)apcRoutine;
+            (void)apcContext;
+            auto complete = [&](std::uint32_t status, std::uint32_t information) {
+                if (!writeIoStatusBlock(ioStatusBlock, status, information)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "NtReadFile: IoStatusBlock out of bounds at " + hex32(ioStatusBlock);
+                    return kStatusAccessViolation;
+                }
+                return status;
+            };
+            if (vfs_ == nullptr || !vfs_->isOpen(handle)) {
+                const std::uint32_t status = complete(kStatusInvalidHandle, 0);
+                addLog("[FILE] NtReadFile(" + hex32(handle) + ") -> " + ntStatusText(status));
+                finishStdCall(esp, returnAddress, 32, status);
+                return result;
+            }
+            std::uint64_t offset = 0;
+            if (byteOffsetPtr != 0) {
+                std::int64_t signedOffset = 0;
+                if (!readGuestI64(byteOffsetPtr, signedOffset)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "NtReadFile: ByteOffset out of bounds at " + hex32(byteOffsetPtr);
+                    return result;
+                }
+                if (signedOffset < 0) {
+                    const std::uint32_t status = complete(kStatusInvalidParameter, 0);
+                    addLog("[FILE] NtReadFile(" + hex32(handle) + ") -> " + ntStatusText(status) +
+                           " (negative ByteOffset)");
+                    finishStdCall(esp, returnAddress, 32, status);
+                    return result;
+                }
+                offset = static_cast<std::uint64_t>(signedOffset);
+            } else {
+                (void)vfs_->positionOf(handle, offset);
+            }
+            std::uint64_t fileSize = 0;
+            (void)vfs_->sizeOf(handle, fileSize);
+            const std::uint64_t remaining = offset < fileSize ? fileSize - offset : 0;
+            const std::size_t wanted =
+                static_cast<std::size_t>(std::min<std::uint64_t>(length, remaining));
+            std::vector<std::byte> data(wanted);
+            std::size_t got = 0;
+            if (wanted > 0) {
+                const VfsIoResult io =
+                    vfs_->read(handle, offset, std::span<std::byte>(data.data(), data.size()));
+                if (io.status != VfsStatus::Ok) {
+                    const std::uint32_t status = complete(ntStatusFromVfs(io.status), 0);
+                    addLog("[FILE] NtReadFile(" + hex32(handle) + ", length=" + std::to_string(length) +
+                           ") -> " + ntStatusText(status));
+                    finishStdCall(esp, returnAddress, 32, status);
+                    return result;
+                }
+                got = io.bytes;
+                if (got > 0 &&
+                    (buffer == 0 ||
+                     !memory_.write(buffer, std::span<const std::byte>(data.data(), got)))) {
+                    vfs_->seek(handle, offset);
+                    const std::uint32_t status = complete(kStatusAccessViolation, 0);
+                    addLog("[FILE] NtReadFile(" + hex32(handle) + ", buffer=" + hex32(buffer) +
+                           ") -> " + ntStatusText(status) + " (buffer out of bounds)");
+                    finishStdCall(esp, returnAddress, 32, status);
+                    return result;
+                }
+            }
+            std::uint32_t status = kStatusSuccess;
+            if (got == 0 && length > 0) {
+                status = complete(kStatusEndOfFile, 0);
+            } else {
+                status = complete(kStatusSuccess, static_cast<std::uint32_t>(got));
+            }
+            addLog("[FILE] NtReadFile(" + hex32(handle) + ", buffer=" + hex32(buffer) +
+                   ", length=" + std::to_string(length) + ", offset=" + std::to_string(offset) +
+                   ") -> " + std::to_string(got) + " bytes " + ntStatusText(status));
+            finishStdCall(esp, returnAddress, 32, status);
+            return result;
+        }
+        case kOrdinalNtWriteFile: {
+            std::uint32_t handle = 0;
+            std::uint32_t event = 0;
+            std::uint32_t apcRoutine = 0;
+            std::uint32_t apcContext = 0;
+            std::uint32_t ioStatusBlock = 0;
+            std::uint32_t buffer = 0;
+            std::uint32_t length = 0;
+            std::uint32_t byteOffsetPtr = 0;
+            if (!readArg(0, handle) || !readArg(1, event) || !readArg(2, apcRoutine) ||
+                !readArg(3, apcContext) || !readArg(4, ioStatusBlock) || !readArg(5, buffer) ||
+                !readArg(6, length) || !readArg(7, byteOffsetPtr)) {
+                return result;
+            }
+            (void)event;
+            (void)apcRoutine;
+            (void)apcContext;
+            auto complete = [&](std::uint32_t status, std::uint32_t information) {
+                if (!writeIoStatusBlock(ioStatusBlock, status, information)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "NtWriteFile: IoStatusBlock out of bounds at " + hex32(ioStatusBlock);
+                    return kStatusAccessViolation;
+                }
+                return status;
+            };
+            auto finishWrite = [&](std::uint32_t status, std::uint32_t written) {
+                addLog("[FILE] NtWriteFile(" + hex32(handle) + ", buffer=" + hex32(buffer) +
+                       ", length=" + std::to_string(length) + ") -> " + std::to_string(written) +
+                       " bytes " + ntStatusText(status));
+                finishStdCall(esp, returnAddress, 32, status);
+                return result;
+            };
+            if (vfs_ == nullptr || !vfs_->isOpen(handle)) {
+                const std::uint32_t status = complete(kStatusInvalidHandle, 0);
+                return finishWrite(status, 0);
+            }
+            if (!vfs_->isWritable(handle)) {
+                const std::uint32_t status = complete(kStatusAccessDenied, 0);
+                return finishWrite(status, 0);
+            }
+            std::uint64_t offset = 0;
+            if (byteOffsetPtr != 0) {
+                std::int64_t signedOffset = 0;
+                if (!readGuestI64(byteOffsetPtr, signedOffset)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "NtWriteFile: ByteOffset out of bounds at " + hex32(byteOffsetPtr);
+                    return result;
+                }
+                if (signedOffset < 0) {
+                    const std::uint32_t status = complete(kStatusInvalidParameter, 0);
+                    return finishWrite(status, 0);
+                }
+                offset = static_cast<std::uint64_t>(signedOffset);
+            } else {
+                (void)vfs_->positionOf(handle, offset);
+            }
+            if (length == 0) {
+                const std::uint32_t status = complete(kStatusSuccess, 0);
+                return finishWrite(status, 0);
+            }
+            if (offset > kVfsMaxMemoryFileSize ||
+                static_cast<std::uint64_t>(length) > kVfsMaxMemoryFileSize - offset) {
+                const std::uint32_t status = complete(kStatusDiskFull, 0);
+                return finishWrite(status, 0);
+            }
+            std::vector<std::byte> data(length);
+            if (buffer == 0 ||
+                !memory_.read(buffer, std::span<std::byte>(data.data(), data.size()))) {
+                const std::uint32_t status = complete(kStatusAccessViolation, 0);
+                return finishWrite(status, 0);
+            }
+            const VfsIoResult io =
+                vfs_->write(handle, offset, std::span<const std::byte>(data.data(), data.size()));
+            if (io.status != VfsStatus::Ok) {
+                const std::uint32_t status = complete(ntStatusFromVfs(io.status), 0);
+                return finishWrite(status, 0);
+            }
+            const std::uint32_t status = complete(kStatusSuccess, static_cast<std::uint32_t>(io.bytes));
+            return finishWrite(status, static_cast<std::uint32_t>(io.bytes));
+        }
+        case kOrdinalNtQueryInformationFile: {
+            std::uint32_t handle = 0;
+            std::uint32_t ioStatusBlock = 0;
+            std::uint32_t fileInformation = 0;
+            std::uint32_t length = 0;
+            std::uint32_t informationClass = 0;
+            if (!readArg(0, handle) || !readArg(1, ioStatusBlock) || !readArg(2, fileInformation) ||
+                !readArg(3, length) || !readArg(4, informationClass)) {
+                return result;
+            }
+            const std::uint32_t status = queryInformationFileCore(
+                handle, ioStatusBlock, fileInformation, length, informationClass, result);
+            if (result.exit != ExitReason::None) {
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 20, status);
+            return result;
+        }
+        case kOrdinalNtClose: {
+            std::uint32_t handle = 0;
+            if (!readArg(0, handle)) {
+                return result;
+            }
+            std::uint32_t status = kStatusInvalidHandle;
+            if (vfs_ != nullptr && vfs_->close(handle) == VfsStatus::Ok) {
+                status = kStatusSuccess;
+            }
+            addLog("[FILE] NtClose(" + hex32(handle) + ") -> " + ntStatusText(status));
+            finishStdCall(esp, returnAddress, 4, status);
+            return result;
+        }
+        case kOrdinalRtlMoveMemory: {
+            std::uint32_t destination = 0;
+            std::uint32_t source = 0;
+            std::uint32_t length = 0;
+            if (!readArg(0, destination) || !readArg(1, source) || !readArg(2, length)) {
+                return result;
+            }
+            if (!moveGuestMemory(destination, source, length)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlMoveMemory: guest range out of bounds (dst=" + hex32(destination) +
+                               ", src=" + hex32(source) + ", len=" + std::to_string(length) + ")";
+                return result;
+            }
+            addLog("[HLE] RtlMoveMemory(" + hex32(destination) + ", " + hex32(source) + ", " +
+                   std::to_string(length) + ")");
+            finishStdCall(esp, returnAddress, 12, 0);
+            return result;
+        }
+        case kOrdinalRtlZeroMemory: {
+            std::uint32_t destination = 0;
+            std::uint32_t length = 0;
+            if (!readArg(0, destination) || !readArg(1, length)) {
+                return result;
+            }
+            if (!writeZeros(destination, length)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlZeroMemory: guest range out of bounds at " + hex32(destination);
+                return result;
+            }
+            addLog("[HLE] RtlZeroMemory(" + hex32(destination) + ", " + std::to_string(length) + ")");
             finishStdCall(esp, returnAddress, 8, 0);
             return result;
         }

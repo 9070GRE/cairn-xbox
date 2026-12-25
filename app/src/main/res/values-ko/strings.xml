@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   게임 파일 추가"</string>
     <string name="supported_types">"XBE 실행 파일   •   XISO 디스크 이미지   •   ISO 디스크 덤프"</string>
     <string name="library_heading">"게임 라이브러리  ·  %1$d"</string>
-    <string name="native_status">"Cairn 네이티브 코어 %1$s 로드됨; 4단계 실시간 세션·XID 입력·게스트 프레임버퍼·비디오 설정 준비 완료."</string>
+    <string name="native_status">"Cairn 네이티브 코어 %1$s 로드됨; 6단계 실시간 세션·D:/T:/U: 가상 파일시스템·파일 I/O HLE·타이머·XID 입력·게스트 프레임버퍼·비디오 설정 준비 완료."</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"아직 게임이 없습니다"</string>

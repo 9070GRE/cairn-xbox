@@ -7,6 +7,7 @@ add_library(cairn_core STATIC
     src/reader.cpp
     src/xbe.cpp
     src/xiso.cpp
+    src/vfs.cpp
     src/inspect.cpp
     src/loader.cpp
     src/x86.cpp

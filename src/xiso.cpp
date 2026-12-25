@@ -267,4 +267,178 @@ bool parseXiso(const ByteReader& reader, XisoInfo& out, std::string& error) {
     return true;
 }
 
+namespace {
+
+constexpr std::size_t kMaxTreeDepth = 16;
+constexpr std::size_t kMaxTreeEntries = 65536;
+
+bool isValidTreeEntryName(std::string_view name) {
+    if (name.empty() || name.size() > kMaxNameLength) {
+        return false;
+    }
+    if (name == "." || name == "..") {
+        return false;
+    }
+    for (const char raw : name) {
+        const unsigned char c = static_cast<unsigned char>(raw);
+        if (c < 0x20 || c == 0x7F) {
+            return false;
+        }
+        switch (c) {
+            case '/':
+            case '\\':
+            case ':':
+            case '*':
+            case '?':
+            case '"':
+            case '<':
+            case '>':
+            case '|':
+                return false;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool parseXisoTree(const ByteReader& reader, XisoTree& out, std::string& error) {
+    out = XisoTree{};
+    if (!parseXiso(reader, out.info, error)) {
+        return false;
+    }
+    const std::uint64_t fileSize = reader.size();
+    const std::uint64_t partitionBase = out.info.partitionOffset;
+
+    struct DirectoryTask {
+        std::uint64_t tableOffset;
+        std::uint32_t tableSize;
+        std::string prefix;
+        std::size_t depth;
+    };
+    std::vector<DirectoryTask> directories;
+    const std::uint64_t rootTableOffset =
+        partitionBase + static_cast<std::uint64_t>(out.info.rootSector) * kXisoSectorSize;
+    directories.push_back(DirectoryTask{rootTableOffset, out.info.rootSize, std::string(), 0});
+
+    std::unordered_set<std::uint64_t> visitedTables;
+    std::size_t totalNodes = 0;
+    std::array<std::byte, kDirectoryEntryHeaderSize> entryHeader{};
+    std::array<std::byte, kMaxNameLength> nameBuffer{};
+
+    while (!directories.empty()) {
+        DirectoryTask directory = std::move(directories.back());
+        directories.pop_back();
+        if (directory.depth > kMaxTreeDepth) {
+            ++out.skippedEntries;
+            continue;
+        }
+        if (!visitedTables.insert(directory.tableOffset).second) {
+            ++out.skippedEntries;  // directory loop (A -> B -> A)
+            continue;
+        }
+        if (directory.tableOffset > fileSize ||
+            fileSize - directory.tableOffset < directory.tableSize) {
+            ++out.skippedEntries;
+            continue;
+        }
+
+        std::vector<std::uint32_t> nodes;
+        nodes.push_back(0);
+        std::unordered_set<std::uint32_t> visitedNodes;
+        while (!nodes.empty()) {
+            const std::uint32_t entryOffset = nodes.back();
+            nodes.pop_back();
+            if (!visitedNodes.insert(entryOffset).second) {
+                ++out.skippedEntries;
+                continue;
+            }
+            if (++totalNodes > kMaxTreeEntries) {
+                out.truncated = true;
+                return true;
+            }
+            if (static_cast<std::uint64_t>(entryOffset) + kDirectoryEntryHeaderSize >
+                directory.tableSize) {
+                ++out.skippedEntries;
+                continue;
+            }
+            if (!reader.readExact(directory.tableOffset + entryOffset,
+                                  std::span<std::byte>(entryHeader.data(), entryHeader.size()))) {
+                ++out.skippedEntries;
+                continue;
+            }
+            const std::uint16_t leftLink = loadU16(entryHeader.data() + 0x00);
+            const std::uint16_t rightLink = loadU16(entryHeader.data() + 0x02);
+            if (leftLink == kPaddingLink && rightLink == kPaddingLink) {
+                continue;  // 0xFF padding between entries
+            }
+            const std::uint32_t sector = loadU32(entryHeader.data() + 0x04);
+            const std::uint32_t size = loadU32(entryHeader.data() + 0x08);
+            const std::uint8_t attributes = std::to_integer<std::uint8_t>(entryHeader[0x0C]);
+            const std::uint8_t nameLength = std::to_integer<std::uint8_t>(entryHeader[0x0D]);
+            if (nameLength == 0) {
+                continue;
+            }
+            if (static_cast<std::uint64_t>(entryOffset) + kDirectoryEntryHeaderSize + nameLength >
+                directory.tableSize) {
+                ++out.skippedEntries;
+                continue;
+            }
+            if (!reader.readExact(directory.tableOffset + entryOffset + kDirectoryEntryHeaderSize,
+                                  std::span<std::byte>(nameBuffer.data(), nameLength))) {
+                ++out.skippedEntries;
+                continue;
+            }
+            std::string name;
+            name.reserve(nameLength);
+            for (std::size_t i = 0; i < nameLength; ++i) {
+                name.push_back(static_cast<char>(std::to_integer<std::uint8_t>(nameBuffer[i])));
+            }
+            if (isValidTreeEntryName(name)) {
+                const bool isDirectory = (attributes & kAttributeDirectory) != 0;
+                const std::string fullPath =
+                    directory.prefix.empty() ? name : directory.prefix + "/" + name;
+                if (isDirectory) {
+                    ++out.directoryCount;
+                    if (size >= kMinRootDirectorySize && size <= kMaxRootDirectorySize) {
+                        const std::uint64_t childTableOffset =
+                            partitionBase + static_cast<std::uint64_t>(sector) * kXisoSectorSize;
+                        directories.push_back(
+                            DirectoryTask{childTableOffset, size, fullPath, directory.depth + 1});
+                    } else if (size != 0) {
+                        ++out.skippedEntries;
+                    }
+                } else {
+                    const std::uint64_t dataOffset =
+                        partitionBase + static_cast<std::uint64_t>(sector) * kXisoSectorSize;
+                    if (dataOffset > fileSize || fileSize - dataOffset < size) {
+                        ++out.skippedEntries;
+                    } else {
+                        out.files.push_back(XisoFileEntry{fullPath, sector, size, dataOffset});
+                    }
+                }
+            } else {
+                ++out.skippedEntries;
+            }
+
+            auto pushChild = [&](std::uint16_t link) {
+                if (link == 0 || link == kPaddingLink) {
+                    return;
+                }
+                const std::uint64_t childOffset = static_cast<std::uint64_t>(link) * 4;
+                if (childOffset + kDirectoryEntryHeaderSize > directory.tableSize) {
+                    ++out.skippedEntries;
+                    return;
+                }
+                nodes.push_back(static_cast<std::uint32_t>(childOffset));
+            };
+            pushChild(rightLink);
+            pushChild(leftLink);
+        }
+    }
+    return true;
+}
+
 }  // namespace cairn

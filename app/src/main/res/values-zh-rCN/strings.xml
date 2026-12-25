@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   添加游戏文件"</string>
     <string name="supported_types">"XBE 可执行文件   •   XISO 光盘映像   •   ISO 光盘转储"</string>
     <string name="library_heading">"游戏库  ·  %1$d"</string>
-    <string name="native_status">"Cairn 原生核心 %1$s 已加载；第四阶段实时会话、XID 输入、来宾帧缓冲与视频设置已就绪。"</string>
+    <string name="native_status">"Cairn 原生核心 %1$s 已加载；第六阶段实时会话、D:/T:/U: 虚拟文件系统、文件 I/O HLE、定时器、XID 输入、来宾帧缓冲与视频设置已就绪。"</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"还没有游戏"</string>

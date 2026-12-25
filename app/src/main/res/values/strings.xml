@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   Add game file"</string>
     <string name="supported_types">"XBE executable   •   XISO disc image   •   ISO disc dump"</string>
     <string name="library_heading">"GAME LIBRARY  ·  %1$d"</string>
-    <string name="native_status">"Cairn native core %1$s loaded; phase 4 live session, XID input, guest framebuffer, and video settings ready."</string>
+    <string name="native_status">"Cairn native core %1$s loaded; phase 6 live session, D:/T:/U: VFS, file I/O HLE, timers, XID input, guest framebuffer, and video settings ready."</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"No games yet"</string>

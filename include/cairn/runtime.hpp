@@ -51,6 +51,8 @@ struct RunResult {
     std::uint32_t heapBase = 0;
     std::uint32_t heapLimit = 0;
     std::uint32_t logsDropped = 0;
+    bool vfsMounted = false;      // D:\ mounted from the .xiso image (phase 6)
+    std::uint32_t vfsFileCount = 0;
     std::string error;
     std::vector<std::string> logs;
 };
@@ -96,6 +98,19 @@ public:
     [[nodiscard]] bool startImage(const ByteReader& reader,
                                   const std::string& displayName,
                                   std::string* error = nullptr);
+    // Same as start(), but takes ownership of the reader so guest file I/O on
+    // D:\ can keep reading the mounted .xiso after start() returns (needed by
+    // the Android JNI bridge, whose FdReader wraps a descriptor that Java may
+    // close immediately). The session keeps the reader alive until it is
+    // restarted or destroyed.
+    [[nodiscard]] bool startOwned(std::unique_ptr<ByteReader> reader,
+                                  const std::string& displayName,
+                                  std::string* error = nullptr);
+
+    // Phase-6 virtual file system of the current session: D:\ (.xiso, read-only)
+    // plus the in-memory T:\ and U:\ stores.
+    [[nodiscard]] VirtualFileSystem& vfs();
+    [[nodiscard]] const VirtualFileSystem& vfs() const;
 
     // Wires live XID input reads and guest framebuffer output to the session.
     // attachFramebuffer() also connects the NV2A 2D output: syncFramebuffer()
@@ -131,6 +146,10 @@ public:
     [[nodiscard]] std::vector<std::string> drainNewLogs();
 
 private:
+    [[nodiscard]] bool startFromReader(const ByteReader& reader,
+                                       const std::string& displayName,
+                                       std::string* error);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

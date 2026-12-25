@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   ゲームファイルを追加"</string>
     <string name="supported_types">"XBE 実行ファイル   •   XISO ディスクイメージ   •   ISO ディスクダンプ"</string>
     <string name="library_heading">"ゲームライブラリ  ·  %1$d"</string>
-    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。フェーズ 4 のリアルタイムセッション・XID 入力・ゲストフレームバッファ・ビデオ設定の準備ができました。"</string>
+    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。フェーズ 6 のリアルタイムセッション・D:/T:/U: 仮想ファイルシステム・ファイル I/O HLE・タイマー・XID 入力・ゲストフレームバッファ・ビデオ設定の準備ができました。"</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"ゲームはまだありません"</string>

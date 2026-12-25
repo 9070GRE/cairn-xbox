@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <span>
 #include <string>
 #include <thread>
@@ -19,6 +20,7 @@
 #include "cairn/nv2a.hpp"
 #include "cairn/reader.hpp"
 #include "cairn/runtime.hpp"
+#include "cairn/vfs.hpp"
 #include "cairn/xbe.hpp"
 #include "cairn/xiso.hpp"
 #include "cairn/x86.hpp"
@@ -3270,6 +3272,1561 @@ void testStatusFrameVideoSummary() {
 
 }  // namespace
 
+// --- Phase-6 VFS / file I/O / timer helpers and tests ----------------------
+
+struct XisoTreeSpec {
+    std::string path;  // '/' separated relative path, e.g. "data/hello.txt"
+    std::vector<std::byte> data;
+};
+
+std::string lowerString(std::string value) {
+    for (char& c : value) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return value;
+}
+
+std::vector<std::byte> buildTreeXisoImage(const std::vector<XisoTreeSpec>& specs) {
+    constexpr std::uint32_t kFirstTableSector = 40;
+    std::vector<std::string> dirs;
+    dirs.push_back("");  // root
+    auto addDirPath = [&dirs](const std::string& path) {
+        std::size_t pos = 0;
+        while (true) {
+            const std::size_t slash = path.find('/', pos);
+            const std::string prefix = slash == std::string::npos ? path : path.substr(0, slash);
+            if (!prefix.empty() && std::find(dirs.begin(), dirs.end(), prefix) == dirs.end()) {
+                dirs.push_back(prefix);
+            }
+            if (slash == std::string::npos) {
+                break;
+            }
+            pos = slash + 1;
+        }
+    };
+    for (const XisoTreeSpec& spec : specs) {
+        const std::size_t slash = spec.path.find_last_of('/');
+        if (slash != std::string::npos) {
+            addDirPath(spec.path.substr(0, slash));
+        }
+    }
+
+    std::vector<std::uint32_t> fileSector(specs.size(), 0);
+    std::uint32_t nextSector = kFirstTableSector + static_cast<std::uint32_t>(dirs.size());
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        fileSector[i] = nextSector;
+        const std::uint32_t size = static_cast<std::uint32_t>(specs[i].data.size());
+        nextSector += std::max<std::uint32_t>(1U, (size + kXisoSectorSize - 1U) / kXisoSectorSize);
+    }
+    std::vector<std::byte> image(static_cast<std::size_t>(nextSector) * kXisoSectorSize, std::byte{0});
+
+    const char magic[] = "MICROSOFT*XBOX*MEDIA";
+    std::memcpy(image.data() + kXisoDescriptorOffset, magic, 20);
+    std::memcpy(image.data() + kXisoDescriptorOffset + 0x7EC, magic, 20);
+    writeU32(image, kXisoDescriptorOffset + 0x14, kFirstTableSector);  // root table sector
+    writeU32(image, kXisoDescriptorOffset + 0x18, kXisoSectorSize);    // root table size
+
+    struct TreeEntry {
+        std::string name;
+        bool isDir = false;
+        std::uint32_t sector = 0;
+        std::uint32_t size = 0;
+    };
+    for (std::size_t d = 0; d < dirs.size(); ++d) {
+        std::vector<TreeEntry> entries;
+        for (std::size_t i = 0; i < specs.size(); ++i) {
+            const std::string& p = specs[i].path;
+            const std::size_t slash = p.find_last_of('/');
+            const std::string parent = slash == std::string::npos ? "" : p.substr(0, slash);
+            const std::string name = slash == std::string::npos ? p : p.substr(slash + 1);
+            if (parent == dirs[d]) {
+                entries.push_back(TreeEntry{name, false, fileSector[i],
+                                            static_cast<std::uint32_t>(specs[i].data.size())});
+            }
+        }
+        for (std::size_t o = 1; o < dirs.size(); ++o) {
+            const std::size_t slash = dirs[o].find_last_of('/');
+            const std::string parent = slash == std::string::npos ? "" : dirs[o].substr(0, slash);
+            const std::string name = slash == std::string::npos ? dirs[o] : dirs[o].substr(slash + 1);
+            if (parent == dirs[d]) {
+                entries.push_back(TreeEntry{name, true, kFirstTableSector + static_cast<std::uint32_t>(o),
+                                            kXisoSectorSize});
+            }
+        }
+        std::sort(entries.begin(), entries.end(), [](const TreeEntry& a, const TreeEntry& b) {
+            return lowerString(a.name) < lowerString(b.name);
+        });
+        const std::size_t tableOffset = static_cast<std::size_t>(kFirstTableSector + d) * kXisoSectorSize;
+        std::size_t tableUsed = 0;
+        // Balanced binary-search-tree directory writer (node offsets are relative
+        // to the table start; links are stored in 4-byte units).
+        struct Writer {
+            std::vector<std::byte>& image;
+            std::size_t tableOffset;
+            std::size_t& tableUsed;
+            const std::vector<TreeEntry>& entries;
+            std::uint32_t write(std::size_t lo, std::size_t hi) {
+                if (lo >= hi) {
+                    return 0;
+                }
+                const std::size_t mid = lo + (hi - lo) / 2;
+                const std::uint32_t offset = static_cast<std::uint32_t>(tableUsed);
+                tableUsed += 14 + entries[mid].name.size();
+                tableUsed = (tableUsed + 3U) & ~static_cast<std::size_t>(3U);
+                const std::uint32_t leftOffset = write(lo, mid);
+                const std::uint32_t rightOffset = write(mid + 1, hi);
+                writeU16(image, tableOffset + offset + 0, static_cast<std::uint16_t>(leftOffset / 4));
+                writeU16(image, tableOffset + offset + 2, static_cast<std::uint16_t>(rightOffset / 4));
+                writeU32(image, tableOffset + offset + 4, entries[mid].sector);
+                writeU32(image, tableOffset + offset + 8, entries[mid].size);
+                image[tableOffset + offset + 12] = static_cast<std::byte>(entries[mid].isDir ? 0x10 : 0x20);
+                image[tableOffset + offset + 13] = static_cast<std::byte>(entries[mid].name.size());
+                std::memcpy(image.data() + tableOffset + offset + 14, entries[mid].name.data(),
+                            entries[mid].name.size());
+                return offset;
+            }
+        } writer{image, tableOffset, tableUsed, entries};
+        writer.write(0, entries.size());
+    }
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        if (!specs[i].data.empty()) {
+            std::memcpy(image.data() + static_cast<std::size_t>(fileSector[i]) * kXisoSectorSize,
+                        specs[i].data.data(), specs[i].data.size());
+        }
+    }
+    return image;
+}
+
+class Rel32Asm {
+public:
+    enum Reg : std::uint8_t { EAX = 0, ECX = 1, EDX = 2, EBX = 3, ESI = 6, EDI = 7 };
+    std::vector<std::byte> bytes;
+    std::map<std::string, std::size_t> labels;
+
+    std::size_t pos() const { return bytes.size(); }
+    void label(const std::string& name) { labels[name] = bytes.size(); }
+    void emit8(std::uint32_t v) { bytes.push_back(static_cast<std::byte>(v & 0xFFU)); }
+    void emit16(std::uint32_t v) {
+        emit8(v);
+        emit8(v >> 8);
+    }
+    void emit32(std::uint32_t v) {
+        emit16(v);
+        emit16(v >> 16);
+    }
+    void emit(std::initializer_list<int> list) {
+        for (const int v : list) {
+            emit8(static_cast<std::uint32_t>(v));
+        }
+    }
+    void movRegImm(std::uint8_t opcode, std::uint32_t value) {
+        emit8(opcode);
+        emit32(value);
+    }
+    void movMem32(std::uint32_t addr, std::uint32_t value) {
+        emit({0xC7, 0x05});
+        emit32(addr);
+        emit32(value);
+    }
+    void movMem16(std::uint32_t addr, std::uint16_t value) {
+        emit({0x66, 0xC7, 0x05});
+        emit32(addr);
+        emit16(value);
+    }
+    void movMem8(std::uint32_t addr, std::uint8_t value) {
+        emit({0xC6, 0x05});
+        emit32(addr);
+        emit8(value);
+    }
+    void movRegMem(std::uint8_t reg, std::uint32_t addr) {
+        emit8(0x8B);
+        emit8(0x05U | ((reg & 7U) << 3));
+        emit32(addr);
+    }
+    void movMemReg(std::uint8_t reg, std::uint32_t addr) {
+        emit8(0x89);
+        emit8(0x05U | ((reg & 7U) << 3));
+        emit32(addr);
+    }
+    void pushImm(std::uint32_t value) {
+        emit8(0x68);
+        emit32(value);
+    }
+    void pushReg(std::uint8_t opcode) { emit8(opcode); }  // 0x50..0x57
+    void pushMem(std::uint32_t addr) {
+        emit({0xFF, 0x35});
+        emit32(addr);
+    }
+    void callThunk(std::uint32_t slot) {
+        emit({0xFF, 0x15});
+        emit32(slot);
+    }
+    void addEsp(std::uint32_t count) {
+        if (count == 0) {
+            return;
+        }
+        emit({0x81, 0xC4});
+        emit32(count);
+    }
+    void cmpEaxImm32(std::uint32_t value) {
+        emit8(0x3D);
+        emit32(value);
+    }
+    void cmpEaxImm8(std::uint8_t value) {
+        emit({0x83, 0xF8});
+        emit8(value);
+    }
+    void cmpMem32Imm32(std::uint32_t addr, std::uint32_t value) {
+        emit({0x81, 0x3D});
+        emit32(addr);
+        emit32(value);
+    }
+    void testEax() { emit({0x85, 0xC0}); }
+    void jcc32(std::uint8_t condition, const std::string& target) {
+        emit8(0x0F);
+        emit8(0x80U | condition);
+        fixups_.push_back({bytes.size(), target});
+        emit32(0);
+    }
+    void jne(const std::string& target) { jcc32(0x5, target); }
+    void jz(const std::string& target) { jcc32(0x4, target); }
+    void jbe(const std::string& target) { jcc32(0x6, target); }
+    void link() {
+        for (const Fixup& fixup : fixups_) {
+            const auto target = static_cast<std::int32_t>(labels[fixup.label]);
+            const auto rel = static_cast<std::int32_t>(target - static_cast<std::int32_t>(fixup.pos + 4));
+            writeU32(bytes, fixup.pos, static_cast<std::uint32_t>(rel));
+        }
+    }
+
+private:
+    struct Fixup {
+        std::size_t pos;
+        std::string label;
+    };
+    std::vector<Fixup> fixups_;
+};
+
+// Guest data layout for the phase-6 VFS demo program (.data section 0x13000).
+constexpr std::uint32_t kVfsStrBanner = 0x132C0U;
+constexpr std::uint32_t kVfsStrPathD = 0x13040U;
+constexpr std::uint32_t kVfsStrPathU = 0x13080U;
+constexpr std::uint32_t kVfsStrPayload = 0x130C0U;
+constexpr std::uint32_t kVfsStrFmtRead = 0x13100U;
+constexpr std::uint32_t kVfsStrFmtSize = 0x13140U;
+constexpr std::uint32_t kVfsStrFmtQpf = 0x13180U;
+constexpr std::uint32_t kVfsStrFmtSlice = 0x131C0U;
+constexpr std::uint32_t kVfsStrFmtReadback = 0x13200U;
+constexpr std::uint32_t kVfsStrFmtFail = 0x13240U;
+constexpr std::uint32_t kVfsStrFmtOk = 0x13280U;
+constexpr std::uint32_t kVfsStrFmtEvent = 0x13300U;
+constexpr std::uint32_t kVfsStrFmtCopy = 0x13340U;
+
+constexpr std::uint32_t kVfsAnsiD = 0x13400U;
+constexpr std::uint32_t kVfsAnsiU = 0x13410U;
+constexpr std::uint32_t kVfsOaD = 0x13420U;
+constexpr std::uint32_t kVfsOaU = 0x13430U;
+constexpr std::uint32_t kVfsIosb = 0x13440U;
+constexpr std::uint32_t kVfsHandle = 0x13450U;
+constexpr std::uint32_t kVfsStdInfo = 0x13460U;
+constexpr std::uint32_t kVfsReadBuf = 0x13480U;
+constexpr std::uint32_t kVfsReadbackBuf = 0x134C0U;
+constexpr std::uint32_t kVfsInterval = 0x13500U;
+constexpr std::uint32_t kVfsEvent = 0x13510U;
+constexpr std::uint32_t kVfsSysTime = 0x13520U;
+constexpr std::uint32_t kVfsSliceOffset = 0x13530U;
+
+std::vector<std::byte> buildVfsDemoProgram(std::uint32_t helloSize, std::uint32_t payloadSize) {
+    // Kernel thunk slot order (addresses 0x12000 + index*4).
+    enum Slot {
+        S_DbgPrint = 0,
+        S_HalReturn,
+        S_NtCreateFile,
+        S_NtReadFile,
+        S_NtWriteFile,
+        S_NtQueryInformationFile,
+        S_NtClose,
+        S_KeQueryPerformanceCounter,
+        S_KeQueryPerformanceFrequency,
+        S_KeQuerySystemTime,
+        S_KeInitializeEvent,
+        S_KeSetEvent,
+        S_KeResetEvent,
+        S_KeDelayExecutionThread,
+        S_RtlMoveMemory,
+        S_RtlZeroMemory,
+    };
+    const auto slot = [](int index) { return 0x12000U + static_cast<std::uint32_t>(index) * 4U; };
+    Rel32Asm a;
+    auto call = [&](int index) { a.callThunk(slot(index)); };
+    // HLE calls return in EAX only (flags are untouched), so guest code must
+    // test EAX explicitly before branching on the NTSTATUS.
+    auto expectOk = [&a]() {
+        a.testEax();
+        a.jne("fail");
+    };
+    auto callDbg = [&](std::uint32_t fmt, std::initializer_list<std::uint32_t> args) {
+        std::vector<std::uint32_t> list(args);
+        for (auto it = list.rbegin(); it != list.rend(); ++it) {
+            a.pushImm(*it);
+        }
+        a.pushImm(fmt);
+        call(S_DbgPrint);
+        a.addEsp(4U + 4U * static_cast<std::uint32_t>(list.size()));
+    };
+    auto setupObject = [&](std::uint32_t ansiVa, std::uint32_t oaVa, std::uint32_t pathVa, std::uint32_t length) {
+        a.movMem16(ansiVa + 0U, static_cast<std::uint16_t>(length));
+        a.movMem16(ansiVa + 2U, static_cast<std::uint16_t>(length + 1U));
+        a.movMem32(ansiVa + 4U, pathVa);
+        a.movMem32(oaVa + 0U, 0U);
+        a.movMem32(oaVa + 4U, ansiVa);
+        a.movMem32(oaVa + 8U, 0x40U);  // OBJ_CASE_INSENSITIVE
+    };
+    auto ntCreateFile = [&](std::uint32_t oaVa, std::uint32_t access, std::uint32_t disposition) {
+        a.pushImm(0x60U);       // FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT
+        a.pushImm(disposition);
+        a.pushImm(1U);          // ShareAccess = FILE_SHARE_READ
+        a.pushImm(0x80U);       // FileAttributes = FILE_ATTRIBUTE_NORMAL
+        a.pushImm(0U);          // AllocationSize = NULL
+        a.pushImm(kVfsIosb);
+        a.pushImm(oaVa);
+        a.pushImm(access);
+        a.pushImm(kVfsHandle);
+        call(S_NtCreateFile);
+        expectOk();
+    };
+
+    callDbg(kVfsStrBanner, {});
+
+    // ---- D:\data\hello.txt: open, query size, read, slice, close ----
+    setupObject(kVfsAnsiD, kVfsOaD, kVfsStrPathD, 18U);
+    ntCreateFile(kVfsOaD, 0x80000000U, 1U);  // GENERIC_READ, FILE_OPEN
+    a.pushImm(5U);  // FileStandardInformation
+    a.pushImm(24U);
+    a.pushImm(kVfsStdInfo);
+    a.pushImm(kVfsIosb);
+    a.pushMem(kVfsHandle);
+    call(S_NtQueryInformationFile);
+    expectOk();
+    a.cmpMem32Imm32(kVfsStdInfo + 8U, helloSize);
+    a.jne("fail");
+    a.pushMem(kVfsStdInfo + 8U);
+    a.pushImm(kVfsStrFmtSize);
+    call(S_DbgPrint);
+    a.addEsp(12U);
+
+    a.pushImm(0U);
+    a.pushImm(64U);
+    a.pushImm(kVfsReadBuf);
+    a.pushImm(kVfsIosb);
+    a.pushImm(0U);
+    a.pushImm(0U);
+    a.pushImm(0U);
+    a.pushMem(kVfsHandle);
+    call(S_NtReadFile);
+    expectOk();
+    a.cmpMem32Imm32(kVfsIosb + 4U, helloSize);
+    a.jne("fail");
+    callDbg(kVfsStrFmtRead, {kVfsReadBuf});
+
+    // Explicit ByteOffset read: 5 bytes from offset 7.
+    a.movMem32(kVfsSliceOffset, 7U);
+    a.movMem32(kVfsSliceOffset + 4U, 0U);
+    a.pushImm(kVfsSliceOffset);
+    a.pushImm(5U);
+    a.pushImm(kVfsReadBuf);
+    a.pushImm(kVfsIosb);
+    a.pushImm(0U);
+    a.pushImm(0U);
+    a.pushImm(0U);
+    a.pushMem(kVfsHandle);
+    call(S_NtReadFile);
+    expectOk();
+    a.cmpMem32Imm32(kVfsIosb + 4U, 5U);
+    a.jne("fail");
+    a.movMem8(kVfsReadBuf + 5U, 0U);
+    callDbg(kVfsStrFmtSlice, {kVfsReadBuf});
+
+    a.pushMem(kVfsHandle);
+    call(S_NtClose);
+    expectOk();
+
+    // ---- U:\save.bin: create, write, reopen, read back ----
+    setupObject(kVfsAnsiU, kVfsOaU, kVfsStrPathU, 11U);
+    ntCreateFile(kVfsOaU, 0xC0000000U, 5U);  // GENERIC_READ|WRITE, FILE_OVERWRITE_IF
+    a.pushImm(0U);
+    a.pushImm(payloadSize);
+    a.pushImm(kVfsStrPayload);
+    a.pushImm(kVfsIosb);
+    a.pushImm(0U);
+    a.pushImm(0U);
+    a.pushImm(0U);
+    a.pushMem(kVfsHandle);
+    call(S_NtWriteFile);
+    expectOk();
+    a.cmpMem32Imm32(kVfsIosb + 4U, payloadSize);
+    a.jne("fail");
+    a.pushMem(kVfsHandle);
+    call(S_NtClose);
+    expectOk();
+
+    ntCreateFile(kVfsOaU, 0x80000000U, 1U);  // reopen read-only
+    a.pushImm(0U);
+    a.pushImm(32U);
+    a.pushImm(kVfsReadbackBuf);
+    a.pushImm(kVfsIosb);
+    a.pushImm(0U);
+    a.pushImm(0U);
+    a.pushImm(0U);
+    a.pushMem(kVfsHandle);
+    call(S_NtReadFile);
+    expectOk();
+    a.cmpMem32Imm32(kVfsIosb + 4U, payloadSize);
+    a.jne("fail");
+    a.movMem8(kVfsReadbackBuf + payloadSize, 0U);
+    callDbg(kVfsStrFmtReadback, {kVfsReadbackBuf});
+    // RtlMoveMemory copy of the read-back bytes.
+    a.pushImm(payloadSize);
+    a.pushImm(kVfsReadbackBuf);
+    a.pushImm(kVfsReadbackBuf + 32U);
+    call(S_RtlMoveMemory);
+    a.movMem8(kVfsReadbackBuf + 32U + payloadSize, 0U);
+    callDbg(kVfsStrFmtCopy, {kVfsReadbackBuf + 32U});
+    a.pushMem(kVfsHandle);
+    call(S_NtClose);
+    expectOk();
+
+    // ---- timers, events, delay ----
+    call(S_KeQueryPerformanceFrequency);
+    a.cmpEaxImm32(733333333U);
+    a.jne("fail");
+    a.emit({0x85, 0xD2});  // test edx, edx
+    a.jne("fail");
+    a.pushReg(0x50);  // push eax
+    a.pushImm(kVfsStrFmtQpf);
+    call(S_DbgPrint);
+    a.addEsp(8U);
+
+    call(S_KeQueryPerformanceCounter);
+    a.emit({0x89, 0xC3});  // mov ebx, eax
+    call(S_KeQueryPerformanceCounter);
+    a.emit({0x39, 0xD8});  // cmp eax, ebx
+    a.jbe("fail");
+
+    a.pushImm(kVfsSysTime);
+    call(S_KeQuerySystemTime);
+    a.movRegMem(Rel32Asm::EAX, kVfsSysTime);
+    a.emit({0x0B, 0x05});
+    a.emit32(kVfsSysTime + 4U);  // or eax, [kVfsSysTime + 4]
+    a.jz("fail");
+
+    a.movMem32(kVfsEvent, 0U);
+    a.pushImm(0U);
+    a.pushImm(0U);
+    a.pushImm(kVfsEvent);
+    call(S_KeInitializeEvent);
+    a.pushImm(0U);
+    a.pushImm(0U);
+    a.pushImm(kVfsEvent);
+    call(S_KeSetEvent);
+    a.cmpEaxImm8(0U);  // previous state was non-signaled
+    a.jne("fail");
+    a.pushImm(kVfsEvent);
+    call(S_KeResetEvent);
+    a.cmpEaxImm8(1U);  // was signaled
+    a.jne("fail");
+    a.pushImm(kVfsEvent);
+    call(S_KeResetEvent);
+    a.cmpEaxImm8(0U);
+    a.jne("fail");
+    callDbg(kVfsStrFmtEvent, {});
+
+    a.movMem32(kVfsInterval, 0xFFFFD8F0U);  // -10000 (1 ms relative)
+    a.movMem32(kVfsInterval + 4U, 0xFFFFFFFFU);
+    a.pushImm(kVfsInterval);
+    a.pushImm(0U);
+    a.pushImm(0U);
+    call(S_KeDelayExecutionThread);
+    a.cmpEaxImm8(0U);
+    a.jne("fail");
+
+    a.pushImm(16U);
+    a.pushImm(kVfsReadbackBuf);
+    call(S_RtlZeroMemory);
+    a.cmpMem32Imm32(kVfsReadbackBuf, 0U);
+    a.jne("fail");
+
+    callDbg(kVfsStrFmtOk, {});
+    a.pushImm(0U);
+    call(S_HalReturn);
+    a.emit8(0xF4);
+
+    a.label("fail");
+    a.pushReg(0x50);  // push eax (failing NTSTATUS / value)
+    a.pushImm(kVfsStrFmtFail);
+    call(S_DbgPrint);
+    a.addEsp(8U);
+    a.pushImm(0U);
+    call(S_HalReturn);
+    a.emit8(0xF4);
+    a.link();
+    return a.bytes;
+}
+
+bool hasLogLine(const std::vector<std::string>& lines, const std::string& needle) {
+    for (const std::string& line : lines) {
+        if (line.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string guestBytesToString(const std::vector<std::byte>& data, std::size_t offset, std::size_t length) {
+    std::string out;
+    for (std::size_t i = 0; i < length && offset + i < data.size(); ++i) {
+        out.push_back(static_cast<char>(std::to_integer<unsigned char>(data[offset + i])));
+    }
+    return out;
+}
+
+void testVfsPathNormalization() {
+    {
+        const VfsPath p = normalizeXboxPath("D:\\foo\\bar.txt");
+        CHECK(p.valid);
+        CHECK(p.drive == 'D');
+        CHECK(p.relative == "foo/bar.txt");
+        CHECK(p.display == "foo\\bar.txt");
+    }
+    {
+        const VfsPath p = normalizeXboxPath("\\??\\d:\\Foo\\Bar.TXT");
+        CHECK(p.valid);
+        CHECK(p.drive == 'D');
+        CHECK(p.relative == "foo/bar.txt");
+        CHECK(p.display == "Foo\\Bar.TXT");
+    }
+    {
+        const VfsPath p = normalizeXboxPath("d:/foo//bar.txt");
+        CHECK(p.valid);
+        CHECK(p.drive == 'D');
+        CHECK(p.relative == "foo/bar.txt");
+    }
+    {
+        const VfsPath p = normalizeXboxPath("\\Device\\CdRom0\\data\\hello.txt");
+        CHECK(p.valid);
+        CHECK(p.drive == 'D');
+        CHECK(p.relative == "data/hello.txt");
+    }
+    {
+        const VfsPath p = normalizeXboxPath("\\Device\\CdRom0");
+        CHECK(p.valid);
+        CHECK(p.drive == 'D');
+        CHECK(p.relative.empty());
+    }
+    {
+        const VfsPath p = normalizeXboxPath("\\??\\T:\\TDATA\\save.bin");
+        CHECK(p.valid);
+        CHECK(p.drive == 'T');
+        CHECK(p.relative == "tdata/save.bin");
+    }
+    {
+        const VfsPath p = normalizeXboxPath("u:/");
+        CHECK(p.valid);
+        CHECK(p.drive == 'U');
+        CHECK(p.relative.empty());
+    }
+    {
+        const VfsPath p = normalizeXboxPath("D:\\a\\.\\b\\c");
+        CHECK(!p.valid);  // '.' segment rejected
+    }
+    const char* invalidPaths[] = {
+        "",
+        "D:\\..\\etc\\passwd",
+        "D:\\data\\..\\..\\x",
+        "D:remaining",
+        "Z:\\x",
+        "C:\\windows",
+        "D:\\bad|name",
+        "D:\\wild*card",
+        "T:\\what?",
+        "foo",
+        "/",
+    };
+    for (const char* raw : invalidPaths) {
+        const VfsPath p = normalizeXboxPath(raw);
+        CHECK(!p.valid);
+    }
+    std::string tooLong = "D:\\";
+    while (tooLong.size() < 300) {
+        tooLong += "a";
+    }
+    CHECK(!normalizeXboxPath(tooLong).valid);
+}
+
+void testVfsXisoTreeAndMount() {
+    std::vector<std::byte> hello = bytesOfString("HELLO FROM XISO VFS!\n");
+    hello.push_back(std::byte{0});
+    const std::vector<std::byte> deep = {std::byte{0x00}, std::byte{0x01}, std::byte{0x02}, std::byte{0xAB}};
+    const std::vector<XisoTreeSpec> specs = {
+        {"default.xbe", buildXbe()},
+        {"data/hello.txt", hello},
+        {"data/sub/deep.bin", deep},
+        {"readme.txt", bytesOfString("root readme")},
+    };
+    const std::vector<std::byte> image = buildTreeXisoImage(specs);
+    const MemoryReader reader(spanOf(image));
+
+    XisoTree tree;
+    std::string error;
+    CHECK(parseXisoTree(reader, tree, error));
+    CHECK(error.empty());
+    CHECK(tree.info.hasDefaultXbe);
+    CHECK(tree.info.defaultXbeParsed);
+    CHECK(tree.files.size() == 4U);
+    CHECK(tree.directoryCount == 2U);
+    bool sawHello = false;
+    bool sawDeep = false;
+    bool sawRoot = false;
+    for (const XisoFileEntry& entry : tree.files) {
+        if (entry.path == "data/hello.txt") {
+            sawHello = true;
+            CHECK(entry.size == hello.size());
+            CHECK(entry.offset + entry.size <= image.size());
+        } else if (entry.path == "data/sub/deep.bin") {
+            sawDeep = true;
+            CHECK(entry.size == 4U);
+            CHECK(entry.offset + entry.size <= image.size());
+        } else if (entry.path == "readme.txt") {
+            sawRoot = true;
+        }
+    }
+    CHECK(sawHello);
+    CHECK(sawDeep);
+    CHECK(sawRoot);
+
+    // The original summary parser still sees the flat root-level counts.
+    XisoInfo info;
+    CHECK(parseXiso(reader, info, error));
+    CHECK(info.hasDefaultXbe);
+    CHECK(info.defaultXbeParsed);
+
+    VirtualFileSystem vfs;
+    CHECK(!vfs.discMounted());
+    CHECK(vfs.mountDiscImage(reader, &error));
+    CHECK(vfs.discMounted());
+    CHECK(vfs.discError().empty());
+    CHECK(vfs.discFileCount() == 4U);
+
+    VfsFileInfo fileInfo = vfs.stat("\\??\\D:\\data\\hello.txt");
+    CHECK(fileInfo.exists);
+    CHECK(!fileInfo.isDirectory);
+    CHECK(fileInfo.readOnly);
+    CHECK(fileInfo.size == hello.size());
+    CHECK(fileInfo.displayPath == "D:\\data\\hello.txt");
+    fileInfo = vfs.stat("d:/DATA/SUB");
+    CHECK(fileInfo.exists);
+    CHECK(fileInfo.isDirectory);
+    fileInfo = vfs.stat("D:\\nope.txt");
+    CHECK(!fileInfo.exists);
+
+    VfsOpenResult opened = vfs.open("\\Device\\CdRom0\\data\\sub\\deep.bin");
+    CHECK(opened.status == VfsStatus::Ok);
+    CHECK(opened.handle == kVfsFirstHandle);
+    CHECK(!opened.created);
+    std::array<std::byte, 8> buffer{};
+    VfsIoResult io = vfs.read(opened.handle, 0, std::span<std::byte>(buffer.data(), buffer.size()));
+    CHECK(io.status == VfsStatus::Ok);
+    CHECK(io.bytes == 4U);
+    CHECK(std::to_integer<int>(buffer[0]) == 0x00);
+    CHECK(std::to_integer<int>(buffer[1]) == 0x01);
+    CHECK(std::to_integer<int>(buffer[3]) == 0xAB);
+    std::uint64_t position = 0;
+    CHECK(vfs.positionOf(opened.handle, position));
+    CHECK(position == 4U);
+    io = vfs.read(opened.handle, 2, std::span<std::byte>(buffer.data(), buffer.size()));
+    CHECK(io.bytes == 2U);
+    CHECK(std::to_integer<int>(buffer[1]) == 0xAB);
+    io = vfs.read(opened.handle, 100, std::span<std::byte>(buffer.data(), buffer.size()));
+    CHECK(io.status == VfsStatus::Ok);
+    CHECK(io.bytes == 0U);
+    CHECK(vfs.close(opened.handle) == VfsStatus::Ok);
+    CHECK(vfs.close(opened.handle) == VfsStatus::InvalidHandle);
+    CHECK(vfs.openHandleCount() == 0U);
+
+    // D:\ is read-only and reports directories / missing files / escapes.
+    VfsOpenOptions writeOptions;
+    writeOptions.write = true;
+    writeOptions.create = true;
+    CHECK(vfs.open("D:\\data\\hello.txt", writeOptions).status == VfsStatus::AccessDenied);
+    CHECK(vfs.open("D:\\data\\missing.txt", {}).status == VfsStatus::NotFound);
+    CHECK(vfs.open("D:\\data", {}).status == VfsStatus::IsDirectory);
+    CHECK(vfs.open("D:\\", {}).status == VfsStatus::IsDirectory);
+    CHECK(vfs.open("D:\\..\\escape", {}).status == VfsStatus::InvalidPath);
+
+    // Mounting a non-XISO buffer fails and leaves the VFS unmounted.
+    VirtualFileSystem bad;
+    const std::vector<std::byte> junk(0x20000, std::byte{0});
+    const MemoryReader badReader(spanOf(junk));
+    CHECK(!bad.mountDiscImage(badReader, &error));
+    CHECK(!error.empty());
+    CHECK(!bad.discMounted());
+    CHECK(!bad.discError().empty());
+    CHECK(bad.discFileCount() == 0U);
+
+    // Unmounting clears the D:\ index.
+    vfs.unmountDiscImage();
+    CHECK(!vfs.discMounted());
+    CHECK(vfs.discFileCount() == 0U);
+    CHECK(vfs.open("D:\\data\\hello.txt", {}).status == VfsStatus::NotFound);
+}
+
+void testVfsTitleUserMemory() {
+    VirtualFileSystem vfs;
+    const std::vector<std::byte> data = bytesOfString("CAIRNX-SAVE-0001");
+
+    VfsOpenOptions createOptions;
+    createOptions.read = true;
+    createOptions.write = true;
+    createOptions.create = true;
+    VfsOpenResult opened = vfs.open("\\??\\U:\\TDATA\\4d530004\\save.bin", createOptions);
+    CHECK(opened.status == VfsStatus::Ok);
+    CHECK(opened.created);
+    CHECK(opened.handle == kVfsFirstHandle);
+    CHECK(!opened.truncated);
+
+    VfsIoResult io = vfs.write(opened.handle, 0, spanOf(data));
+    CHECK(io.status == VfsStatus::Ok);
+    CHECK(io.bytes == data.size());
+    std::uint64_t size = 0;
+    CHECK(vfs.sizeOf(opened.handle, size));
+    CHECK(size == data.size());
+    CHECK(vfs.isWritable(opened.handle));
+
+    // Truncate down to 8 bytes, then write at offset 8 (the handle position).
+    CHECK(vfs.truncate(opened.handle, 8) == VfsStatus::Ok);
+    CHECK(vfs.sizeOf(opened.handle, size));
+    CHECK(size == 8U);
+    std::uint64_t position = 0;
+    CHECK(vfs.positionOf(opened.handle, position));
+    CHECK(position == data.size());
+    io = vfs.write(opened.handle, 8, spanOf(data));
+    CHECK(io.status == VfsStatus::Ok);
+    CHECK(vfs.sizeOf(opened.handle, size));
+    CHECK(size == 8U + data.size());
+
+    // A write past the current end zero-fills the gap.
+    std::uint64_t gapSize = size + 8U;
+    const std::vector<std::byte> tail = bytesOfString("END!");
+    io = vfs.write(opened.handle, gapSize, spanOf(tail));
+    CHECK(io.status == VfsStatus::Ok);
+    CHECK(vfs.sizeOf(opened.handle, size));
+    CHECK(size == gapSize + tail.size());
+    CHECK(vfs.close(opened.handle) == VfsStatus::Ok);
+
+    // Reopen case-insensitively read-only and verify the bytes.
+    opened = vfs.open("u:/tdata/4D530004/SAVE.BIN", {});
+    CHECK(opened.status == VfsStatus::Ok);
+    CHECK(!opened.created);
+    CHECK(!vfs.isWritable(opened.handle));
+    std::vector<std::byte> readback(128);
+    io = vfs.read(opened.handle, 0, std::span<std::byte>(readback.data(), readback.size()));
+    CHECK(io.status == VfsStatus::Ok);
+    CHECK(io.bytes == size);
+    CHECK(guestBytesToString(readback, 0, 8) == "CAIRNX-S");
+    CHECK(guestBytesToString(readback, 8, data.size()) == "CAIRNX-SAVE-0001");
+    for (std::size_t i = 8 + data.size(); i < static_cast<std::size_t>(gapSize); ++i) {
+        CHECK(std::to_integer<int>(readback[i]) == 0);
+    }
+    CHECK(guestBytesToString(readback, static_cast<std::size_t>(gapSize), 4) == "END!");
+
+    // A read-only handle cannot write or truncate.
+    CHECK(vfs.write(opened.handle, 0, spanOf(data)).status == VfsStatus::AccessDenied);
+    CHECK(vfs.truncate(opened.handle, 0) == VfsStatus::AccessDenied);
+    CHECK(vfs.close(opened.handle) == VfsStatus::Ok);
+
+    // Host-side inspection helpers.
+    std::vector<std::byte> stored;
+    CHECK(vfs.readMemoryFile('U', "tdata/4d530004/save.bin", stored));
+    CHECK(stored.size() == size);
+    CHECK(vfs.memoryFileCount('U') == 1U);
+    CHECK(vfs.memoryFileCount('T') == 0U);
+
+    // T:\ is a separate namespace from U:\ and supports the same operations.
+    CHECK(!vfs.stat("T:\\TDATA\\4d530004\\save.bin").exists);
+    VfsOpenResult title = vfs.open("T:\\TDATA\\cache\\blob.bin", createOptions);
+    CHECK(title.status == VfsStatus::Ok);
+    CHECK(title.created);
+    CHECK(vfs.write(title.handle, 0, spanOf(data)).bytes == data.size());
+    CHECK(vfs.close(title.handle) == VfsStatus::Ok);
+    CHECK(vfs.memoryFileCount('T') == 1U);
+
+    // Create-disposition semantics.
+    VfsOpenOptions createNew;
+    createNew.write = true;
+    createNew.create = true;
+    createNew.createNew = true;
+    CHECK(vfs.open("U:\\TDATA\\4d530004\\save.bin", createNew).status == VfsStatus::AlreadyExists);
+    VfsOpenOptions truncateOptions;
+    truncateOptions.write = true;
+    truncateOptions.truncate = true;
+    VfsOpenResult truncated = vfs.open("U:\\TDATA\\4d530004\\save.bin", truncateOptions);
+    CHECK(truncated.status == VfsStatus::Ok);
+    CHECK(truncated.truncated);
+    CHECK(vfs.sizeOf(truncated.handle, size));
+    CHECK(size == 0U);
+    CHECK(vfs.close(truncated.handle) == VfsStatus::Ok);
+    CHECK(vfs.open("U:\\missing.bin", {}).status == VfsStatus::NotFound);
+    VfsOpenOptions readOnlyCreate;
+    readOnlyCreate.create = true;
+    CHECK(vfs.open("U:\\readonly-create.bin", readOnlyCreate).status == VfsStatus::AccessDenied);
+
+    // 16 MiB per-file limit on T:\ and U:\.
+    VfsOpenOptions bigOptions;
+    bigOptions.write = true;
+    bigOptions.create = true;
+    VfsOpenResult big = vfs.open("U:\\big.bin", bigOptions);
+    CHECK(big.status == VfsStatus::Ok);
+    std::vector<std::byte> chunk(1024U * 1024U, std::byte{0x5A});
+    CHECK(vfs.write(big.handle, 0, spanOf(chunk)).bytes == chunk.size());
+    CHECK(vfs.write(big.handle, 15U * 1024U * 1024U, spanOf(chunk)).bytes == chunk.size());
+    CHECK(vfs.sizeOf(big.handle, size));
+    CHECK(size == 16U * 1024U * 1024U);
+    io = vfs.write(big.handle, 16U * 1024U * 1024U, spanOf(chunk));
+    CHECK(io.status == VfsStatus::TooLarge);
+    CHECK(vfs.write(big.handle, 16U * 1024U * 1024U - 512U, spanOf(chunk)).status == VfsStatus::TooLarge);
+    CHECK(vfs.truncate(big.handle, 17U * 1024U * 1024U) == VfsStatus::TooLarge);
+    CHECK(vfs.close(big.handle) == VfsStatus::Ok);
+
+    // Remove, directories, and path escapes.
+    CHECK(vfs.remove("T:\\TDATA\\cache\\blob.bin") == VfsStatus::Ok);
+    CHECK(vfs.remove("T:\\TDATA\\cache\\blob.bin") == VfsStatus::NotFound);
+    CHECK(vfs.remove("U:\\big.bin") == VfsStatus::Ok);
+    CHECK(vfs.createDirectory("T:\\logs") == VfsStatus::Ok);
+    CHECK(vfs.stat("T:\\logs").exists);
+    CHECK(vfs.stat("T:\\logs").isDirectory);
+    CHECK(vfs.createDirectory("T:\\logs") == VfsStatus::AlreadyExists);
+    CHECK(vfs.createDirectory("D:\\x") != VfsStatus::Ok);
+    CHECK(vfs.stat("U:\\tdata").isDirectory);
+    CHECK(vfs.open("U:\\..\\escape.bin", createOptions).status == VfsStatus::InvalidPath);
+    CHECK(vfs.open("U:\\a\\..\\b.bin", createOptions).status == VfsStatus::InvalidPath);
+    CHECK(vfs.open("U:\\", createOptions).status == VfsStatus::IsDirectory);
+
+    // Save hook receives every write payload.
+    struct CountingHook final : VfsSaveHook {
+        int calls = 0;
+        std::vector<std::byte> last;
+        void onFileSaved(char drive, const std::string& path, std::span<const std::byte> data) override {
+            (void)drive;
+            (void)path;
+            ++calls;
+            last.assign(data.begin(), data.end());
+        }
+    } hook;
+    vfs.setSaveHook(&hook);
+    VfsOpenResult hooked = vfs.open("U:\\hook.bin", createOptions);
+    CHECK(hooked.status == VfsStatus::Ok);
+    CHECK(vfs.write(hooked.handle, 0, spanOf(data)).bytes == data.size());
+    CHECK(hook.calls >= 1);
+    CHECK(hook.last.size() == data.size());
+    CHECK(vfs.close(hooked.handle) == VfsStatus::Ok);
+    vfs.setSaveHook(nullptr);
+
+    // Handle exhaustion is bounded.
+    VfsOpenResult last{};
+    for (std::size_t i = 0; i < kVfsMaxOpenHandles; ++i) {
+        last = vfs.open("U:\\hook.bin", {});
+        if (last.status != VfsStatus::Ok) {
+            break;
+        }
+    }
+    CHECK(vfs.open("U:\\hook.bin", {}).status == VfsStatus::TooManyHandles);
+    for (std::uint32_t handle = kVfsFirstHandle; handle < kVfsFirstHandle + kVfsMaxOpenHandles + 4U; ++handle) {
+        if (vfs.isOpen(handle)) {
+            CHECK(vfs.close(handle) == VfsStatus::Ok);
+        }
+    }
+    CHECK(vfs.openHandleCount() == 0U);
+}
+
+void testKernelTimersAndMemory() {
+    GuestMemory memory;
+    CpuState cpu;
+    KernelHle hle(memory, cpu, 0x40000U, kTrampolineBase, 256);
+    constexpr std::uint32_t kFrameBase = 0x03FFFFE0U;
+    auto setArgs = [&cpu, &memory](std::initializer_list<std::uint32_t> args) {
+        cpu.esp = kFrameBase;
+        cpu.eip = 0x03E00000U + 8U * kTrampolineStride;
+        putGuest32(memory, cpu.esp, 0x00001000U);
+        std::size_t index = 0;
+        for (const std::uint32_t value : args) {
+            putGuest32(memory, cpu.esp + 4U + static_cast<std::uint32_t>(index) * 4U, value);
+            ++index;
+        }
+    };
+    auto read64 = [&memory](std::uint32_t address) {
+        return static_cast<std::uint64_t>(guestRead32(memory, address)) |
+               (static_cast<std::uint64_t>(guestRead32(memory, address + 4U)) << 32);
+    };
+
+    // KeQueryPerformanceFrequency returns 733333333 in EDX:EAX (xor edx).
+    setArgs({});
+    auto result = hle.dispatch(kOrdinalKeQueryPerformanceFrequency);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 733333333U);
+    CHECK(cpu.edx == 0U);
+    CHECK(cpu.esp == kFrameBase + 4U);
+    CHECK(cpu.eip == 0x1000U);
+
+    // KeQueryPerformanceCounter is a 64-bit, strictly increasing counter.
+    setArgs({});
+    result = hle.dispatch(kOrdinalKeQueryPerformanceCounter);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.esp == kFrameBase + 4U);
+    const std::uint64_t counter1 = (static_cast<std::uint64_t>(cpu.edx) << 32) | cpu.eax;
+    CHECK(counter1 > 0U);
+    setArgs({});
+    result = hle.dispatch(kOrdinalKeQueryPerformanceCounter);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint64_t counter2 = (static_cast<std::uint64_t>(cpu.edx) << 32) | cpu.eax;
+    CHECK(counter2 > counter1);
+    std::uint64_t previous = counter2;
+    for (int i = 0; i < 64; ++i) {
+        setArgs({});
+        result = hle.dispatch(kOrdinalKeQueryPerformanceCounter);
+        CHECK(result.exit == ExitReason::None);
+        const std::uint64_t now = (static_cast<std::uint64_t>(cpu.edx) << 32) | cpu.eax;
+        CHECK(now > previous);
+        previous = now;
+    }
+    CHECK(hle.performanceCounter() == previous);
+
+    // KeQuerySystemTime writes a non-zero FILETIME-style 64-bit value that advances.
+    setArgs({0x1500U});
+    result = hle.dispatch(kOrdinalKeQuerySystemTime);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint64_t time1 = read64(0x1500U);
+    CHECK(time1 > 0U);
+
+    // KeDelayExecutionThread is a non-blocking stub that advances guest time.
+    CHECK(putGuest32(memory, 0x1510U, 0xFFFFD8F0U));  // -10000 -> 1 ms relative
+    CHECK(putGuest32(memory, 0x1514U, 0xFFFFFFFFU));
+    setArgs({0U, 0U, 0x1510U});
+    result = hle.dispatch(kOrdinalKeDelayExecutionThread);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(cpu.esp == kFrameBase + 16U);
+    CHECK(hle.systemTime() >= time1 + 10000U);
+    setArgs({0x1500U});
+    result = hle.dispatch(kOrdinalKeQuerySystemTime);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(read64(0x1500U) > time1);
+    // NULL interval is accepted as a yield.
+    setArgs({0U, 0U, 0U});
+    result = hle.dispatch(kOrdinalKeDelayExecutionThread);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+
+    // Event initialize / set / reset.
+    CHECK(putGuest32(memory, 0x1400U, 0xDEADBEEFU));
+    setArgs({0x1400U, 0U, 0U});
+    result = hle.dispatch(kOrdinalKeInitializeEvent);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.esp == kFrameBase + 16U);
+    CHECK(guestRead32(memory, 0x1400U) == 0U);
+    CHECK(!hle.eventState(0x1400U));
+    setArgs({0x1400U, 0U, 0U});
+    result = hle.dispatch(kOrdinalKeSetEvent);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);  // previously non-signaled
+    CHECK(hle.eventState(0x1400U));
+    setArgs({0x1400U, 0U, 0U});
+    result = hle.dispatch(kOrdinalKeSetEvent);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 1U);  // already signaled
+    setArgs({0x1400U});
+    result = hle.dispatch(kOrdinalKeResetEvent);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 1U);  // was signaled
+    CHECK(cpu.esp == kFrameBase + 8U);
+    CHECK(!hle.eventState(0x1400U));
+    setArgs({0x1400U});
+    result = hle.dispatch(kOrdinalKeResetEvent);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+
+    // RtlZeroMemory.
+    CHECK(putGuest32(memory, 0x1600U, 0xDEADBEEFU));
+    CHECK(putGuest32(memory, 0x1604U, 0xDEADBEEFU));
+    setArgs({0x1600U, 8U});
+    result = hle.dispatch(kOrdinalRtlZeroMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.esp == kFrameBase + 12U);
+    CHECK(guestRead32(memory, 0x1600U) == 0U);
+    CHECK(guestRead32(memory, 0x1604U) == 0U);
+
+    // RtlMoveMemory: disjoint copy, then overlapping copies in both directions.
+    const std::vector<std::byte> text = bytesOfString("ABCDEFGHIJ");
+    CHECK(memory.write(0x1600U, std::span<const std::byte>(text.data(), text.size())));
+    setArgs({0x1620U, 0x1600U, 10U});
+    result = hle.dispatch(kOrdinalRtlMoveMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.esp == kFrameBase + 16U);
+    CHECK(guestReadString(memory, 0x1620U, 10) == "ABCDEFGHIJ");
+    setArgs({0x1602U, 0x1600U, 8U});  // memmove(dst > src): backwards copy
+    result = hle.dispatch(kOrdinalRtlMoveMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(guestReadString(memory, 0x1600U, 10) == "ABABCDEFGH");
+    setArgs({0x1600U, 0x1602U, 8U});  // memmove(dst < src): forwards copy
+    result = hle.dispatch(kOrdinalRtlMoveMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(guestReadString(memory, 0x1600U, 10) == "ABCDEFGHGH");
+    setArgs({0x1600U, 0x1600U, 10U});  // self copy
+    result = hle.dispatch(kOrdinalRtlMoveMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(guestReadString(memory, 0x1600U, 10) == "ABCDEFGHGH");
+
+    // Out-of-bounds guest ranges fail cleanly with MemoryFault.
+    setArgs({0xFFFFFFF0U, 0x1600U, 64U});
+    result = hle.dispatch(kOrdinalRtlMoveMemory);
+    CHECK(result.exit == ExitReason::MemoryFault);
+    CHECK(hasSubstring(result.error, "RtlMoveMemory"));
+    setArgs({0xFFFFFFF0U, 64U});
+    result = hle.dispatch(kOrdinalRtlZeroMemory);
+    CHECK(result.exit == ExitReason::MemoryFault);
+    CHECK(hasSubstring(result.error, "RtlZeroMemory"));
+    // Interval pointer out of bounds.
+    cpu.esp = kFrameBase;
+    putGuest32(memory, kFrameBase, 0x1000U);
+    putGuest32(memory, kFrameBase + 4U, 0U);
+    putGuest32(memory, kFrameBase + 8U, 0U);
+    putGuest32(memory, kFrameBase + 12U, 0xFFFFFFF0U);
+    result = hle.dispatch(kOrdinalKeDelayExecutionThread);
+    CHECK(result.exit == ExitReason::MemoryFault);
+    CHECK(hasSubstring(result.error, "KeDelayExecutionThread"));
+
+    // Logs carry the expected [HLE] lines.
+    const std::vector<std::string>& logs = hle.logs();
+    CHECK(hasLogLine(logs, "[HLE] KeQueryPerformanceFrequency() -> 733333333"));
+    CHECK(hasLogLine(logs, "[HLE] KeQueryPerformanceCounter()"));
+    CHECK(hasLogLine(logs, "[HLE] KeResetEvent("));
+    CHECK(hasLogLine(logs, "[HLE] KeDelayExecutionThread("));
+    CHECK(hasLogLine(logs, "[HLE] RtlMoveMemory("));
+    CHECK(hasLogLine(logs, "[HLE] RtlZeroMemory("));
+    for (std::uint32_t ordinal : {kOrdinalKeDelayExecutionThread, kOrdinalKeQueryPerformanceCounter,
+                                  kOrdinalKeQueryPerformanceFrequency, kOrdinalKeResetEvent,
+                                  kOrdinalNtClose, kOrdinalNtCreateFile, kOrdinalNtOpenFile,
+                                  kOrdinalNtQueryInformationFile, kOrdinalNtReadFile, kOrdinalNtWriteFile,
+                                  kOrdinalRtlMoveMemory, kOrdinalRtlZeroMemory}) {
+        CHECK(KernelHle::isImplementedOrdinal(ordinal));
+    }
+}
+
+void testKernelFileIoUnit() {
+    std::vector<std::byte> hello = bytesOfString("HELLO UNIT TEST!");
+    hello.push_back(std::byte{0});
+    const std::vector<XisoTreeSpec> specs = {
+        {"default.xbe", buildXbe()},
+        {"data/hello.txt", hello},
+        {"data/empty.txt", {}},
+        {"data/sub/deep.bin", {std::byte{0x00}, std::byte{0x01}, std::byte{0x02}, std::byte{0x03}}},
+    };
+    const std::vector<std::byte> image = buildTreeXisoImage(specs);
+    const MemoryReader reader(spanOf(image));
+    VirtualFileSystem vfs;
+    std::string error;
+    CHECK(vfs.mountDiscImage(reader, &error));
+
+    GuestMemory memory;
+    CpuState cpu;
+    KernelHle hle(memory, cpu, 0x40000U, kTrampolineBase, 512);
+    hle.attachVfs(&vfs);
+    CHECK(hle.hasVfs());
+    CHECK(hasLogLine(hle.logs(), "[VFS] mount D:\\ (.xiso read-only, 4 files)"));
+    CHECK(hasLogLine(hle.logs(), "[VFS] mount T:\\ and U:\\ (in-memory, 16 MiB per-file limit)"));
+
+    constexpr std::uint32_t kFrame = 0x03FFF000U;  // room for the 9-argument NtCreateFile frame
+    auto setArgs = [&cpu, &memory](std::initializer_list<std::uint32_t> args) {
+        cpu.esp = kFrame;
+        cpu.eip = 0x03E00000U + 8U * kTrampolineStride;
+        putGuest32(memory, cpu.esp, 0x00001000U);
+        std::size_t index = 0;
+        for (const std::uint32_t value : args) {
+            putGuest32(memory, cpu.esp + 4U + static_cast<std::uint32_t>(index) * 4U, value);
+            ++index;
+        }
+    };
+    auto call = [&](std::uint32_t ordinal, std::initializer_list<std::uint32_t> args) -> std::uint32_t {
+        setArgs(args);
+        const KernelHle::DispatchResult r = hle.dispatch(ordinal);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eip == 0x00001000U);
+        return cpu.eax;
+    };
+    auto putString = [&memory](std::uint32_t address, const std::string& text) {
+        const std::vector<std::byte> bytes = bytesOfString(text);
+        CHECK(memory.write(address, std::span<const std::byte>(bytes.data(), bytes.size())));
+        const std::byte zero{};
+        CHECK(memory.write(address + static_cast<std::uint32_t>(bytes.size()), std::span<const std::byte>(&zero, 1)));
+    };
+
+    constexpr std::uint32_t kAnsi = 0x1100U;
+    constexpr std::uint32_t kOa = 0x1120U;
+    constexpr std::uint32_t kIosb = 0x1140U;
+    constexpr std::uint32_t kHandlePtr = 0x1150U;
+    constexpr std::uint32_t kStdInfo = 0x1160U;
+    constexpr std::uint32_t kBuf = 0x1200U;
+    constexpr std::uint32_t kI64 = 0x1300U;
+    constexpr std::uint32_t kNameBuf = 0x1400U;
+    constexpr std::uint32_t kFileNameBuf = 0x1700U;
+    auto putObject = [&](const std::string& path) {
+        putString(kNameBuf, path);
+        const auto length = static_cast<std::uint32_t>(path.size());
+        CHECK(putGuest32(memory, kAnsi, length | ((length + 1U) << 16)));
+        CHECK(putGuest32(memory, kAnsi + 4U, kNameBuf));
+        CHECK(putGuest32(memory, kOa, 0U));
+        CHECK(putGuest32(memory, kOa + 4U, kAnsi));
+        CHECK(putGuest32(memory, kOa + 8U, 0x40U));
+    };
+
+    // --- D:\ open with \??\ prefix and mixed case, query, read, close ---
+    putObject("\\??\\D:\\Data\\HELLO.TXT");
+    std::uint32_t status = call(kOrdinalNtCreateFile,
+                                {kHandlePtr, 0x80000000U, kOa, kIosb, 0U, 0x80U, 1U, 1U, 0x60U});
+    CHECK(status == 0U);
+    const std::uint32_t handleD = guestRead32(memory, kHandlePtr);
+    CHECK(handleD == kVfsFirstHandle);
+    CHECK(guestRead32(memory, kIosb) == 0U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 1U);  // FILE_OPENED
+
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kStdInfo, 24U, 5U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kIosb) == 0U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 24U);
+    CHECK(guestRead32(memory, kStdInfo + 0U) == 4096U);  // AllocationSize low
+    CHECK(guestRead32(memory, kStdInfo + 4U) == 0U);
+    CHECK(guestRead32(memory, kStdInfo + 8U) == hello.size());  // EndOfFile low
+    CHECK(guestRead32(memory, kStdInfo + 12U) == 0U);
+    CHECK(guestRead32(memory, kStdInfo + 16U) == 1U);  // NumberOfLinks
+    CHECK(guestRead32(memory, kStdInfo + 20U) == 0U);  // DeletePending/Directory + padding
+
+    // Buffer too small -> STATUS_INFO_LENGTH_MISMATCH.
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kStdInfo, 16U, 5U});
+    CHECK(status == 0xC0000004U);
+    CHECK(guestRead32(memory, kIosb) == 0xC0000004U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 0U);
+
+    // NtReadFile with NULL ByteOffset starts at position 0.
+    status = call(kOrdinalNtReadFile, {handleD, 0U, 0U, 0U, kIosb, kBuf, 64U, 0U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kIosb + 4U) == hello.size());
+    CHECK(guestReadString(memory, kBuf, 5) == "HELLO");
+
+    // Next sequential read is at EOF -> STATUS_END_OF_FILE, Information 0.
+    status = call(kOrdinalNtReadFile, {handleD, 0U, 0U, 0U, kIosb, kBuf, 64U, 0U});
+    CHECK(status == 0xC0000011U);
+    CHECK(guestRead32(memory, kIosb) == 0xC0000011U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 0U);
+
+    // Explicit ByteOffset read (offset 6, 5 bytes).
+    CHECK(putGuest32(memory, kI64, 6U));
+    CHECK(putGuest32(memory, kI64 + 4U, 0U));
+    status = call(kOrdinalNtReadFile, {handleD, 0U, 0U, 0U, kIosb, kBuf, 5U, kI64});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 5U);
+    CHECK(guestReadString(memory, kBuf, 5) == "UNIT ");
+
+    // FilePositionInformation reflects the last read (offset 6 + 5).
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kStdInfo, 8U, 14U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 8U);
+    CHECK(guestRead32(memory, kStdInfo) == 11U);
+    CHECK(guestRead32(memory, kStdInfo + 4U) == 0U);
+
+    // FileEndOfFileInformation and FileNetworkOpenInformation.
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kStdInfo, 8U, 20U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kStdInfo) == hello.size());
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kStdInfo, 56U, 33U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 56U);
+    CHECK(guestRead32(memory, kStdInfo + 40U) == hello.size());
+    CHECK((guestRead32(memory, kStdInfo + 48U) & 0x1U) != 0U);  // FILE_ATTRIBUTE_READONLY
+
+    // FileBasicInformation / FileAccessInformation / FileInternalInformation / FileEaInformation.
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kStdInfo, 40U, 4U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 40U);
+    CHECK(guestRead32(memory, kStdInfo + 4U) != 0U);  // CreationTime high
+    CHECK((guestRead32(memory, kStdInfo + 32U) & 0x1U) != 0U);
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kStdInfo, 4U, 8U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kStdInfo) == 0x001F01FFU);
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kStdInfo, 8U, 6U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kStdInfo) == handleD);
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kStdInfo, 4U, 7U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kStdInfo) == 0U);
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kStdInfo, 4U, 16U});
+    CHECK(status == 0U);
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kStdInfo, 4U, 17U});
+    CHECK(status == 0U);
+
+    // FileNameInformation: \??\D:\data\hello.txt (normalized case from the image).
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kFileNameBuf, 128U, 9U});
+    CHECK(status == 0U);
+    const std::string expectedName = "\\??\\D:\\data\\hello.txt";
+    CHECK(guestRead32(memory, kFileNameBuf) == expectedName.size());
+    CHECK(guestReadString(memory, kFileNameBuf + 4U, expectedName.size()) == expectedName);
+    CHECK(guestRead32(memory, kIosb + 4U) == 4U + expectedName.size());
+    // Name too large for the buffer -> STATUS_BUFFER_OVERFLOW with truncated copy.
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kFileNameBuf, 10U, 9U});
+    CHECK(status == 0x80000005U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 10U);
+
+    // Unsupported class.
+    status = call(kOrdinalNtQueryInformationFile, {handleD, kIosb, kStdInfo, 64U, 1U});
+    CHECK(status == 0xC00000BBU);
+
+    // Writing through a read-only D:\ handle is denied.
+    status = call(kOrdinalNtWriteFile, {handleD, 0U, 0U, 0U, kIosb, kBuf, 4U, 0U});
+    CHECK(status == 0xC0000022U);
+    CHECK(guestRead32(memory, kIosb) == 0xC0000022U);
+
+    CHECK(call(kOrdinalNtClose, {handleD}) == 0U);
+    CHECK(call(kOrdinalNtClose, {handleD}) == 0xC0000008U);
+
+    // --- D:\ error paths ---
+    putObject("D:\\data\\new.txt");
+    status = call(kOrdinalNtCreateFile, {kHandlePtr, 0xC0000000U, kOa, kIosb, 0U, 0x80U, 1U, 2U, 0x60U});
+    CHECK(status == 0xC0000022U);  // FILE_CREATE is denied on read-only drive D
+    CHECK(guestRead32(memory, kHandlePtr) == 0U);
+    CHECK(guestRead32(memory, kIosb) == 0xC0000022U);
+    putObject("D:\\data\\missing.txt");
+    status = call(kOrdinalNtCreateFile, {kHandlePtr, 0x80000000U, kOa, kIosb, 0U, 0x80U, 1U, 1U, 0x60U});
+    CHECK(status == 0xC0000034U);
+    putObject("D:\\data\\missing.txt");
+    status = call(kOrdinalNtOpenFile, {kHandlePtr, 0x80000000U, kOa, kIosb, 1U, 0x60U});
+    CHECK(status == 0xC0000034U);
+    putObject("D:\\..\\escape.txt");
+    status = call(kOrdinalNtOpenFile, {kHandlePtr, 0x80000000U, kOa, kIosb, 1U, 0x60U});
+    CHECK(status == 0xC0000033U);  // OBJECT_NAME_INVALID
+    putObject("D:\\data");
+    status = call(kOrdinalNtOpenFile, {kHandlePtr, 0x80000000U, kOa, kIosb, 1U, 0x60U});
+    CHECK(status == 0xC00000BAU);  // FILE_IS_A_DIRECTORY
+    putObject("D:\\data");
+    status = call(kOrdinalNtCreateFile, {kHandlePtr, 0x80000000U, kOa, kIosb, 0U, 0x80U, 1U, 1U, 0x21U});
+    CHECK(status == 0xC00000BBU);  // FILE_DIRECTORY_FILE unsupported
+    // Empty file reads as EOF immediately.
+    putObject("D:\\data\\empty.txt");
+    status = call(kOrdinalNtOpenFile, {kHandlePtr, 0x80000000U, kOa, kIosb, 1U, 0x60U});
+    CHECK(status == 0U);
+    const std::uint32_t emptyHandle = guestRead32(memory, kHandlePtr);
+    status = call(kOrdinalNtReadFile, {emptyHandle, 0U, 0U, 0U, kIosb, kBuf, 16U, 0U});
+    CHECK(status == 0xC0000011U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 0U);
+    CHECK(call(kOrdinalNtClose, {emptyHandle}) == 0U);
+    // Nested file through the device alias \Device\CdRom0.
+    putObject("\\Device\\CdRom0\\data\\sub\\deep.bin");
+    status = call(kOrdinalNtOpenFile, {kHandlePtr, 0x80000000U, kOa, kIosb, 1U, 0x60U});
+    CHECK(status == 0U);
+    const std::uint32_t deepHandle = guestRead32(memory, kHandlePtr);
+    CHECK(guestRead32(memory, kIosb + 4U) == 1U);
+    status = call(kOrdinalNtReadFile, {deepHandle, 0U, 0U, 0U, kIosb, kBuf, 8U, 0U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 4U);
+    CHECK(guestRead32(memory, kBuf) == 0x03020100U);
+    CHECK(call(kOrdinalNtClose, {deepHandle}) == 0U);
+
+    // --- U:\ create / write / query / reopen / read / permission checks ---
+    putObject("U:\\TDATA\\4d530004\\save.bin");
+    status = call(kOrdinalNtCreateFile, {kHandlePtr, 0xC0000000U, kOa, kIosb, 0U, 0x80U, 0U, 5U, 0x60U});
+    CHECK(status == 0U);
+    const std::uint32_t saveHandle = guestRead32(memory, kHandlePtr);
+    CHECK(guestRead32(memory, kIosb + 4U) == 2U);  // FILE_CREATED
+    const std::string payload = "CAIRNX-SAVE-0001";
+    putString(kBuf, payload);
+    status = call(kOrdinalNtWriteFile,
+                  {saveHandle, 0U, 0U, 0U, kIosb, kBuf, static_cast<std::uint32_t>(payload.size()), 0U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kIosb + 4U) == payload.size());
+    status = call(kOrdinalNtQueryInformationFile, {saveHandle, kIosb, kStdInfo, 24U, 5U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kStdInfo + 8U) == payload.size());
+    CHECK(guestRead32(memory, kStdInfo + 0U) == 4096U);
+    // FileBasicInformation on a writable T:/U: file has no READONLY bit.
+    status = call(kOrdinalNtQueryInformationFile, {saveHandle, kIosb, kStdInfo, 40U, 4U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kStdInfo + 32U) == 0x20U);
+    // Overwrite at explicit offset 7 with a short slice.
+    CHECK(putGuest32(memory, kI64, 7U));
+    CHECK(putGuest32(memory, kI64 + 4U, 0U));
+    status = call(kOrdinalNtWriteFile, {saveHandle, 0U, 0U, 0U, kIosb, kBuf, 4U, kI64});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 4U);
+    // FilePositionInformation reflects the write end (7 + 4 = 11).
+    status = call(kOrdinalNtQueryInformationFile, {saveHandle, kIosb, kStdInfo, 8U, 14U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kStdInfo) == 11U);
+    CHECK(call(kOrdinalNtClose, {saveHandle}) == 0U);
+
+    putObject("u:/tdata/4D530004/SAVE.BIN");
+    status = call(kOrdinalNtOpenFile, {kHandlePtr, 0x80000000U, kOa, kIosb, 1U, 0x60U});
+    CHECK(status == 0U);
+    const std::uint32_t reopenHandle = guestRead32(memory, kHandlePtr);
+    status = call(kOrdinalNtReadFile, {reopenHandle, 0U, 0U, 0U, kIosb, kBuf, 64U, 0U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kIosb + 4U) == payload.size());
+    // Bytes 7..10 were overwritten with "CAIR" (payload[0..3]).
+    CHECK(guestReadString(memory, kBuf, payload.size()) == "CAIRNX-CAIR-0001");
+    status = call(kOrdinalNtWriteFile, {reopenHandle, 0U, 0U, 0U, kIosb, kBuf, 4U, 0U});
+    CHECK(status == 0xC0000022U);  // read-only handle
+    CHECK(call(kOrdinalNtClose, {reopenHandle}) == 0U);
+
+    std::vector<std::byte> stored;
+    CHECK(vfs.readMemoryFile('U', "tdata/4d530004/save.bin", stored));
+    CHECK(stored.size() == payload.size());
+    CHECK(vfs.memoryFileCount('U') == 1U);
+    CHECK(vfs.memoryFileCount('T') == 0U);
+
+    // Missing U: file, existing file with FILE_CREATE, invalid handles, bad buffers.
+    putObject("U:\\missing.bin");
+    status = call(kOrdinalNtCreateFile, {kHandlePtr, 0x80000000U, kOa, kIosb, 0U, 0x80U, 0U, 1U, 0x60U});
+    CHECK(status == 0xC0000034U);
+    putObject("U:\\TDATA\\4d530004\\save.bin");
+    status = call(kOrdinalNtCreateFile, {kHandlePtr, 0xC0000000U, kOa, kIosb, 0U, 0x80U, 0U, 2U, 0x60U});
+    CHECK(status == 0xC0000035U);  // OBJECT_NAME_COLLISION
+    status = call(kOrdinalNtReadFile, {0x777U, 0U, 0U, 0U, kIosb, kBuf, 4U, 0U});
+    CHECK(status == 0xC0000008U);
+    status = call(kOrdinalNtWriteFile, {0x777U, 0U, 0U, 0U, kIosb, kBuf, 4U, 0U});
+    CHECK(status == 0xC0000008U);
+    status = call(kOrdinalNtQueryInformationFile, {0x777U, kIosb, kStdInfo, 24U, 5U});
+    CHECK(status == 0xC0000008U);
+    // Invalid ObjectAttributes / NULL FileHandle.
+    status = call(kOrdinalNtCreateFile, {kHandlePtr, 0x80000000U, 0U, kIosb, 0U, 0x80U, 0U, 1U, 0x60U});
+    CHECK(status == 0xC000000DU);
+    putObject("D:\\data\\hello.txt");
+    status = call(kOrdinalNtCreateFile, {0U, 0x80000000U, kOa, kIosb, 0U, 0x80U, 0U, 1U, 0x60U});
+    CHECK(status == 0xC000000DU);
+    // Invalid disposition value.
+    status = call(kOrdinalNtCreateFile, {kHandlePtr, 0x80000000U, kOa, kIosb, 0U, 0x80U, 0U, 9U, 0x60U});
+    CHECK(status == 0xC000000DU);
+
+    // Bad guest buffers return STATUS_ACCESS_VIOLATION instead of crashing.
+    putObject("U:\\write.bin");
+    status = call(kOrdinalNtCreateFile, {kHandlePtr, 0xC0000000U, kOa, kIosb, 0U, 0x80U, 0U, 2U, 0x60U});
+    CHECK(status == 0U);
+    const std::uint32_t writeHandle = guestRead32(memory, kHandlePtr);
+    putString(kBuf, "ABCD");
+    status = call(kOrdinalNtWriteFile, {writeHandle, 0U, 0U, 0U, kIosb, kBuf, 4U, 0U});
+    CHECK(status == 0U);
+    status = call(kOrdinalNtWriteFile, {writeHandle, 0U, 0U, 0U, kIosb, 0xFFFFFFF0U, 64U, 0U});
+    CHECK(status == 0xC0000005U);
+    CHECK(guestRead32(memory, kIosb) == 0xC0000005U);
+    CHECK(call(kOrdinalNtClose, {writeHandle}) == 0U);
+    putObject("U:\\write.bin");
+    status = call(kOrdinalNtOpenFile, {kHandlePtr, 0x80000000U, kOa, kIosb, 1U, 0x60U});
+    CHECK(status == 0U);
+    const std::uint32_t readHandle = guestRead32(memory, kHandlePtr);
+    putString(kBuf, "XXXX");
+    status = call(kOrdinalNtReadFile, {readHandle, 0U, 0U, 0U, kIosb, 0xFFFFFFF0U, 4U, 0U});
+    CHECK(status == 0xC0000005U);
+    // Position is restored after a failed read buffer, so a retry reads from 0.
+    status = call(kOrdinalNtReadFile, {readHandle, 0U, 0U, 0U, kIosb, kBuf, 4U, 0U});
+    CHECK(status == 0U);
+    CHECK(guestRead32(memory, kIosb + 4U) == 4U);
+    CHECK(guestReadString(memory, kBuf, 4) == "ABCD");
+    CHECK(call(kOrdinalNtClose, {readHandle}) == 0U);
+
+    // 16 MiB cap surfaces as STATUS_DISK_FULL.
+    putObject("U:\\huge.bin");
+    status = call(kOrdinalNtCreateFile, {kHandlePtr, 0xC0000000U, kOa, kIosb, 0U, 0x80U, 0U, 5U, 0x60U});
+    CHECK(status == 0U);
+    const std::uint32_t hugeHandle = guestRead32(memory, kHandlePtr);
+    putString(kBuf, "0123456789ABCDEF");
+    CHECK(putGuest32(memory, kI64, 16U * 1024U * 1024U));
+    CHECK(putGuest32(memory, kI64 + 4U, 0U));
+    status = call(kOrdinalNtWriteFile, {hugeHandle, 0U, 0U, 0U, kIosb, kBuf, 16U, kI64});
+    CHECK(status == 0xC000007FU);
+    CHECK(call(kOrdinalNtClose, {hugeHandle}) == 0U);
+
+    // Log lines: [FILE] prefix for every implemented file call.
+    const std::vector<std::string>& logs = hle.logs();
+    CHECK(hasLogLine(logs, "[FILE] NtCreateFile(\"\\??\\D:\\Data\\HELLO.TXT\""));
+    CHECK(hasLogLine(logs, "[FILE] NtOpenFile("));
+    CHECK(hasLogLine(logs, "[FILE] NtReadFile("));
+    CHECK(hasLogLine(logs, "[FILE] NtWriteFile("));
+    CHECK(hasLogLine(logs, "[FILE] NtQueryInformationFile("));
+    CHECK(hasLogLine(logs, "[FILE] NtClose("));
+}
+
+void testVfsGuestProgramAndSession() {
+    const std::string hello = "HELLO FROM XISO VFS!\n";
+    std::vector<std::byte> helloBytes = bytesOfString(hello);
+    helloBytes.push_back(std::byte{0});
+    const std::string payload = "CAIRNX-SAVE-0001";
+    const std::vector<std::uint32_t> ordinals = {8, 49, 190, 219, 236, 211, 187, 126, 127, 128, 108, 145, 138, 99, 298, 320};
+    const std::vector<std::pair<std::uint32_t, std::string>> strings = {
+        {kVfsStrBanner, "CAIRNX VFS demo guest\n"},
+        {kVfsStrPathD, "D:\\data\\hello.txt"},
+        {kVfsStrPathU, "U:\\save.bin"},
+        {kVfsStrPayload, payload},
+        {kVfsStrFmtRead, "read: %s\n"},
+        {kVfsStrFmtSize, "size=%d\n"},
+        {kVfsStrFmtQpf, "qpf=%u\n"},
+        {kVfsStrFmtSlice, "slice: %s\n"},
+        {kVfsStrFmtReadback, "readback: %s\n"},
+        {kVfsStrFmtFail, "VFS demo FAIL eax=0x%X\n"},
+        {kVfsStrFmtOk, "VFS demo OK\n"},
+        {kVfsStrFmtEvent, "event ok\n"},
+        {kVfsStrFmtCopy, "copy: %s\n"},
+    };
+    const std::vector<std::byte> code =
+        buildVfsDemoProgram(static_cast<std::uint32_t>(helloBytes.size()),
+                            static_cast<std::uint32_t>(payload.size()));
+    CHECK(code.size() < 0xE00U);
+    const std::vector<std::byte> xbe = buildRunnableXbe(code, ordinals, strings);
+    const std::vector<XisoTreeSpec> specs = {
+        {"default.xbe", xbe},
+        {"data/hello.txt", helloBytes},
+        {"readme.txt", bytesOfString("root readme")},
+    };
+
+    // --- batch runFromReader on the synthetic .xiso ---
+    const std::vector<std::byte> image = buildTreeXisoImage(specs);
+    const MemoryReader reader(spanOf(image));
+    const RunResult result = runFromReader(reader, "CAIRNX-VFS-Demo.xiso", 2000000ULL);
+    CHECK(result.ok);
+    CHECK(result.loaded);
+    CHECK(result.halted);
+    CHECK(result.format == "XISO");
+    CHECK(result.exitReason == "halted");
+    CHECK(result.error.empty());
+    CHECK(result.vfsMounted);
+    CHECK(result.vfsFileCount == 3U);
+    CHECK(logContains(result, "[VFS] mount D:\\ (.xiso read-only, 3 files)"));
+    CHECK(logContains(result, "[VFS] mount T:\\ and U:\\ (in-memory, 16 MiB per-file limit)"));
+    CHECK(logContains(result, "CAIRNX VFS demo guest"));
+    CHECK(logContains(result, "size=22"));
+    CHECK(logContains(result, "read: HELLO FROM XISO VFS!"));
+    CHECK(logContains(result, "slice: ROM X"));
+    CHECK(logContains(result, "qpf=733333333"));
+    CHECK(logContains(result, "event ok"));
+    CHECK(logContains(result, "readback: CAIRNX-SAVE-0001"));
+    CHECK(logContains(result, "copy: CAIRNX-SAVE-0001"));
+    CHECK(logContains(result, "VFS demo OK"));
+    CHECK(!logContains(result, "VFS demo FAIL"));
+    CHECK(logContains(result, "[FILE] NtCreateFile(\"D:\\data\\hello.txt\""));
+    CHECK(logContains(result, "[FILE] NtOpenFile(") == false);  // demo uses NtCreateFile only
+    CHECK(logContains(result, "[FILE] NtReadFile("));
+    CHECK(logContains(result, "[FILE] NtWriteFile("));
+    CHECK(logContains(result, "[FILE] NtQueryInformationFile("));
+    CHECK(logContains(result, "[FILE] NtClose("));
+    const std::string json = toJson(result);
+    CHECK(hasSubstring(json, "\"vfsMounted\":true"));
+    CHECK(hasSubstring(json, "\"vfsFileCount\":3"));
+    CHECK(hasSubstring(toText(result), "VFS: D:\\ mounted (3 files)"));
+
+    // --- live RuntimeSession: the same guest program on a live session ---
+    {
+        RuntimeSession session;
+        CHECK(session.start(reader, "CAIRNX-VFS-Demo.xiso"));
+        CHECK(session.result().vfsMounted);
+        CHECK(session.result().vfsFileCount == 3U);
+        CHECK(session.vfs().discMounted());
+        CHECK(session.vfs().discFileCount() == 3U);
+        int batches = 0;
+        while (session.step(5000) && batches < 100000) {
+            ++batches;
+        }
+        CHECK(batches < 100000);
+        CHECK(!session.isRunning());
+        CHECK(session.result().halted);
+        std::vector<std::string> logs = session.drainNewLogs();
+        CHECK(hasLogLine(logs, "[VFS] mount D:\\ (.xiso read-only, 3 files)"));
+        CHECK(hasLogLine(logs, "VFS demo OK"));
+        CHECK(hasLogLine(logs, "readback: CAIRNX-SAVE-0001"));
+        CHECK(hasLogLine(logs, "[FILE] NtWriteFile("));
+        CHECK(session.drainNewLogs().empty());
+        std::vector<std::byte> saved;
+        CHECK(session.vfs().readMemoryFile('U', "save.bin", saved));
+        CHECK(saved.size() == payload.size());
+        std::string savedText;
+        for (const std::byte b : saved) {
+            savedText.push_back(static_cast<char>(std::to_integer<unsigned char>(b)));
+        }
+        CHECK(savedText == payload);
+        CHECK(session.vfs().stat("D:\\data\\hello.txt").size == helloBytes.size());
+        CHECK(session.vfs().memoryFileCount('T') == 0U);
+        // A second start resets the VFS (U:\ save from the previous run is gone).
+        CHECK(session.start(reader, "again.xiso"));
+        CHECK(session.vfs().memoryFileCount('U') == 0U);
+        CHECK(session.vfs().discMounted());
+        CHECK(session.vfs().discFileCount() == 3U);
+    }
+
+    // --- startOwned keeps a reader that would otherwise be temporary ---
+    {
+        std::vector<std::byte> heapImage = buildTreeXisoImage(specs);
+        RuntimeSession session;
+        auto owned = std::make_unique<MemoryReader>(spanOf(heapImage));
+        CHECK(session.startOwned(std::move(owned), "owned.xiso"));
+        CHECK(session.result().vfsMounted);
+        CHECK(session.vfs().discFileCount() == 3U);
+        int batches = 0;
+        while (session.step(5000) && batches < 100000) {
+            ++batches;
+        }
+        CHECK(batches < 100000);
+        CHECK(session.result().halted);
+        CHECK(hasLogLine(session.logs(), "VFS demo OK"));
+        std::vector<std::byte> saved;
+        CHECK(session.vfs().readMemoryFile('U', "save.bin", saved));
+        CHECK(saved.size() == payload.size());
+        CHECK(session.vfs().stat("D:\\data\\hello.txt").exists);
+        // startOwned with a null reader fails cleanly.
+        RuntimeSession other;
+        std::string error;
+        CHECK(!other.startOwned(nullptr, "null.xiso", &error));
+        CHECK(!error.empty());
+    }
+
+    // --- plain .xbe: D:\ stays unmounted, no [VFS] mount lines ---
+    {
+        const std::vector<std::byte> xbeOnly = buildRunnableXbe(
+            buildHelloProgram(), {8, 165, 171, 49},
+            {{kHelloStringVa, "Hello from CAIRNX!\n"},
+             {kFmtStringVa, "alloc ok, sum=%d (0x%X) 100%%\n"},
+             {kFmt2StringVa, "vals: %s|%d|%u|%x|%X|%%\n"},
+             {kStr2Va, "cairn"}});
+        const MemoryReader xbeReader(spanOf(xbeOnly));
+        const RunResult plain = runFromReader(xbeReader, "hello.xbe");
+        CHECK(plain.halted);
+        CHECK(!plain.vfsMounted);
+        CHECK(plain.vfsFileCount == 0U);
+        CHECK(!logContains(plain, "[VFS]"));
+    }
+
+    // --- file calls without an attached VFS return STATUS_NOT_SUPPORTED ---
+    {
+        GuestMemory memory;
+        CpuState cpu;
+        KernelHle hle(memory, cpu, 0x40000U, kTrampolineBase, 64);
+        constexpr std::uint32_t kFrame = 0x03FFFF00U;
+        cpu.esp = kFrame;
+        putGuest32(memory, kFrame, 0x1000U);
+        putGuest32(memory, kFrame + 4U, 0x1100U);
+        for (std::uint32_t i = 1; i < 9; ++i) {
+            putGuest32(memory, kFrame + 4U + i * 4U, 0U);
+        }
+        const KernelHle::DispatchResult r = hle.dispatch(kOrdinalNtCreateFile);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eax == 0xC00000BBU);
+    }
+}
+
 int main() {
     testReaderBasics();
     testXbeRetail();
@@ -3299,6 +4856,12 @@ int main() {
     testNv2a2D();
     testSessionNv2a2D();
     testStatusFrameVideoSummary();
+    testVfsPathNormalization();
+    testVfsXisoTreeAndMount();
+    testVfsTitleUserMemory();
+    testKernelTimersAndMemory();
+    testKernelFileIoUnit();
+    testVfsGuestProgramAndSession();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

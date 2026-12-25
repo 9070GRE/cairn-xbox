@@ -38,4 +38,25 @@ struct XisoInfo {
 // embedded default.xbe when present.
 [[nodiscard]] bool parseXiso(const ByteReader& reader, XisoInfo& out, std::string& error);
 
+// One file inside the XDVDFS directory tree (nested directories included).
+struct XisoFileEntry {
+    std::string path;        // nested relative path with '/' separators (original case)
+    std::uint32_t sector = 0;
+    std::uint32_t size = 0;
+    std::uint64_t offset = 0;  // absolute byte offset of the file data in the image
+};
+
+// Full recursive directory listing used by the phase-6 virtual file system to
+// expose the disc image as D:\. Directory names are validated (no '/', '\\',
+// ':' or '.'/'..') and traversal is bounded by depth/entry/loop guards.
+struct XisoTree {
+    XisoInfo info;
+    std::vector<XisoFileEntry> files;
+    std::uint32_t directoryCount = 0;
+    std::uint32_t skippedEntries = 0;
+    bool truncated = false;  // hit a safety limit before finishing the listing
+};
+
+[[nodiscard]] bool parseXisoTree(const ByteReader& reader, XisoTree& out, std::string& error);
+
 }  // namespace cairn
