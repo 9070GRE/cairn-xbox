@@ -13,7 +13,8 @@ inline constexpr std::uint8_t Rep = 0x02;         // 0xF2 / 0xF3 prefix seen
 inline constexpr std::uint8_t TwoByte = 0x04;     // 0x0F escape (opcode2 is valid)
 inline constexpr std::uint8_t HasModRm = 0x08;    // instruction carries a ModR/M byte
 inline constexpr std::uint8_t RegOperand = 0x10;  // ModR/M mod == 3 (register operand)
-inline constexpr std::uint8_t Terminator = 0x20;  // ends a basic block (branch/call/ret/hlt/int3/string op)
+inline constexpr std::uint8_t Terminator = 0x20;  // ends a basic block (branch/call/ret/hlt/int3/loop/string op)
+inline constexpr std::uint8_t Repne = 0x40;       // 0xF2 prefix seen (REPNE/REPNZ for CMPS/SCAS; REP also set)
 }  // namespace insn_flags
 
 // Phase-9 pre-decoded x86 instruction. Produced once by the interpreter's

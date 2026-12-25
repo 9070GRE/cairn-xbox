@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <span>
@@ -8219,8 +8221,9 @@ void testSaveStateRejection() {
     {
         std::vector<std::uint8_t> bad = goodA;
         // Payload layout: titleId text (4+8) + steps (8) + cpu (40) +
-        // pcrtcIntr (4) + pcrtcIntrEn (4) + pcrtcStart (4).
-        const std::size_t pcrtcStartOffset = kSaveStateHeaderSize + 4U + 8U + 8U + 40U + 8U;
+        // x87 state (8 doubles + 4 u32 = 80, CRNS v2) + pcrtcIntr (4) +
+        // pcrtcIntrEn (4) + pcrtcStart (4).
+        const std::size_t pcrtcStartOffset = kSaveStateHeaderSize + 4U + 8U + 8U + 40U + 80U + 8U;
         CHECK(readLe32(bad, pcrtcStartOffset) == 0x00100000U);
         writeLe32(bad, pcrtcStartOffset, 0x00100001U);  // misaligned -> invalid
         (void)recomputeSaveStateCrc(bad);
@@ -8239,6 +8242,851 @@ void testSaveStateRejection() {
         CHECK(!emptyError.empty());
         CHECK(!empty.saveState(out, &emptyError));
         CHECK(!empty.loadState(goodA, &emptyError));
+    }
+}
+
+// --- Phase 11: x86/x87 instruction expansion and nxdk-compatible kernel HLE ---
+
+void testPhase11X86Instructions() {
+    // REPE CMPSB stops at the first differing byte (ecx not exhausted).
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        const std::vector<std::byte> left = bytesOfString("ABCDX");
+        const std::vector<std::byte> right = bytesOfString("ABCZZ");
+        CHECK(memory.write(0x2000U, std::span<const std::byte>(left.data(), left.size())));
+        CHECK(memory.write(0x2100U, std::span<const std::byte>(right.data(), right.size())));
+        CodeBuilder b;
+        b.emit8(0xFC);  // cld
+        b.emit8(0xBE); b.emit32(0x2000U);
+        b.emit8(0xBF); b.emit32(0x2100U);
+        b.emit8(0xB9); b.emit32(5U);
+        b.emitBytes({0xF3, 0xA6});  // repe cmpsb
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(state.ecx == 1U);
+        CHECK(state.esi == 0x2004U);
+        CHECK(state.edi == 0x2104U);
+        CHECK(!state.flag(cpu_flags::ZF));
+        CHECK(state.flag(cpu_flags::CF));  // 'D' < 'Z'
+    }
+    // REPNE CMPSB stops as soon as two bytes are equal.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        const std::vector<std::byte> left = bytesOfString("ABCD");
+        const std::vector<std::byte> right = bytesOfString("AXCD");
+        CHECK(memory.write(0x2000U, std::span<const std::byte>(left.data(), left.size())));
+        CHECK(memory.write(0x2100U, std::span<const std::byte>(right.data(), right.size())));
+        CodeBuilder b;
+        b.emit8(0xFC);
+        b.emit8(0xBE); b.emit32(0x2000U);
+        b.emit8(0xBF); b.emit32(0x2100U);
+        b.emit8(0xB9); b.emit32(4U);
+        b.emitBytes({0xF2, 0xA6});  // repne cmpsb
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(state.ecx == 3U);
+        CHECK(state.flag(cpu_flags::ZF));
+        CHECK(state.esi == 0x2001U);
+        CHECK(state.edi == 0x2101U);
+    }
+    // REPE SCASD and REPE SCASB.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CHECK(putGuest32(memory, 0x2200U, 5U));
+        CHECK(putGuest32(memory, 0x2204U, 7U));
+        CHECK(putGuest32(memory, 0x2208U, 7U));
+        const std::vector<std::byte> text = bytesOfString("AAAB");
+        CHECK(memory.write(0x2300U, std::span<const std::byte>(text.data(), text.size())));
+        CodeBuilder b;
+        b.emit8(0xFC);
+        b.emit8(0xB8); b.emit32(7U);  // mov eax, 7
+        b.emit8(0xBF); b.emit32(0x2200U);
+        b.emit8(0xB9); b.emit32(3U);
+        b.emitBytes({0xF3, 0xAF});  // repe scasd
+        b.emitBytes({0x31, 0xC0});  // xor eax, eax
+        b.emit8(0xB0); b.emit8(0x41);  // mov al, 'A'
+        b.emit8(0xBF); b.emit32(0x2300U);
+        b.emit8(0xB9); b.emit32(4U);
+        b.emitBytes({0xF3, 0xAE});  // repe scasb
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(state.ecx == 0U);
+        CHECK(state.edi == 0x2304U);
+        CHECK(!state.flag(cpu_flags::ZF));
+    }
+    // IDIV / DIV (32-bit and 8-bit).
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emit8(0xB8); b.emit32(0xFFFFFF9CU);  // mov eax, -100
+        b.emit8(0x99);                         // cdq
+        b.emit8(0xB9); b.emit32(7U);
+        b.emitBytes({0xF7, 0xF9});             // idiv ecx -> eax=-14 edx=-2
+        b.emitBytes({0x89, 0x05}); b.emit32(0x2500U);
+        b.emitBytes({0x89, 0x15}); b.emit32(0x2504U);
+        b.emitBytes({0x31, 0xD2});             // xor edx, edx
+        b.emit8(0xB8); b.emit32(100U);
+        b.emit8(0xB9); b.emit32(7U);
+        b.emitBytes({0xF7, 0xF1});             // div ecx -> eax=14 edx=2
+        b.emitBytes({0x89, 0x05}); b.emit32(0x2508U);
+        b.emitBytes({0x89, 0x15}); b.emit32(0x250CU);
+        b.emit8(0xB8); b.emit32(0xFF9CU);      // eax = 0xFF9C (AX = -100)
+        b.emit8(0xBB); b.emit32(7U);
+        b.emitBytes({0xF6, 0xFB});             // idiv bl -> AL=0xF2 AH=0xFE
+        b.emitBytes({0x89, 0x05}); b.emit32(0x2510U);
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(guestRead32(memory, 0x2500U) == 0xFFFFFFF2U);
+        CHECK(guestRead32(memory, 0x2504U) == 0xFFFFFFFEU);
+        CHECK(guestRead32(memory, 0x2508U) == 14U);
+        CHECK(guestRead32(memory, 0x250CU) == 2U);
+        CHECK((guestRead32(memory, 0x2510U) & 0xFFFFU) == 0xFEF2U);
+    }
+    // Divide error (zero divisor) and quotient overflow fail safely.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emitBytes({0x31, 0xD2});  // xor edx, edx
+        b.emit8(0xB8); b.emit32(10U);
+        b.emitBytes({0x31, 0xC9});  // xor ecx, ecx
+        b.emitBytes({0xF7, 0xF1});  // div ecx
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(!runDirect(memory, state, error));
+        CHECK(error.find("divide error") != std::string::npos);
+    }
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        b.emit8(0xBA); b.emit32(1U);            // mov edx, 1
+        b.emit8(0xB8); b.emit32(0xFFFFFFFFU);  // mov eax, -1
+        b.emit8(0xB9); b.emit32(1U);
+        b.emitBytes({0xF7, 0xF1});             // div ecx -> overflow
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(!runDirect(memory, state, error));
+        CHECK(error.find("divide error") != std::string::npos);
+    }
+    // SETcc, CMOVcc, BSF/BSR, BT/BTS/BTR/BTC (register, immediate and memory forms).
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CHECK(putGuest32(memory, 0x2600U, 0U));
+        CodeBuilder b;
+        b.emitBytes({0x31, 0xC0});  // xor eax, eax
+        b.emitBytes({0x83, 0xF8, 0x01});  // cmp eax, 1 -> CF=1
+        b.emitBytes({0x0F, 0x92, 0xC3});  // setb bl
+        b.emitBytes({0x0F, 0x93, 0xC1});  // setae cl
+        b.emitBytes({0x0F, 0xB6, 0xDB});  // movzx ebx, bl -> 1
+        b.emitBytes({0x0F, 0xB6, 0xC9});  // movzx ecx, cl -> 0
+        b.emit8(0xBA); b.emit32(5U);
+        b.emit8(0xBE); b.emit32(10U);
+        b.emitBytes({0x83, 0xFA, 0x0A});  // cmp edx, 10 -> CF=1
+        b.emitBytes({0x0F, 0x42, 0xCA});  // cmovb ecx, edx -> 5
+        b.emitBytes({0x0F, 0x47, 0xCE});  // cmova ecx, esi -> not taken
+        b.emitBytes({0x89, 0x1D}); b.emit32(0x2500U);
+        b.emitBytes({0x89, 0x0D}); b.emit32(0x2504U);
+        // BSF/BSR on 0x00F000F0 -> 4 and 23
+        b.emit8(0xB8); b.emit32(0x00F000F0U);
+        b.emitBytes({0x0F, 0xBC, 0xC8});  // bsf ecx, eax
+        b.emitBytes({0x0F, 0xBD, 0xD0});  // bsr edx, eax
+        b.emitBytes({0x89, 0x0D}); b.emit32(0x2508U);
+        b.emitBytes({0x89, 0x15}); b.emit32(0x250CU);
+        // BT group on eax=0 with bit 3
+        b.emitBytes({0x31, 0xC0});
+        b.emit8(0xB9); b.emit32(3U);
+        b.emitBytes({0x0F, 0xAB, 0xC8});  // bts eax, ecx -> 8, CF=0
+        b.emitBytes({0x0F, 0x92, 0xC3});  // setc bl
+        b.emitBytes({0x0F, 0xB6, 0xDB});
+        b.emitBytes({0x89, 0x05}); b.emit32(0x2510U);
+        b.emitBytes({0x89, 0x1D}); b.emit32(0x2514U);
+        b.emitBytes({0x0F, 0xBA, 0xE0, 0x03});  // bt eax, 3 -> CF=1
+        b.emitBytes({0x0F, 0x92, 0xC3});
+        b.emitBytes({0x0F, 0xB6, 0xDB});
+        b.emitBytes({0x89, 0x1D}); b.emit32(0x2518U);
+        b.emitBytes({0x0F, 0xB3, 0xC8});  // btr eax, ecx -> 0
+        b.emitBytes({0x0F, 0xBB, 0xC8});  // btc eax, ecx -> 8
+        b.emitBytes({0x89, 0x05}); b.emit32(0x251CU);
+        // BSF zero source sets ZF and leaves the destination unchanged
+        b.emitBytes({0x31, 0xC0});
+        b.emit8(0xB9); b.emit32(0x1234U);
+        b.emitBytes({0x0F, 0xBC, 0xC8});  // bsf ecx, eax
+        b.emitBytes({0x89, 0x0D}); b.emit32(0x2520U);
+        b.emitBytes({0x0F, 0x94, 0xC3});  // setz bl
+        b.emitBytes({0x0F, 0xB6, 0xDB});
+        b.emitBytes({0x89, 0x1D}); b.emit32(0x2524U);
+        // Memory BT: bit index 33 -> dword [0x2604], bit 1
+        b.emit8(0xB9); b.emit32(33U);
+        b.emitBytes({0x0F, 0xAB, 0x0D}); b.emit32(0x2600U);  // bts dword [0x2600], ecx
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(guestRead32(memory, 0x2500U) == 1U);
+        CHECK(guestRead32(memory, 0x2504U) == 5U);
+        CHECK(guestRead32(memory, 0x2508U) == 4U);
+        CHECK(guestRead32(memory, 0x250CU) == 23U);
+        CHECK(guestRead32(memory, 0x2510U) == 8U);
+        CHECK(guestRead32(memory, 0x2514U) == 0U);
+        CHECK(guestRead32(memory, 0x2518U) == 1U);
+        CHECK(guestRead32(memory, 0x251CU) == 8U);
+        CHECK(guestRead32(memory, 0x2520U) == 0x1234U);
+        CHECK(guestRead32(memory, 0x2524U) == 1U);
+        CHECK(guestRead32(memory, 0x2600U) == 0U);
+        CHECK(guestRead32(memory, 0x2604U) == 2U);
+    }
+    // SHLD/SHRD, LOOP/LOOPE/JECXZ, XCHG (reg and memory) and LEA scale combos.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CHECK(putGuest32(memory, 0x2600U, 0xAABBCCDDU));
+        CodeBuilder b;
+        b.emit8(0xB8); b.emit32(0x12345678U);
+        b.emit8(0xB9); b.emit32(0x9ABCDEF7U);
+        b.emitBytes({0x0F, 0xA4, 0xC8, 0x04});  // shld eax, ecx, 4
+        b.emitBytes({0x0F, 0x92, 0xC3});        // setc bl
+        b.emitBytes({0x0F, 0xB6, 0xDB});
+        b.emitBytes({0x89, 0x05}); b.emit32(0x2500U);
+        b.emitBytes({0x89, 0x1D}); b.emit32(0x2504U);
+        b.emit8(0xBA); b.emit32(0x9ABCDEF7U);
+        b.emit8(0xB9); b.emit32(4U);
+        b.emitBytes({0x0F, 0xAD, 0xD0});  // shrd eax, edx, cl
+        b.emitBytes({0x0F, 0x92, 0xC3});  // setc bl
+        b.emitBytes({0x0F, 0xB6, 0xDB});
+        b.emitBytes({0x89, 0x05}); b.emit32(0x2508U);
+        b.emitBytes({0x89, 0x1D}); b.emit32(0x250CU);
+        // LOOP -> eax=5, ecx=0
+        b.emitBytes({0x31, 0xC0});
+        b.emit8(0xB9); b.emit32(5U);
+        const std::size_t loopStart = b.pos();
+        b.emit8(0x40);  // inc eax
+        b.emit8(0xE2);
+        const std::size_t loopRel = b.pos();
+        b.emit8(0);
+        b.patch8(loopRel, static_cast<std::int8_t>(static_cast<std::ptrdiff_t>(loopStart) -
+                                                  static_cast<std::ptrdiff_t>(loopRel + 1)));
+        b.emitBytes({0x89, 0x05}); b.emit32(0x2510U);
+        // LOOPE: eax=1 then cmp 1,2 clears ZF and exits with ecx=2
+        b.emitBytes({0x31, 0xC0});
+        b.emit8(0xB9); b.emit32(3U);
+        const std::size_t loopeStart = b.pos();
+        b.emit8(0x40);  // inc eax
+        b.emitBytes({0x83, 0xF8, 0x02});  // cmp eax, 2
+        b.emit8(0xE1);
+        const std::size_t loopeRel = b.pos();
+        b.emit8(0);
+        b.patch8(loopeRel, static_cast<std::int8_t>(static_cast<std::ptrdiff_t>(loopeStart) -
+                                                   static_cast<std::ptrdiff_t>(loopeRel + 1)));
+        b.emitBytes({0x89, 0x05}); b.emit32(0x2514U);
+        b.emitBytes({0x89, 0x0D}); b.emit32(0x2518U);
+        // JECXZ taken when ecx == 0
+        b.emitBytes({0x31, 0xC9});
+        b.emit8(0xE3);
+        const std::size_t jecxzRel = b.pos();
+        b.emit8(0);
+        b.emit8(0xBB); b.emit32(0x0BADU);  // skipped
+        b.patch8(jecxzRel, 5);
+        b.emit8(0xBB); b.emit32(0x600DU);
+        b.emitBytes({0x89, 0x1D}); b.emit32(0x251CU);
+        // XCHG eax, ebx (0x93) and XCHG [mem], eax (0x87 /r)
+        b.emit8(0xB8); b.emit32(0x11111111U);
+        b.emit8(0xBB); b.emit32(0x22222222U);
+        b.emit8(0x93);
+        b.emitBytes({0x89, 0x05}); b.emit32(0x2520U);
+        b.emitBytes({0x89, 0x1D}); b.emit32(0x2524U);
+        b.emit8(0xB8); b.emit32(0x12345678U);
+        b.emitBytes({0x87, 0x05}); b.emit32(0x2600U);
+        b.emitBytes({0x89, 0x05}); b.emit32(0x2528U);
+        b.emitBytes({0x8B, 0x0D}); b.emit32(0x2600U);
+        b.emitBytes({0x89, 0x0D}); b.emit32(0x252CU);
+        // LEA scale 1/2/4/8 with disp8/disp32
+        b.emit8(0xBB); b.emit32(0x1000U);
+        b.emit8(0xB9); b.emit32(3U);
+        b.emit8(0xBA); b.emit32(0x20U);
+        b.emitBytes({0x8D, 0x44, 0x8B, 0x10});         // lea eax, [ebx+ecx*4+0x10]
+        b.emitBytes({0x89, 0x05}); b.emit32(0x2530U);
+        b.emitBytes({0x8D, 0x74, 0xCB, 0xFC});         // lea esi, [ebx+ecx*8-4]
+        b.emitBytes({0x89, 0x35}); b.emit32(0x2534U);
+        b.emitBytes({0x8D, 0xBC, 0x92}); b.emit32(0x100U);  // lea edi, [edx+edx*4+0x100]
+        b.emitBytes({0x89, 0x3D}); b.emit32(0x2538U);
+        b.emitBytes({0x8D, 0x14, 0x1B});               // lea edx, [ebx+ebx*1]
+        b.emitBytes({0x89, 0x15}); b.emit32(0x253CU);
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(guestRead32(memory, 0x2500U) == 0x23456789U);
+        CHECK(guestRead32(memory, 0x2504U) == 1U);
+        CHECK(guestRead32(memory, 0x2508U) == 0x72345678U);
+        CHECK(guestRead32(memory, 0x250CU) == 1U);
+        CHECK(guestRead32(memory, 0x2510U) == 5U);
+        CHECK(guestRead32(memory, 0x2514U) == 1U);
+        CHECK(guestRead32(memory, 0x2518U) == 2U);
+        CHECK(guestRead32(memory, 0x251CU) == 0x600DU);
+        CHECK(guestRead32(memory, 0x2520U) == 0x22222222U);
+        CHECK(guestRead32(memory, 0x2524U) == 0x11111111U);
+        CHECK(guestRead32(memory, 0x2528U) == 0xAABBCCDDU);
+        CHECK(guestRead32(memory, 0x252CU) == 0x12345678U);
+        CHECK(guestRead32(memory, 0x2530U) == 0x101CU);
+        CHECK(guestRead32(memory, 0x2534U) == 0x1014U);
+        CHECK(guestRead32(memory, 0x2538U) == 0x1A0U);
+        CHECK(guestRead32(memory, 0x253CU) == 0x2000U);
+    }
+}
+
+void testPhase11X87() {
+    GuestMemory memory;
+    CpuState state = makeDirectState();
+    auto putF32 = [&memory](std::uint32_t address, float value) {
+        return putGuest32(memory, address, std::bit_cast<std::uint32_t>(value));
+    };
+    auto putF64 = [&memory](std::uint32_t address, double value) {
+        const std::uint64_t bits = std::bit_cast<std::uint64_t>(value);
+        return putGuest32(memory, address, static_cast<std::uint32_t>(bits)) &&
+               putGuest32(memory, address + 4U, static_cast<std::uint32_t>(bits >> 32));
+    };
+    CHECK(putF32(0x3000U, 2.0F));
+    CHECK(putF32(0x3004U, 3.0F));
+    CHECK(putF32(0x3008U, 1.5F));
+    CHECK(putF32(0x300CU, 2.0F));
+    CHECK(putF32(0x3010U, 3.5F));
+    CHECK(putGuest32(memory, 0x3014U, 0xFFFFFFF9U));  // -7
+    CHECK(putF32(0x3018U, 2.5F));
+    CHECK(putF32(0x301CU, 3.5F));
+    CHECK(putF64(0x3020U, 0.5));
+    CHECK(putF64(0x3028U, 0.25));
+    CHECK(putF32(0x3030U, 1.0F));
+    CHECK(putF32(0x3038U, 2.0F));
+    CHECK(putF32(0x3040U, std::numeric_limits<float>::quiet_NaN()));
+    {
+        const std::array<std::byte, 2> cwDown{std::byte{0x7F}, std::byte{0x07}};  // 0x077F: round down
+        CHECK(memory.write(0x3142U, std::span<const std::byte>(cwDown.data(), cwDown.size())));
+    }
+
+    CodeBuilder b;
+    b.emitBytes({0xDB, 0xE3});  // fninit
+    // (((2.0 + 3.0) - 1.5) * 2.0) / 3.5 = 2.0
+    b.emitBytes({0xD9, 0x05}); b.emit32(0x3000U);  // fld m32 2.0
+    b.emitBytes({0xD8, 0x05}); b.emit32(0x3004U);  // fadd 3.0
+    b.emitBytes({0xD8, 0x25}); b.emit32(0x3008U);  // fsub 1.5
+    b.emitBytes({0xD8, 0x0D}); b.emit32(0x300CU);  // fmul 2.0
+    b.emitBytes({0xD8, 0x35}); b.emit32(0x3010U);  // fdiv 3.5
+    b.emitBytes({0xD9, 0x1D}); b.emit32(0x3100U);  // fstp m32 -> 2.0f
+    b.emitBytes({0xD9, 0x05}); b.emit32(0x3100U);  // fld m32 2.0
+    b.emitBytes({0xD8, 0x05}); b.emit32(0x3100U);  // fadd 2.0 -> 4.0
+    b.emitBytes({0xD9, 0x1D}); b.emit32(0x3104U);  // fstp m32 -> 4.0f
+    b.emitBytes({0xD9, 0xE8});                     // fld1
+    b.emitBytes({0xD9, 0xEE});                     // fldz
+    b.emitBytes({0xDE, 0xC1});                     // faddp st(1), st(0) -> 1.0
+    b.emitBytes({0xD9, 0x1D}); b.emit32(0x3108U);  // fstp m32 -> 1.0f
+    b.emitBytes({0xDB, 0x05}); b.emit32(0x3014U);  // fild m32 -7
+    b.emitBytes({0xDB, 0x1D}); b.emit32(0x310CU);  // fistp m32 -> -7
+    b.emitBytes({0xD9, 0x05}); b.emit32(0x3018U);  // fld 2.5
+    b.emitBytes({0xDB, 0x1D}); b.emit32(0x3110U);  // fistp (nearest even) -> 2
+    b.emitBytes({0xD9, 0x05}); b.emit32(0x301CU);  // fld 3.5
+    b.emitBytes({0xDB, 0x1D}); b.emit32(0x3114U);  // fistp (nearest even) -> 4
+    b.emitBytes({0xDD, 0x05}); b.emit32(0x3020U);  // fld m64 0.5
+    b.emitBytes({0xDC, 0x05}); b.emit32(0x3028U);  // fadd m64 0.25 -> 0.75
+    b.emitBytes({0xDD, 0x1D}); b.emit32(0x3118U);  // fstp m64 -> 0.75
+    // FNSTCW / FLDCW round control word, then round-down mode (0x077F).
+    b.emitBytes({0xD9, 0x3D}); b.emit32(0x3140U);  // fnstcw [0x3140]
+    b.emitBytes({0xD9, 0x2D}); b.emit32(0x3142U);  // fldcw [0x3142] = 0x077F
+    b.emitBytes({0xD9, 0x05}); b.emit32(0x301CU);  // fld 3.5
+    b.emitBytes({0xDB, 0x1D}); b.emit32(0x3144U);  // fistp -> 3 (round down)
+    // FCOM 1.0 vs 2.0 -> less (C0=0x0100)
+    b.emitBytes({0xD9, 0x05}); b.emit32(0x3030U);
+    b.emitBytes({0xD8, 0x15}); b.emit32(0x3038U);  // fcom m32 2.0
+    b.emitBytes({0xDF, 0xE0});                     // fstsw ax
+    b.emitBytes({0x25, 0x00, 0x45, 0x00, 0x00});   // and eax, 0x4500 (C3|C2|C0)
+    b.emitBytes({0x89, 0x05}); b.emit32(0x3120U);
+    // Register FCOM ST(1): 2.0 vs 2.0 -> equal (C3=0x4000)
+    b.emitBytes({0xD9, 0x05}); b.emit32(0x3038U);
+    b.emitBytes({0xD9, 0x05}); b.emit32(0x3038U);
+    b.emitBytes({0xD8, 0xD1});                     // fcom st(1)
+    b.emitBytes({0xDF, 0xE0});
+    b.emitBytes({0x25, 0x00, 0x45, 0x00, 0x00});
+    b.emitBytes({0x89, 0x05}); b.emit32(0x3124U);
+    b.emitBytes({0xD8, 0xD9});                     // fcomp st(1)
+    b.emitBytes({0xDF, 0xE0});
+    b.emitBytes({0x25, 0x00, 0x45, 0x00, 0x00});
+    b.emitBytes({0x89, 0x05}); b.emit32(0x3128U);
+    b.emitBytes({0xDD, 0xD8});                     // fstp st(0) clean up leftover
+    // NaN unordered compare -> C3|C2|C0 = 0x4700
+    b.emitBytes({0xD9, 0x05}); b.emit32(0x3040U);
+    b.emitBytes({0xD9, 0x05}); b.emit32(0x3030U);
+    b.emitBytes({0xD8, 0xD1});                     // fcom st(1)
+    b.emitBytes({0xDF, 0xE0});
+    b.emitBytes({0x25, 0x00, 0x45, 0x00, 0x00});
+    b.emitBytes({0x89, 0x05}); b.emit32(0x312CU);
+    b.emitBytes({0xDD, 0xD8});
+    b.emitBytes({0xDD, 0xD8});
+    // FNINIT again -> status word 0 (empty top=0)
+    b.emitBytes({0xDB, 0xE3});
+    b.emitBytes({0xDF, 0xE0});
+    b.emitBytes({0x89, 0x05}); b.emit32(0x3130U);
+    b.emit8(0xF4);
+    CHECK(loadDirectCode(memory, b.bytes));
+    std::string error;
+    CHECK(runDirect(memory, state, error));
+    CHECK(error.empty());
+    CHECK(guestRead32(memory, 0x3100U) == 0x40000000U);
+    CHECK(guestRead32(memory, 0x3104U) == 0x40800000U);
+    CHECK(guestRead32(memory, 0x3108U) == 0x3F800000U);
+    CHECK(guestRead32(memory, 0x310CU) == 0xFFFFFFF9U);
+    CHECK(guestRead32(memory, 0x3110U) == 2U);
+    CHECK(guestRead32(memory, 0x3114U) == 4U);
+    CHECK(guestRead32(memory, 0x3118U) == 0U);
+    CHECK(guestRead32(memory, 0x311CU) == 0x3FE80000U);  // 0.75 double high
+    CHECK(guestRead16(memory, 0x3140U) == 0x037FU);
+    CHECK(guestRead32(memory, 0x3144U) == 3U);
+    CHECK(guestRead32(memory, 0x3120U) == 0x0100U);
+    CHECK(guestRead32(memory, 0x3124U) == 0x4000U);
+    CHECK(guestRead32(memory, 0x3128U) == 0x4000U);
+    CHECK(guestRead32(memory, 0x312CU) == 0x4500U);
+    CHECK(guestRead32(memory, 0x3130U) == 0U);
+    CHECK(state.x87.controlWord == 0x037FU);
+    CHECK(state.x87.top == 0U);
+    CHECK(state.x87.tagWord == 0xFFFFU);
+
+    // x87 stack overflow fails safely (9th FLD1 on a full stack).
+    {
+        GuestMemory overflowMemory;
+        CpuState overflowState = makeDirectState();
+        CodeBuilder c;
+        for (int i = 0; i < 9; ++i) {
+            c.emitBytes({0xD9, 0xE8});  // fld1
+        }
+        c.emit8(0xF4);
+        CHECK(loadDirectCode(overflowMemory, c.bytes));
+        std::string overflowError;
+        CHECK(!runDirect(overflowMemory, overflowState, overflowError));
+        CHECK(overflowError.find("x87 stack overflow") != std::string::npos);
+    }
+    // x87 stack underflow fails safely (FSTP on an empty stack).
+    {
+        GuestMemory underflowMemory;
+        CpuState underflowState = makeDirectState();
+        CodeBuilder c;
+        c.emitBytes({0xDB, 0xE3});                    // fninit
+        c.emitBytes({0xD9, 0x1D}); c.emit32(0x3100U);  // fstp m32 (empty)
+        c.emit8(0xF4);
+        CHECK(loadDirectCode(underflowMemory, c.bytes));
+        std::string underflowError;
+        CHECK(!runDirect(underflowMemory, underflowState, underflowError));
+        CHECK(underflowError.find("x87 stack underflow") != std::string::npos);
+    }
+    // Unsupported x87 opcode (0xDA) reports UnimplementedOpcode.
+    {
+        GuestMemory daMemory;
+        CpuState daState = makeDirectState();
+        CodeBuilder c;
+        c.emitBytes({0xDA, 0xC0});
+        c.emit8(0xF4);
+        CHECK(loadDirectCode(daMemory, c.bytes));
+        std::string daError;
+        CHECK(!runDirect(daMemory, daState, daError));
+        CHECK(daError.find("0xDA") != std::string::npos);
+    }
+}
+
+void testPhase11KernelOrdinals() {
+    GuestMemory memory;
+    CpuState cpu;
+    KernelHle hle(memory, cpu, 0x20000U, kTrampolineBase, 256);
+    constexpr std::uint32_t kFrameBase = 0x03FFFF00U;
+    auto setArgs = [&cpu, &memory](std::initializer_list<std::uint32_t> args) {
+        cpu.esp = kFrameBase;
+        putGuest32(memory, cpu.esp, 0x00001000U);  // return address
+        std::size_t index = 0;
+        for (std::uint32_t value : args) {
+            putGuest32(memory, cpu.esp + 4U + static_cast<std::uint32_t>(index) * 4U, value);
+            ++index;
+        }
+    };
+    auto putU16 = [&memory](std::uint32_t address, std::uint16_t value) {
+        std::array<std::byte, 2> bytes{static_cast<std::byte>(value & 0xFFU),
+                                       static_cast<std::byte>((value >> 8) & 0xFFU)};
+        return memory.write(address, std::span<const std::byte>(bytes.data(), bytes.size()));
+    };
+    auto putText = [&memory](std::uint32_t address, const std::string& text, bool nul) {
+        std::vector<std::byte> bytes = bytesOfString(text);
+        if (nul) {
+            bytes.push_back(std::byte{0});
+        }
+        return memory.write(address, std::span<const std::byte>(bytes.data(), bytes.size()));
+    };
+    auto putAnsiString = [&memory, &putU16](std::uint32_t address, std::uint32_t buffer,
+                                             std::uint16_t length, std::uint16_t maximum) {
+        return putU16(address, length) && putU16(address + 2U, maximum) &&
+               putGuest32(memory, address + 4U, buffer);
+    };
+
+    // All new ordinals report as implemented (including the data export 322).
+    for (std::uint32_t ordinal :
+         {kOrdinalKeGetCurrentIrql, kOrdinalKeQueryInterruptTime, kOrdinalKeStallExecutionProcessor,
+          kOrdinalKfRaiseIrql, kOrdinalKfLowerIrql, kOrdinalMmGetPhysicalAddress,
+          kOrdinalMmIsAddressValid, kOrdinalMmQueryAllocationSize, kOrdinalNtQueryVirtualMemory,
+          kOrdinalRtlCompareMemory, kOrdinalRtlEqualString, kOrdinalRtlInitUnicodeString,
+          kOrdinalRtlUnicodeStringToAnsiString, kOrdinalXboxHardwareInfo}) {
+        CHECK(KernelHle::isImplementedOrdinal(ordinal));
+    }
+
+    // KeGetCurrentIrql / KfRaiseIrql / KfLowerIrql (fastcall: ECX argument, no stack pop).
+    setArgs({});
+    auto result = hle.dispatch(kOrdinalKeGetCurrentIrql);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(cpu.esp == kFrameBase + 4U);
+    setArgs({});
+    cpu.ecx = 2U;
+    result = hle.dispatch(kOrdinalKfRaiseIrql);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(cpu.esp == kFrameBase + 4U);  // fastcall pops only the return address
+    setArgs({});
+    result = hle.dispatch(kOrdinalKeGetCurrentIrql);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 2U);
+    const KernelHle::HeapState raised = hle.saveHeapState();
+    CHECK(raised.currentIrql == 2U);
+    setArgs({});
+    cpu.ecx = 0xFFU;  // clamped to 31
+    result = hle.dispatch(kOrdinalKfRaiseIrql);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 2U);
+    CHECK(hle.saveHeapState().currentIrql == 31U);
+    setArgs({});
+    cpu.ecx = 0U;
+    result = hle.dispatch(kOrdinalKfLowerIrql);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.esp == kFrameBase + 4U);
+    setArgs({});
+    result = hle.dispatch(kOrdinalKeGetCurrentIrql);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    // Restoring the saved heap state brings the IRQL back to 2.
+    {
+        GuestMemory otherMemory;
+        CpuState otherCpu;
+        KernelHle other(otherMemory, otherCpu, 0x20000U, kTrampolineBase, 64);
+        CHECK(other.restoreHeapState(raised));
+        otherCpu.esp = kFrameBase;
+        putGuest32(otherMemory, kFrameBase, 0x1000U);
+        const KernelHle::DispatchResult irqlResult = other.dispatch(kOrdinalKeGetCurrentIrql);
+        CHECK(irqlResult.exit == ExitReason::None);
+        CHECK(otherCpu.eax == 2U);
+    }
+
+    // Memory helpers: MmAllocateContiguousMemory, MmGetPhysicalAddress,
+    // MmQueryAllocationSize, MmIsAddressValid.
+    setArgs({256U});
+    result = hle.dispatch(kOrdinalMmAllocateContiguousMemory);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint32_t heap = cpu.eax;
+    CHECK(heap >= 0x20000U);
+    setArgs({0x80012340U});
+    result = hle.dispatch(kOrdinalMmGetPhysicalAddress);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0x00012340U);
+    setArgs({heap});
+    result = hle.dispatch(kOrdinalMmGetPhysicalAddress);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == heap);
+    setArgs({heap + 16U});
+    result = hle.dispatch(kOrdinalMmQueryAllocationSize);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 256U);
+    setArgs({0x12345678U});
+    result = hle.dispatch(kOrdinalMmQueryAllocationSize);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    setArgs({heap});
+    result = hle.dispatch(kOrdinalMmIsAddressValid);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 1U);
+    setArgs({0x80020000U});
+    result = hle.dispatch(kOrdinalMmIsAddressValid);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 1U);
+    setArgs({0xFFFFFFF0U});
+    result = hle.dispatch(kOrdinalMmIsAddressValid);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+
+    // NtQueryVirtualMemory: MEMORY_BASIC_INFORMATION (7 DWORDs) for the allocation.
+    setArgs({heap, 0x3800U});
+    result = hle.dispatch(kOrdinalNtQueryVirtualMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(cpu.esp == kFrameBase + 12U);
+    CHECK(guestRead32(memory, 0x3800U) == (heap & ~0xFFFU));
+    CHECK(guestRead32(memory, 0x3804U) == heap);
+    CHECK(guestRead32(memory, 0x3808U) == 0x04U);
+    CHECK(guestRead32(memory, 0x380CU) == 256U);
+    CHECK(guestRead32(memory, 0x3810U) == 0x1000U);
+    CHECK(guestRead32(memory, 0x3814U) == 0x04U);
+    CHECK(guestRead32(memory, 0x3818U) == 0x20000U);
+    setArgs({0xFFFFFF00U, 0x3800U});
+    result = hle.dispatch(kOrdinalNtQueryVirtualMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0xC000000DU);  // STATUS_INVALID_PARAMETER
+
+    // KeQueryInterruptTime (64-bit EDX:EAX) / KeStallExecutionProcessor.
+    setArgs({});
+    result = hle.dispatch(kOrdinalKeQueryInterruptTime);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint64_t interrupt1 =
+        static_cast<std::uint64_t>(cpu.eax) | (static_cast<std::uint64_t>(cpu.edx) << 32);
+    CHECK(interrupt1 > 0U);
+    CHECK(cpu.esp == kFrameBase + 4U);
+    setArgs({1000U});
+    result = hle.dispatch(kOrdinalKeStallExecutionProcessor);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.esp == kFrameBase + 8U);
+    setArgs({});
+    result = hle.dispatch(kOrdinalKeQueryInterruptTime);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint64_t interrupt2 =
+        static_cast<std::uint64_t>(cpu.eax) | (static_cast<std::uint64_t>(cpu.edx) << 32);
+    CHECK(interrupt2 >= interrupt1 + 10000ULL);
+
+    // RtlCompareMemory: leading equal bytes count + out-of-bounds fault.
+    CHECK(putText(0x3000U, "ABCDEF", true));
+    CHECK(putText(0x3100U, "ABCXEF", true));
+    setArgs({0x3000U, 0x3100U, 6U});
+    result = hle.dispatch(kOrdinalRtlCompareMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 3U);
+    setArgs({0x3000U, 0x3100U, 0U});
+    result = hle.dispatch(kOrdinalRtlCompareMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    setArgs({0x03FFFFF0U, 0x3100U, 0x100U});
+    result = hle.dispatch(kOrdinalRtlCompareMemory);
+    CHECK(result.exit == ExitReason::MemoryFault);
+
+    // RtlEqualString: case-sensitive vs case-insensitive and length mismatch.
+    CHECK(putText(0x3200U, "Test", true));
+    CHECK(putText(0x3210U, "test", true));
+    CHECK(putText(0x3220U, "Tes", true));
+    CHECK(putAnsiString(0x3400U, 0x3200U, 4U, 5U));
+    CHECK(putAnsiString(0x3410U, 0x3210U, 4U, 5U));
+    CHECK(putAnsiString(0x3420U, 0x3220U, 3U, 4U));
+    setArgs({0x3400U, 0x3410U, 0U});
+    result = hle.dispatch(kOrdinalRtlEqualString);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    setArgs({0x3400U, 0x3410U, 1U});
+    result = hle.dispatch(kOrdinalRtlEqualString);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 1U);
+    setArgs({0x3400U, 0x3420U, 1U});
+    result = hle.dispatch(kOrdinalRtlEqualString);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(cpu.esp == kFrameBase + 16U);
+
+    // RtlInitUnicodeString: UTF-16 "Hi" -> length 4, max 6, buffer kept.
+    CHECK(putText(0x3300U, "Hi", false));
+    CHECK(putU16(0x3300U, 'H'));
+    CHECK(putU16(0x3302U, 'i'));
+    CHECK(putU16(0x3304U, 0U));
+    setArgs({0x3500U, 0x3300U});
+    result = hle.dispatch(kOrdinalRtlInitUnicodeString);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(guestRead16(memory, 0x3500U) == 4U);
+    CHECK(guestRead16(memory, 0x3502U) == 6U);
+    CHECK(guestRead32(memory, 0x3504U) == 0x3300U);
+    CHECK(cpu.esp == kFrameBase + 12U);
+    setArgs({0x3510U, 0U});
+    result = hle.dispatch(kOrdinalRtlInitUnicodeString);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(guestRead16(memory, 0x3510U) == 0U);
+    CHECK(guestRead16(memory, 0x3512U) == 0U);
+    CHECK(guestRead32(memory, 0x3514U) == 0U);
+
+    // RtlUnicodeStringToAnsiString: allocate and caller-buffer paths.
+    // UTF-16 "Hello" at 0x3600, descriptor at 0x3520.
+    CHECK(putU16(0x3600U, 'H'));
+    CHECK(putU16(0x3602U, 'e'));
+    CHECK(putU16(0x3604U, 'l'));
+    CHECK(putU16(0x3606U, 'l'));
+    CHECK(putU16(0x3608U, 'o'));
+    CHECK(putU16(0x360AU, 0U));
+    CHECK(putAnsiString(0x3520U, 0x3600U, 10U, 12U));
+    const std::size_t allocsBefore = hle.activeAllocations();
+    setArgs({0x3530U, 0x3520U, 1U});
+    result = hle.dispatch(kOrdinalRtlUnicodeStringToAnsiString);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(hle.activeAllocations() == allocsBefore + 1U);
+    CHECK(guestRead16(memory, 0x3530U) == 5U);
+    CHECK(guestRead16(memory, 0x3532U) == 6U);
+    const std::uint32_t ansiBuffer = guestRead32(memory, 0x3534U);
+    CHECK(ansiBuffer >= 0x20000U);
+    CHECK(guestReadString(memory, ansiBuffer, 5) == "Hello");
+    CHECK(guestRead8(memory, ansiBuffer + 5U) == 0U);
+    // Caller-buffer path: buffer at 0x3700 with capacity 8, length 5+1 fits.
+    CHECK(putAnsiString(0x3540U, 0x3700U, 0U, 8U));
+    setArgs({0x3540U, 0x3520U, 0U});
+    result = hle.dispatch(kOrdinalRtlUnicodeStringToAnsiString);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(guestRead16(memory, 0x3540U) == 5U);
+    CHECK(guestRead32(memory, 0x3544U) == 0x3700U);
+    CHECK(guestReadString(memory, 0x3700U, 5) == "Hello");
+    // Too-small caller buffer -> STATUS_BUFFER_TOO_SMALL (0xC0000023).
+    CHECK(putAnsiString(0x3550U, 0x3710U, 0U, 3U));
+    setArgs({0x3550U, 0x3520U, 0U});
+    result = hle.dispatch(kOrdinalRtlUnicodeStringToAnsiString);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0xC0000023U);
+
+    // XboxHardwareInfo (ordinal 322) is a DATA export: the loader patches its
+    // thunk slot to a readable guest RAM struct, not to a trampoline.
+    {
+        XbeOptions options;
+        options.titleId = 0x43525444U;
+        const std::vector<std::byte> xbe =
+            buildRunnableXbe({std::byte{0xF4}}, {322U, 49U}, {}, options);
+        const MemoryReader reader(spanOf(xbe));
+        GuestMemory loadedMemory;
+        LoadedImage image;
+        std::string error;
+        CHECK(loadXbeImage(reader, "crt-data.xbe", loadedMemory, image, error));
+        CHECK(error.empty());
+        CHECK(image.kernelImports.size() == 2U);
+        CHECK(image.kernelImports[0].ordinal == 322U);
+        const std::uint32_t dataAddress = kernelDataAddress(322U);
+        CHECK(dataAddress >= kKernelDataBase);
+        CHECK(dataAddress < kStackBottom);
+        CHECK(image.kernelImports[0].trampolineAddress == dataAddress);
+        CHECK(guestRead32(loadedMemory, image.kernelImports[0].thunkAddress) == dataAddress);
+        CHECK(guestRead32(loadedMemory, dataAddress) == 0U);  // Flags: retail
+        CHECK(guestRead8(loadedMemory, dataAddress + 4U) == 0xA1U);  // GpuRevision
+        CHECK(guestRead8(loadedMemory, dataAddress + 5U) == 0xB1U);  // McpRevision
+        CHECK(guestRead8(loadedMemory, dataAddress + 6U) == 0U);
+        CHECK(guestRead8(loadedMemory, dataAddress + 7U) == 0U);
+        CHECK(image.kernelImports[1].trampolineAddress == kernelTrampolineAddress(49U));
+        CHECK(isKernelDataExport(322U));
+        CHECK(!isKernelDataExport(49U));
+    }
+}
+
+std::vector<std::byte> loadCrtDemoFixture() {
+#ifdef CAIRN_TEST_FIXTURE_DIR
+    const std::filesystem::path fixtureDir = CAIRN_TEST_FIXTURE_DIR;
+#else
+    const std::filesystem::path fixtureDir = std::filesystem::path(__FILE__).parent_path() / "fixtures";
+#endif
+    const std::filesystem::path path = fixtureDir / "CAIRNX-CRT-Demo.xbe";
+    std::ifstream input(path, std::ios::binary);
+    std::vector<std::byte> bytes;
+    if (!input) {
+        return bytes;
+    }
+    input.seekg(0, std::ios::end);
+    const std::streamoff size = input.tellg();
+    if (size <= 0 || size > 1024 * 1024) {
+        return bytes;
+    }
+    input.seekg(0, std::ios::beg);
+    bytes.resize(static_cast<std::size_t>(size));
+    input.read(reinterpret_cast<char*>(bytes.data()), size);
+    if (!input) {
+        bytes.clear();
+    }
+    return bytes;
+}
+
+void testPhase11CrtDemo() {
+    const std::vector<std::byte> xbe = loadCrtDemoFixture();
+    CHECK(xbe.size() == 16384U);
+    if (xbe.empty()) {
+        return;
+    }
+    const GuestSnapshot on = runGuestSnapshot(xbe, true, "CAIRNX-CRT-Demo.xbe");
+    const GuestSnapshot off = runGuestSnapshot(xbe, false, "CAIRNX-CRT-Demo.xbe");
+    checkSnapshotEquivalence(on, off, "CRT-Demo");
+    CHECK(on.halted);
+    CHECK(on.exitReason == "halted");
+    CHECK(on.steps > 250U && on.steps < 600U);
+    CHECK(on.kernelCalls >= 21U);
+    CHECK(on.perf.cacheHits > 0U);
+    CHECK(on.perf.cachedBlocks > 0U);
+    CHECK(off.perf.cacheHits == 0U);
+    CHECK(off.perf.cacheMisses > 0U);
+    CHECK(off.perf.cacheMisses <= off.steps);
+    const std::string expected =
+        "CRT demo: phys=0x00020000 alloc=256 valid=1/0 irql=0/1/0 cmp=16 eq=1/0 "
+        "hw=A1 dot=0x41280000 fcom=0000/0100 fpu=3F800000 qh=3FC00000 dotint=10 "
+        "intout=6 intt=10000/30000 mbi=256 chk=0x188802F8";
+    CHECK(snapshotLogContains(on, expected));
+    CHECK(snapshotLogContains(on, "HalReturnToFirmware(routine=0)"));
+    CHECK(snapshotLogContains(on, "KfRaiseIrql(1) -> 0"));
+    CHECK(snapshotLogContains(on, "RtlUnicodeStringToAnsiString -> \"cairn\" (allocated)"));
+
+    // CRNS v2 save state: x87 FPU state and HLE IRQL round-trip exactly.
+    const MemoryReader reader(spanOf(xbe));
+    RuntimeSession session;
+    CHECK(session.start(reader, "CAIRNX-CRT-Demo.xbe"));
+    int guard = 0;
+    while (session.step(100) && guard < 1000) {
+        ++guard;
+    }
+    CHECK(session.result().halted);
+    CHECK(session.cpu().x87.top == 0U);
+    CHECK(session.cpu().x87.controlWord == 0x037FU);
+    CHECK(session.cpu().x87.statusWord == 0x0100U);  // last FCOMP: less (C0)
+    // The register file still holds the x87 dot product 10.5 (dotOut).
+    bool foundDouble = false;
+    for (double value : session.cpu().x87.regs) {
+        if (value == 10.5) {
+            foundDouble = true;
+        }
+    }
+    CHECK(foundDouble);
+    const X87State savedX87 = session.cpu().x87;
+    std::vector<std::uint8_t> stateBytes;
+    std::string stateError;
+    CHECK(saveState(session, stateBytes, &stateError));
+    CHECK(stateError.empty());
+    session.cpu().x87.top = 5U;
+    session.cpu().x87.controlWord = 0x0000U;
+    session.cpu().x87.statusWord = 0x1234U;
+    for (double& value : session.cpu().x87.regs) {
+        value = 42.0;
+    }
+    CHECK(loadState(session, stateBytes, &stateError));
+    CHECK(stateError.empty());
+    CHECK(session.cpu().x87.top == savedX87.top);
+    CHECK(session.cpu().x87.controlWord == savedX87.controlWord);
+    CHECK(session.cpu().x87.statusWord == savedX87.statusWord);
+    CHECK(session.cpu().x87.tagWord == savedX87.tagWord);
+    for (int i = 0; i < X87State::kStackSize; ++i) {
+        CHECK(session.cpu().x87.regs[i] == savedX87.regs[i]);
     }
 }
 
@@ -8293,6 +9141,10 @@ int main() {
     testHostSaveStore();
     testSaveStateRecovery();
     testSaveStateRejection();
+    testPhase11X86Instructions();
+    testPhase11X87();
+    testPhase11KernelOrdinals();
+    testPhase11CrtDemo();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

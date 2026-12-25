@@ -23,6 +23,8 @@ local.properties
 Thumbs.db
 *.iso
 *.xbe
+# Self-authored synthetic test fixtures (no commercial game data) are tracked.
+!tests/fixtures/*.xbe
 *.bin
 *.rom
 *.img

@@ -16,6 +16,7 @@ namespace cairn {
 //   0x00000000 .. heapBase        loaded XBE headers and sections
 //   heapBase   .. 0x03E00000      HLE heap (bump/free-block allocator)
 //   0x03E00000 .. 0x03E10000      HLE kernel trampolines (one 16-byte slot per ordinal)
+//   0x03E10000 .. 0x03E20000      HLE kernel DATA exports (phase 11: XboxHardwareInfo)
 //   0x03EFF000                    host return sentinel (RET from the entry point stops cleanly)
 //   0x03F00000 .. 0x04000000      guest stack (1 MiB, grows down)
 inline constexpr std::uint32_t kGuestRamSize = 64U * 1024U * 1024U;
@@ -27,9 +28,22 @@ inline constexpr std::uint32_t kTrampolineBase = 0x03E00000U;
 inline constexpr std::uint32_t kTrampolineStride = 16U;
 inline constexpr std::uint32_t kMaxKernelOrdinal = 4096U;
 inline constexpr std::uint32_t kHostExitAddress = 0x03EFF000U;
+// Phase-11 kernel DATA exports (not callable trampolines): thunk slots for
+// these ordinals are patched to readable guest RAM holding the export value.
+inline constexpr std::uint32_t kKernelDataBase = 0x03E10000U;
+inline constexpr std::uint32_t kKernelDataStride = 16U;
+inline constexpr std::uint32_t kOrdinalXboxHardwareInfo = 322U;  // XBOX_HARDWARE_INFO (8 bytes)
 
 [[nodiscard]] constexpr std::uint32_t kernelTrampolineAddress(std::uint32_t ordinal) noexcept {
     return kTrampolineBase + ordinal * kTrampolineStride;
+}
+
+[[nodiscard]] constexpr bool isKernelDataExport(std::uint32_t ordinal) noexcept {
+    return ordinal == kOrdinalXboxHardwareInfo;
+}
+
+[[nodiscard]] constexpr std::uint32_t kernelDataAddress(std::uint32_t ordinal) noexcept {
+    return kKernelDataBase + ordinal * kKernelDataStride;
 }
 
 struct KernelImport {

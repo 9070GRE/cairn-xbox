@@ -84,6 +84,32 @@ bool writeZeros(GuestMemory& memory, std::uint32_t address, std::uint32_t length
     return true;
 }
 
+// Phase 11: writes the initial value of a kernel DATA export at its
+// kernelDataAddress() slot. XboxHardwareInfo is a retail-console description
+// (Flags = 0, GPU revision 0xA1, MCPX revision 0xB1) so homebrew that reads
+// it sees a supported retail machine instead of a devkit or arcade flag.
+bool writeKernelDataExport(GuestMemory& memory, std::uint32_t ordinal, std::string& error) {
+    if (ordinal == kOrdinalXboxHardwareInfo) {
+        const std::uint32_t address = kernelDataAddress(ordinal);
+        if (!writeGuestU32(memory, address, 0U)) {  // Flags: 0 = retail, no devkit/arcade flags
+            error = "failed to write XboxHardwareInfo at " + hex32(address);
+            return false;
+        }
+        std::array<std::byte, 4> revision{};
+        revision[0] = static_cast<std::byte>(0xA1);  // GpuRevision (NV2A A1)
+        revision[1] = static_cast<std::byte>(0xB1);  // McpRevision (MCPX B1)
+        revision[2] = std::byte{0};
+        revision[3] = std::byte{0};
+        if (!memory.write(address + 4U, std::span<const std::byte>(revision.data(), revision.size()))) {
+            error = "failed to write XboxHardwareInfo revisions at " + hex32(address + 4U);
+            return false;
+        }
+        return true;
+    }
+    error = "no kernel data initializer for ordinal " + std::to_string(ordinal);
+    return false;
+}
+
 bool copyRange(const ByteReader& reader,
                std::uint64_t fileOffset,
                GuestMemory& memory,
@@ -286,6 +312,21 @@ bool loadXbeImage(const ByteReader& reader,
             if (ordinal == 0 || ordinal >= kMaxKernelOrdinal) {
                 error = "kernel ordinal out of range: " + std::to_string(ordinal) + " at " + hex32(slot);
                 return false;
+            }
+            if (isKernelDataExport(ordinal)) {
+                // Phase 11: data exports resolve to a readable guest RAM
+                // slot holding the export value (the guest reads/dereferences
+                // the thunk slot as a pointer, it never executes there).
+                if (!writeKernelDataExport(memory, ordinal, error)) {
+                    return false;
+                }
+                const std::uint32_t dataAddress = kernelDataAddress(ordinal);
+                if (!writeGuestU32(memory, slot, dataAddress)) {
+                    error = "failed to patch kernel data thunk slot at " + hex32(slot);
+                    return false;
+                }
+                out.kernelImports.push_back(KernelImport{ordinal, slot, dataAddress});
+                continue;
             }
             const std::uint32_t trampoline = kernelTrampolineAddress(ordinal);
             if (!writeGuestU32(memory, slot, trampoline)) {

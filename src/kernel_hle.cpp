@@ -361,6 +361,20 @@ bool KernelHle::isImplementedOrdinal(std::uint32_t ordinal) noexcept {
         case kOrdinalRtlInitAnsiString:
         case kOrdinalRtlMoveMemory:
         case kOrdinalRtlZeroMemory:
+        case kOrdinalKeGetCurrentIrql:
+        case kOrdinalKeQueryInterruptTime:
+        case kOrdinalKeStallExecutionProcessor:
+        case kOrdinalKfRaiseIrql:
+        case kOrdinalKfLowerIrql:
+        case kOrdinalMmGetPhysicalAddress:
+        case kOrdinalMmIsAddressValid:
+        case kOrdinalMmQueryAllocationSize:
+        case kOrdinalNtQueryVirtualMemory:
+        case kOrdinalRtlCompareMemory:
+        case kOrdinalRtlEqualString:
+        case kOrdinalRtlInitUnicodeString:
+        case kOrdinalRtlUnicodeStringToAnsiString:
+        case kOrdinalXboxHardwareInfo:  // data export (patched by the loader)
         case kOrdinalCairnXidRead:
         case kOrdinalCairnFramePresent:
         case kOrdinalCairnFramePattern:
@@ -1816,6 +1830,357 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             finishStdCall(esp, returnAddress, 8, 0);
             return result;
         }
+        case kOrdinalKeGetCurrentIrql: {
+            addLog("[HLE] KeGetCurrentIrql() -> " + std::to_string(currentIrql_));
+            finishStdCall(esp, returnAddress, 0, currentIrql_);
+            return result;
+        }
+        case kOrdinalKeQueryInterruptTime: {
+            // Interrupt time is a 64-bit 100 ns counter returned in EDX:EAX.
+            // Advance 1 ms per query (same cooperative pattern as KeQuerySystemTime)
+            // so time-based guest loops make progress.
+            systemTime_ += 10000ULL;
+            const std::uint64_t value = systemTime_;
+            addLog("[HLE] KeQueryInterruptTime() -> " + std::to_string(value));
+            finishStdCall64(esp, returnAddress, 0, value);
+            return result;
+        }
+        case kOrdinalKeStallExecutionProcessor: {
+            std::uint32_t microseconds = 0;
+            if (!readArg(0, microseconds)) {
+                return result;
+            }
+            constexpr std::uint64_t kMaxStallUs = 10ULL * 1000ULL * 1000ULL;  // 10 s safety clamp
+            const std::uint64_t capped = std::min<std::uint64_t>(microseconds, kMaxStallUs);
+            systemTime_ += capped * 10ULL;  // 1 us = 10 x 100 ns
+            tickCount_ += capped / 1000ULL;
+            lastPerformanceCounter_ += (capped * kXboxPerformanceFrequency) / 1000000ULL;
+            addLog("[HLE] KeStallExecutionProcessor(" + std::to_string(microseconds) +
+                   " us) -> advanced guest time (non-blocking stub)");
+            finishStdCall(esp, returnAddress, 4, 0);
+            return result;
+        }
+        case kOrdinalKfRaiseIrql: {
+            // FASTCALL: NewIrql is in ECX (no stack argument, pop 0 bytes).
+            const std::uint32_t requested = cpu_.ecx & 0xFFU;
+            const std::uint32_t previous = currentIrql_;
+            currentIrql_ = std::min<std::uint32_t>(requested, 31U);
+            addLog("[HLE] KfRaiseIrql(" + std::to_string(requested) + ") -> " +
+                   std::to_string(previous));
+            finishStdCall(esp, returnAddress, 0, previous);
+            return result;
+        }
+        case kOrdinalKfLowerIrql: {
+            // FASTCALL: NewIrql is in ECX (no stack argument, pop 0 bytes).
+            const std::uint32_t requested = cpu_.ecx & 0xFFU;
+            currentIrql_ = std::min<std::uint32_t>(requested, 31U);
+            addLog("[HLE] KfLowerIrql(" + std::to_string(requested) + ")");
+            finishStdCall(esp, returnAddress, 0, 0);
+            return result;
+        }
+        case kOrdinalMmGetPhysicalAddress: {
+            std::uint32_t address = 0;
+            if (!readArg(0, address)) {
+                return result;
+            }
+            // Xbox kernel virtual addresses live at 0x80000000+ and map
+            // linearly to physical RAM; CAIRNX guest addresses are identity
+            // mapped physical offsets, so both forms are accepted.
+            const std::uint32_t physical =
+                (address >= 0x80000000U) ? (address - 0x80000000U) : address;
+            addLog("[HLE] MmGetPhysicalAddress(" + hex32(address) + ") -> " + hex32(physical));
+            finishStdCall(esp, returnAddress, 4, physical);
+            return result;
+        }
+        case kOrdinalMmIsAddressValid: {
+            std::uint32_t address = 0;
+            if (!readArg(0, address)) {
+                return result;
+            }
+            const bool valid =
+                address < memory_.size() ||
+                (address >= 0x80000000U &&
+                 static_cast<std::uint64_t>(address - 0x80000000U) < memory_.size());
+            addLog(std::string("[HLE] MmIsAddressValid(") + hex32(address) + ") -> " +
+                   (valid ? "1" : "0"));
+            finishStdCall(esp, returnAddress, 4, valid ? 1U : 0U);
+            return result;
+        }
+        case kOrdinalMmQueryAllocationSize: {
+            std::uint32_t address = 0;
+            if (!readArg(0, address)) {
+                return result;
+            }
+            std::uint32_t size = 0;
+            auto it = allocated_.upper_bound(address);
+            if (it != allocated_.begin()) {
+                --it;
+                const std::uint64_t end = static_cast<std::uint64_t>(it->first) + it->second;
+                if (address >= it->first && static_cast<std::uint64_t>(address) < end) {
+                    size = it->second;
+                }
+            }
+            addLog("[HLE] MmQueryAllocationSize(" + hex32(address) + ") -> " + std::to_string(size));
+            finishStdCall(esp, returnAddress, 4, size);
+            return result;
+        }
+        case kOrdinalNtQueryVirtualMemory: {
+            std::uint32_t baseAddress = 0;
+            std::uint32_t memoryInformation = 0;
+            if (!readArg(0, baseAddress) || !readArg(1, memoryInformation)) {
+                return result;
+            }
+            const bool inRam =
+                baseAddress != 0 &&
+                (baseAddress < memory_.size() ||
+                 (baseAddress >= 0x80000000U &&
+                  static_cast<std::uint64_t>(baseAddress - 0x80000000U) < memory_.size()));
+            if (!inRam || memoryInformation == 0) {
+                addLog("[HLE] NtQueryVirtualMemory(" + hex32(baseAddress) + ") -> STATUS_INVALID_PARAMETER");
+                finishStdCall(esp, returnAddress, 8, kStatusInvalidParameter);
+                return result;
+            }
+            const std::uint32_t offset =
+                (baseAddress >= 0x80000000U) ? (baseAddress - 0x80000000U) : baseAddress;
+            const std::uint32_t pageBase = offset & ~(kPageSize - 1U);
+            std::uint32_t allocationBase = pageBase;
+            std::uint32_t regionSize = std::min<std::uint32_t>(
+                kPageSize, static_cast<std::uint32_t>(memory_.size()) - pageBase);
+            auto it = allocated_.upper_bound(offset);
+            if (it != allocated_.begin()) {
+                --it;
+                const std::uint64_t end = static_cast<std::uint64_t>(it->first) + it->second;
+                if (offset >= it->first && static_cast<std::uint64_t>(offset) < end) {
+                    allocationBase = it->first;
+                    regionSize = it->second;
+                }
+            }
+            // MEMORY_BASIC_INFORMATION (Xbox): 7 DWORDs, 28 bytes.
+            const std::uint32_t fields[7] = {
+                pageBase,        // BaseAddress
+                allocationBase,  // AllocationBase
+                0x04U,           // AllocationProtect: PAGE_READWRITE
+                regionSize,      // RegionSize
+                0x1000U,         // State: MEM_COMMIT
+                0x04U,           // Protect: PAGE_READWRITE
+                0x20000U,        // Type: MEM_PRIVATE
+            };
+            for (std::uint32_t i = 0; i < 7U; ++i) {
+                if (!writeU32(memoryInformation + i * 4U, fields[i])) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "NtQueryVirtualMemory: output buffer out of bounds at " +
+                                   hex32(memoryInformation);
+                    return result;
+                }
+            }
+            addLog("[HLE] NtQueryVirtualMemory(" + hex32(baseAddress) + ") -> base=" +
+                   hex32(pageBase) + " size=" + std::to_string(regionSize));
+            finishStdCall(esp, returnAddress, 8, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalRtlCompareMemory: {
+            std::uint32_t source1 = 0;
+            std::uint32_t source2 = 0;
+            std::uint32_t length = 0;
+            if (!readArg(0, source1) || !readArg(1, source2) || !readArg(2, length)) {
+                return result;
+            }
+            constexpr std::uint32_t kMaxCompareLength = 16U * 1024U * 1024U;
+            if (length > kMaxCompareLength ||
+                static_cast<std::uint64_t>(source1) + length > memory_.size() ||
+                static_cast<std::uint64_t>(source2) + length > memory_.size()) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlCompareMemory: guest range out of bounds (a=" + hex32(source1) +
+                               ", b=" + hex32(source2) + ", len=" + std::to_string(length) + ")";
+                return result;
+            }
+            std::uint32_t matched = 0;
+            while (matched < length) {
+                std::uint8_t a = 0;
+                std::uint8_t b = 0;
+                if (!readU8(source1 + matched, a) || !readU8(source2 + matched, b)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "RtlCompareMemory: guest read out of bounds";
+                    return result;
+                }
+                if (a != b) {
+                    break;
+                }
+                ++matched;
+            }
+            addLog("[HLE] RtlCompareMemory(" + hex32(source1) + ", " + hex32(source2) + ", " +
+                   std::to_string(length) + ") -> " + std::to_string(matched));
+            finishStdCall(esp, returnAddress, 12, matched);
+            return result;
+        }
+        case kOrdinalRtlEqualString: {
+            std::uint32_t string1 = 0;
+            std::uint32_t string2 = 0;
+            std::uint32_t caseInsensitive = 0;
+            if (!readArg(0, string1) || !readArg(1, string2) || !readArg(2, caseInsensitive)) {
+                return result;
+            }
+            std::uint16_t length1 = 0;
+            std::uint16_t length2 = 0;
+            std::uint32_t buffer1 = 0;
+            std::uint32_t buffer2 = 0;
+            if (!readU16(string1, length1) || !readU32(string1 + 4U, buffer1) ||
+                !readU16(string2, length2) || !readU32(string2 + 4U, buffer2)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlEqualString: string descriptor out of bounds at " + hex32(string1) +
+                               " / " + hex32(string2);
+                return result;
+            }
+            bool equal = (length1 == length2) &&
+                         (length1 != 0U ? (buffer1 != 0U && buffer2 != 0U) : true);
+            if (equal) {
+                auto lowerAscii = [](std::uint8_t c) -> std::uint8_t {
+                    return (c >= 'A' && c <= 'Z') ? static_cast<std::uint8_t>(c + ('a' - 'A')) : c;
+                };
+                for (std::uint32_t i = 0; i < length1; ++i) {
+                    std::uint8_t a = 0;
+                    std::uint8_t b = 0;
+                    if (!readU8(buffer1 + i, a) || !readU8(buffer2 + i, b)) {
+                        result.exit = ExitReason::MemoryFault;
+                        result.error = "RtlEqualString: string buffer out of bounds";
+                        return result;
+                    }
+                    if (caseInsensitive != 0) {
+                        a = lowerAscii(a);
+                        b = lowerAscii(b);
+                    }
+                    if (a != b) {
+                        equal = false;
+                        break;
+                    }
+                }
+            }
+            addLog("[HLE] RtlEqualString(" + hex32(string1) + ", " + hex32(string2) +
+                   ", ci=" + std::to_string(caseInsensitive) + ") -> " + (equal ? "1" : "0"));
+            finishStdCall(esp, returnAddress, 12, equal ? 1U : 0U);
+            return result;
+        }
+        case kOrdinalRtlInitUnicodeString: {
+            std::uint32_t destination = 0;
+            std::uint32_t source = 0;
+            if (!readArg(0, destination) || !readArg(1, source)) {
+                return result;
+            }
+            std::uint16_t length = 0;
+            if (source != 0) {
+                while (length < 0xFFFEU) {
+                    const std::uint64_t position = static_cast<std::uint64_t>(source) + length;
+                    if (position + 2U > 0xFFFFFFFFULL) {
+                        result.exit = ExitReason::MemoryFault;
+                        result.error = "RtlInitUnicodeString: source address overflow";
+                        return result;
+                    }
+                    std::uint16_t unit = 0;
+                    if (!readU16(static_cast<std::uint32_t>(position), unit)) {
+                        result.exit = ExitReason::MemoryFault;
+                        result.error = "RtlInitUnicodeString: source string out of bounds at " +
+                                       hex32(source);
+                        return result;
+                    }
+                    if (unit == 0) {
+                        break;
+                    }
+                    length = static_cast<std::uint16_t>(length + 2U);
+                }
+            }
+            const std::uint16_t maximum = (source == 0) ? 0U : static_cast<std::uint16_t>(length + 2U);
+            if (!writeU16(destination, length) || !writeU16(destination + 2U, maximum) ||
+                !writeU32(destination + 4U, source)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlInitUnicodeString: destination out of bounds at " + hex32(destination);
+                return result;
+            }
+            addLog("[HLE] RtlInitUnicodeString(" + hex32(destination) + ", " + hex32(source) +
+                   ") bytes=" + std::to_string(length));
+            finishStdCall(esp, returnAddress, 8, 0);
+            return result;
+        }
+        case kOrdinalRtlUnicodeStringToAnsiString: {
+            std::uint32_t destination = 0;
+            std::uint32_t source = 0;
+            std::uint32_t allocateDestination = 0;
+            if (!readArg(0, destination) || !readArg(1, source) ||
+                !readArg(2, allocateDestination)) {
+                return result;
+            }
+            std::uint16_t sourceLength = 0;
+            std::uint16_t sourceMaximum = 0;
+            std::uint32_t sourceBuffer = 0;
+            if (!readU16(source, sourceLength) || !readU16(source + 2U, sourceMaximum) ||
+                !readU32(source + 4U, sourceBuffer)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlUnicodeStringToAnsiString: source descriptor out of bounds";
+                return result;
+            }
+            (void)sourceMaximum;
+            if ((sourceLength & 1U) != 0U) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlUnicodeStringToAnsiString: odd Unicode byte length";
+                return result;
+            }
+            const std::uint32_t charCount = static_cast<std::uint32_t>(sourceLength / 2U);
+            std::string ansi;
+            ansi.reserve(charCount);
+            for (std::uint32_t i = 0; i < charCount; ++i) {
+                std::uint16_t unit = 0;
+                if (!readU16(sourceBuffer + i * 2U, unit)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "RtlUnicodeStringToAnsiString: source buffer out of bounds at " +
+                                   hex32(sourceBuffer);
+                    return result;
+                }
+                ansi.push_back(unit <= 0x7FU ? static_cast<char>(unit) : '?');
+            }
+            std::uint32_t destinationBuffer = 0;
+            std::uint16_t destinationMaximum = 0;
+            bool allocated = false;
+            if (allocateDestination != 0) {
+                destinationBuffer = allocateHeap(charCount + 1U, kDefaultPoolAlignment, heapBase_, heapLimit_);
+                if (destinationBuffer == 0) {
+                    addLog("[HLE] RtlUnicodeStringToAnsiString -> STATUS_NO_MEMORY");
+                    finishStdCall(esp, returnAddress, 12, kStatusNoMemory);
+                    return result;
+                }
+                destinationMaximum = static_cast<std::uint16_t>(charCount + 1U);
+                allocated = true;
+            } else {
+                if (!readU16(destination + 2U, destinationMaximum) ||
+                    !readU32(destination + 4U, destinationBuffer)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "RtlUnicodeStringToAnsiString: destination descriptor out of bounds";
+                    return result;
+                }
+                if (destinationBuffer == 0 || destinationMaximum < charCount + 1U) {
+                    addLog("[HLE] RtlUnicodeStringToAnsiString -> STATUS_BUFFER_TOO_SMALL");
+                    finishStdCall(esp, returnAddress, 12, kStatusBufferTooSmall);
+                    return result;
+                }
+            }
+            for (std::uint32_t i = 0; i < charCount; ++i) {
+                if (!writeU8(destinationBuffer + i, static_cast<std::uint8_t>(ansi[i]))) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "RtlUnicodeStringToAnsiString: destination buffer out of bounds";
+                    return result;
+                }
+            }
+            if (!writeU8(destinationBuffer + charCount, 0) ||
+                !writeU16(destination, static_cast<std::uint16_t>(charCount)) ||
+                !writeU16(destination + 2U, destinationMaximum) ||
+                !writeU32(destination + 4U, destinationBuffer)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "RtlUnicodeStringToAnsiString: destination descriptor out of bounds";
+                return result;
+            }
+            addLog("[HLE] RtlUnicodeStringToAnsiString -> \"" + ansi + "\" (" +
+                   (allocated ? "allocated" : "caller buffer") + ")");
+            finishStdCall(esp, returnAddress, 12, kStatusSuccess);
+            return result;
+        }
         case kOrdinalCairnXidRead: {
             // Stub XID controller read: writes the current shared gamepad
             // state as 8 little-endian u32 words (buttons, lt, rt, lx, ly,
@@ -2081,6 +2446,7 @@ KernelHle::HeapState KernelHle::saveHeapState() const {
     state.apuControl = apu_.readRegister(ApuState::kRegControl);
     state.apuPcmOutVolume = apu_.readRegister(ApuState::kRegPcmOutVolume);
     state.apuSampleRate = apu_.readRegister(ApuState::kRegSampleRate);
+    state.currentIrql = currentIrql_;
     return state;
 }
 
@@ -2113,6 +2479,9 @@ bool KernelHle::isValidHeapState(const HeapState& state) const noexcept {
         state.apuSampleRate > ApuState::kMaxSampleRate) {
         return false;
     }
+    if (state.currentIrql > 31U) {
+        return false;
+    }
     return true;
 }
 
@@ -2143,6 +2512,7 @@ bool KernelHle::restoreHeapState(const HeapState& state) noexcept {
     (void)apu_.writeRegister(ApuState::kRegControl, state.apuControl);
     (void)apu_.writeRegister(ApuState::kRegPcmOutVolume, state.apuPcmOutVolume);
     (void)apu_.writeRegister(ApuState::kRegSampleRate, state.apuSampleRate);
+    currentIrql_ = state.currentIrql;
     return true;
 }
 

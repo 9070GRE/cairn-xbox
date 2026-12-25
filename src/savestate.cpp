@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -280,6 +281,14 @@ bool saveState(RuntimeSession& session,
         payload.u32(cpu.edi);
         payload.u32(cpu.eip);
         payload.u32(cpu.eflags);
+        // Phase 11 (CRNS v2): x87 FPU state — 8 double registers + CW/SW/TAG/TOP.
+        for (int i = 0; i < X87State::kStackSize; ++i) {
+            payload.u64(std::bit_cast<std::uint64_t>(cpu.x87.regs[i]));
+        }
+        payload.u32(cpu.x87.controlWord);
+        payload.u32(cpu.x87.statusWord);
+        payload.u32(cpu.x87.tagWord);
+        payload.u32(cpu.x87.top);
 
         // NV2A 2D register model.
         const Nv2a2DState nv2a = session.nv2a().saveState();
@@ -332,6 +341,7 @@ bool saveState(RuntimeSession& session,
         payload.u32(heap.apuControl);
         payload.u32(heap.apuPcmOutVolume);
         payload.u32(heap.apuSampleRate);
+        payload.u32(heap.currentIrql);
 
         // VirtualFileSystem T:/U: memory files, dirs and open handles.
         const VirtualFileSystem::Snapshot vfsSnapshot = session.vfs().saveMemoryState();
@@ -491,6 +501,29 @@ bool loadState(RuntimeSession& session,
             !reader.u32(cpu.eflags)) {
             return fail(error, "corrupt save state: CPU registers");
         }
+        for (int i = 0; i < X87State::kStackSize; ++i) {
+            std::uint64_t bits = 0;
+            if (!reader.u64(bits)) {
+                return fail(error, "corrupt save state: x87 registers");
+            }
+            cpu.x87.regs[i] = std::bit_cast<double>(bits);
+        }
+        {
+            std::uint32_t cw = 0;
+            std::uint32_t sw = 0;
+            std::uint32_t tw = 0;
+            std::uint32_t top = 0;
+            if (!reader.u32(cw) || !reader.u32(sw) || !reader.u32(tw) || !reader.u32(top)) {
+                return fail(error, "corrupt save state: x87 control/status words");
+            }
+            if (cw > 0xFFFFU || sw > 0xFFFFU || tw > 0xFFFFU || top > 7U) {
+                return fail(error, "corrupt save state: invalid x87 state");
+            }
+            cpu.x87.controlWord = static_cast<std::uint16_t>(cw);
+            cpu.x87.statusWord = static_cast<std::uint16_t>(sw);
+            cpu.x87.tagWord = static_cast<std::uint16_t>(tw);
+            cpu.x87.top = static_cast<std::uint8_t>(top);
+        }
 
         Nv2a2DState nv2a;
         std::uint32_t enabledFlag = 0;
@@ -571,7 +604,8 @@ bool loadState(RuntimeSession& session,
             !reader.u64(heap.kernelCalls) || !reader.u32(heap.framePresentCount) ||
             !reader.u32(heap.patternCount) || !reader.u32(heap.audioSubmitCount) ||
             !reader.u32(heap.audioToneCount) || !reader.u32(heap.apuControl) ||
-            !reader.u32(heap.apuPcmOutVolume) || !reader.u32(heap.apuSampleRate)) {
+            !reader.u32(heap.apuPcmOutVolume) || !reader.u32(heap.apuSampleRate) ||
+            !reader.u32(heap.currentIrql)) {
             return fail(error, "corrupt save state: HLE counters");
         }
         if (!session.kernel().isValidHeapState(heap)) {
@@ -744,6 +778,7 @@ bool loadState(RuntimeSession& session,
         liveCpu.edi = cpu.edi;
         liveCpu.eip = cpu.eip;
         liveCpu.eflags = cpu.eflags;
+        liveCpu.x87 = cpu.x87;
 
         if (!session.nv2a().restoreState(nv2a)) {
             return fail(error, "failed to restore NV2A registers");

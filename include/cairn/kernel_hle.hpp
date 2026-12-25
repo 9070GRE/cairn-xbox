@@ -54,6 +54,23 @@ inline constexpr std::uint32_t kOrdinalRtlInitAnsiString = 289;              // 
 inline constexpr std::uint32_t kOrdinalRtlMoveMemory = 298;                  // VOID NTAPI RtlMoveMemory(PVOID Destination, const VOID* Source, ULONG Length) @12 (RtlCopyMemory is a macro alias for this in nxdk, not a separate export)
 inline constexpr std::uint32_t kOrdinalRtlZeroMemory = 320;                  // VOID NTAPI RtlZeroMemory(VOID* Destination, SIZE_T Length) @8
 
+// Phase-11 xboxkrnl exports (cross-checked against the nxdk xboxkrnl.exe.def
+// ordinals / @N stdcall byte counts and xboxkrnl.h prototypes, and the
+// xboxdevwiki Kernel exports table).
+inline constexpr std::uint32_t kOrdinalKeGetCurrentIrql = 103;           // KIRQL NTAPI KeGetCurrentIrql(void) @0
+inline constexpr std::uint32_t kOrdinalKeQueryInterruptTime = 125;       // ULONGLONG NTAPI KeQueryInterruptTime(void) @0 (EDX:EAX)
+inline constexpr std::uint32_t kOrdinalKeStallExecutionProcessor = 151;  // VOID NTAPI KeStallExecutionProcessor(ULONG MicroSeconds) @4
+inline constexpr std::uint32_t kOrdinalKfRaiseIrql = 160;                // KIRQL FASTCALL KfRaiseIrql(KIRQL NewIrql) (ECX arg, 0 stack bytes)
+inline constexpr std::uint32_t kOrdinalKfLowerIrql = 161;                // VOID FASTCALL KfLowerIrql(KIRQL NewIrql) (ECX arg, 0 stack bytes)
+inline constexpr std::uint32_t kOrdinalMmGetPhysicalAddress = 173;       // ULONG_PTR NTAPI MmGetPhysicalAddress(PVOID BaseAddress) @4
+inline constexpr std::uint32_t kOrdinalMmIsAddressValid = 174;           // BOOLEAN NTAPI MmIsAddressValid(PVOID VirtualAddress) @4
+inline constexpr std::uint32_t kOrdinalMmQueryAllocationSize = 180;      // SIZE_T NTAPI MmQueryAllocationSize(PVOID BaseAddress) @4
+inline constexpr std::uint32_t kOrdinalNtQueryVirtualMemory = 217;       // NTSTATUS NTAPI NtQueryVirtualMemory(PVOID BaseAddress, PMEMORY_BASIC_INFORMATION MemoryInformation) @8
+inline constexpr std::uint32_t kOrdinalRtlCompareMemory = 268;           // SIZE_T NTAPI RtlCompareMemory(const VOID* Source1, const VOID* Source2, SIZE_T Length) @12
+inline constexpr std::uint32_t kOrdinalRtlEqualString = 279;             // BOOLEAN NTAPI RtlEqualString(PSTRING String1, PSTRING String2, BOOLEAN CaseInSensitive) @12
+inline constexpr std::uint32_t kOrdinalRtlInitUnicodeString = 290;       // VOID NTAPI RtlInitUnicodeString(PUNICODE_STRING DestinationString, PCWSTR SourceString) @8
+inline constexpr std::uint32_t kOrdinalRtlUnicodeStringToAnsiString = 308;  // NTSTATUS NTAPI RtlUnicodeStringToAnsiString(PSTRING DestinationString, PUNICODE_STRING SourceString, BOOLEAN AllocateDestinationString) @12
+
 // Hardcoded stock-Xbox KeQueryPerformanceFrequency value (733.33 MHz Pentium
 // III time base, 0x2BB5C755). Games commonly compare against this literal.
 inline constexpr std::uint64_t kXboxPerformanceFrequency = 733333333ULL;
@@ -99,6 +116,7 @@ public:
         std::uint32_t apuControl = 1;
         std::uint32_t apuPcmOutVolume = 0xFFFFFFFFU;
         std::uint32_t apuSampleRate = kAudioSampleRate;
+        std::uint32_t currentIrql = 0;  // phase 11: current IRQL (KeGetCurrentIrql / KfRaiseIrql)
     };
 
     struct DispatchResult {
@@ -238,6 +256,7 @@ private:
     VirtualFileSystem* vfs_ = nullptr;
     std::chrono::steady_clock::time_point perfEpoch_;
     std::uint64_t lastPerformanceCounter_ = 0;
+    std::uint32_t currentIrql_ = 0;  // phase 11: IRQL level (0 = PASSIVE_LEVEL)
 };
 
 }  // namespace cairn

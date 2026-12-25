@@ -37,6 +37,10 @@ else()
     enable_testing()
     add_executable(cairn_tests tests/cairn_tests.cpp)
     target_link_libraries(cairn_tests PRIVATE cairn_core)
+    # Absolute path to the self-authored synthetic fixtures (tests/fixtures/*.xbe)
+    # so the test binary finds them no matter which directory it runs from.
+    target_compile_definitions(cairn_tests PRIVATE
+        CAIRN_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
     add_test(NAME cairn_tests COMMAND cairn_tests)
 
     # Run the tests whenever the test binary is built so regressions surface

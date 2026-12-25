@@ -10,12 +10,14 @@ namespace cairn {
 
 class RuntimeSession;
 
-// Phase 10 save states: a lightweight versioned binary snapshot ("CRNS",
-// version 1) of a live RuntimeSession.
+// Phase 10/11 save states: a lightweight versioned binary snapshot ("CRNS",
+// version 2) of a live RuntimeSession. Version 2 adds the phase-11 x87 FPU
+// state (8 double registers + CW/SW/TAG/TOP) and the HLE current IRQL; v1
+// snapshots are rejected cleanly as an unsupported version.
 //
 // Layout (little-endian):
 //   0   magic[4]      'C' 'R' 'N' 'S'
-//   4   u32 version   1
+//   4   u32 version   2
 //   8   u32 flags     bit 0 = sparse 4 KiB pages may use PackBits RLE
 //   12  u32 payloadSize
 //   16  u32 crc32     CRC-32 (IEEE 802.3) of the payload bytes
@@ -24,9 +26,10 @@ class RuntimeSession;
 //   28  u32 reserved 0
 //   32  payload:
 //       Title ID string, step count, CPU registers (EAX..EDI, EIP, EFLAGS),
+//       x87 FPU state (8 doubles + control/status/tag words + TOP),
 //       Nv2a2D registers (PCRTC_START/INTR, PFB_CFG0, resolution, PRAMDAC,
 //       misc stubs, PFIFO DMA stubs, staged pushbuffer registers),
-//       KernelHle heap/event/counter/APU snapshot,
+//       KernelHle heap/event/counter/APU/IRQL snapshot,
 //       VirtualFileSystem T:/U: memory files, directories and open handles,
 //       sparse guest RAM pages: only 4 KiB pages that contain a non-zero byte
 //       are stored (raw, or PackBits RLE when that is smaller) - a typical
@@ -44,7 +47,7 @@ class RuntimeSession;
 // PGRAPH pushbuffers / rasteriser surfaces, and the host save hook (persisted
 // T:/U: files on disk are not rewritten by a load).
 
-inline constexpr std::uint32_t kSaveStateVersion = 1U;
+inline constexpr std::uint32_t kSaveStateVersion = 2U;
 inline constexpr std::uint32_t kSaveStateHeaderSize = 32U;
 inline constexpr std::uint32_t kSaveStatePageSize = 4096U;
 inline constexpr std::uint32_t kSaveStateFlagSparseRle = 0x00000001U;

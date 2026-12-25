@@ -39,9 +39,22 @@ inline constexpr std::uint32_t DF = 0x0400U;
 inline constexpr std::uint32_t OF = 0x0800U;
 }  // namespace cpu_flags
 
+// Minimal x87 FPU state (phase 11): eight double-precision stack registers
+// addressed relative to TOP, the control/status/tag words and the 3-bit TOP
+// pointer. This is a small correctness-first subset for homebrew/CRT startup,
+// not a full 80-bit extended-precision x87 implementation.
+struct X87State {
+    static constexpr int kStackSize = 8;
+    double regs[kStackSize] = {};        // physical register file, ST(i) = regs[(top + i) & 7]
+    std::uint16_t controlWord = 0x037FU; // default x87 control word after FNINIT
+    std::uint16_t statusWord = 0;        // condition bits (C0-C3) + TOP (bits 11-13)
+    std::uint16_t tagWord = 0xFFFFU;     // 2 bits per physical register, 3 = empty
+    std::uint8_t top = 0;                // stack top index (0..7)
+};
+
 // 32-bit x86 general registers and flags. Register indices follow the x86
 // encoding order (0=EAX, 1=ECX, 2=EDX, 3=EBX, 4=ESP, 5=EBP, 6=ESI, 7=EDI).
-struct CpuState {
+struct CpuState { 
     std::uint32_t eax = 0;
     std::uint32_t ecx = 0;
     std::uint32_t edx = 0;
@@ -52,6 +65,7 @@ struct CpuState {
     std::uint32_t edi = 0;
     std::uint32_t eip = 0;
     std::uint32_t eflags = 0;
+    X87State x87;
 
     [[nodiscard]] std::uint32_t reg(std::uint32_t index) const noexcept;
     [[nodiscard]] std::uint32_t& reg(std::uint32_t index) noexcept;
@@ -166,7 +180,13 @@ private:
     std::uint32_t shiftValue(std::uint8_t subop, std::uint32_t value, std::uint32_t count, int width);
     [[nodiscard]] bool evalCondition(std::uint8_t condition) const;
 
-    void executeStringOp(std::uint8_t opcode, bool opsize16, bool rep);
+    void executeStringOp(std::uint8_t opcode, bool opsize16, bool rep, bool repne);
+
+    // Phase-11 minimal x87 FPU executor for opcodes 0xD8..0xDF (single and
+    // double memory forms, register stack forms, FNINIT, FSTSW AX,
+    // FILD/FISTP, FCOM/FCOMP). Fills failed_/error_ and returns false on an
+    // unsupported form, stack overflow/underflow or memory fault.
+    bool executeX87(const DecodedInsn& insn, const ModRm& m, std::uint32_t startEip);
 
     GuestMemory& memory_;
     CpuState& state_;
