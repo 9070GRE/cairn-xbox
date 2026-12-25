@@ -130,7 +130,7 @@
     <string name="hud_input_none">"无"</string>
 
     <!-- 第四阶段视频与画质设置 -->
-    <string name="quick_menu_video">"🎬 视频 / 画质设置"</string>
+    <string name="quick_menu_video">"⚙ 视频 / 画质设置"</string>
     <string name="video_dialog_title">"视频 / 画质设置"</string>
     <string name="video_scale_label">"分辨率倍率：%1$s"</string>
     <string name="video_scale_0">"0.5x (240p)"</string>

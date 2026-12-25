@@ -130,7 +130,7 @@
     <string name="hud_input_none">"なし"</string>
 
     <!-- フェーズ 4 ビデオ・画質設定 -->
-    <string name="quick_menu_video">"🎬 ビデオ / 画質設定"</string>
+    <string name="quick_menu_video">"⚙ ビデオ / 画質設定"</string>
     <string name="video_dialog_title">"ビデオ / 画質設定"</string>
     <string name="video_scale_label">"解像度スケール: %1$s"</string>
     <string name="video_scale_0">"0.5x (240p)"</string>

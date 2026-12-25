@@ -130,7 +130,7 @@
     <string name="hud_input_none">"없음"</string>
 
     <!-- 4단계 비디오·화질 설정 -->
-    <string name="quick_menu_video">"🎬 비디오 / 화질 설정"</string>
+    <string name="quick_menu_video">"⚙ 비디오 / 화질 설정"</string>
     <string name="video_dialog_title">"비디오 / 화질 설정"</string>
     <string name="video_scale_label">"해상도 스케일: %1$s"</string>
     <string name="video_scale_0">"0.5x (240p)"</string>

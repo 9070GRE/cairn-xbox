@@ -132,7 +132,7 @@
     <string name="hud_input_none">"none"</string>
 
     <!-- Phase 4 video / quality settings -->
-    <string name="quick_menu_video">"🎬 Video / Quality settings"</string>
+    <string name="quick_menu_video">"⚙ Video / Quality settings"</string>
     <string name="video_dialog_title">"Video / Quality settings"</string>
     <string name="video_scale_label">"Resolution scale: %1$s"</string>
     <string name="video_scale_0">"0.5x (240p)"</string>
