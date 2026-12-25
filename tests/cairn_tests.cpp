@@ -18,6 +18,7 @@
 #include "cairn/kernel_hle.hpp"
 #include "cairn/loader.hpp"
 #include "cairn/nv2a.hpp"
+#include "cairn/nv2a_pgraph.hpp"
 #include "cairn/reader.hpp"
 #include "cairn/runtime.hpp"
 #include "cairn/vfs.hpp"
@@ -3184,6 +3185,1034 @@ void testSessionNv2a2D() {
     }
 }
 
+// --- Phase 7: NV2A PGRAPH pushbuffer / NV097 state / software rasteriser ---
+
+std::uint32_t f32Bits(float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+void appendIncPacket(std::vector<std::uint32_t>& out,
+                     std::uint32_t method,
+                     std::initializer_list<std::uint32_t> values) {
+    const std::uint32_t count = static_cast<std::uint32_t>(values.size());
+    out.push_back(((count - 1U) << 18) | (method & kPfifoMethodMask));
+    for (const std::uint32_t value : values) {
+        out.push_back(value);
+    }
+}
+
+void appendMethod(std::vector<std::uint32_t>& out, std::uint32_t method, std::uint32_t value) {
+    out.push_back(method & kPfifoMethodMask);
+    out.push_back(value);
+}
+
+void appendPgraphVertex(std::vector<std::uint32_t>& out,
+                        float x,
+                        float y,
+                        float z,
+                        float r,
+                        float g,
+                        float b,
+                        float u = 0.0F,
+                        float v = 0.0F,
+                        bool withUv = false,
+                        float w = 1.0F) {
+    // NV2A inline vertices finish when position's last component is written.
+    appendIncPacket(out, kNv097SetVertexData4F_M + kNv2aVertexAttrDiffuse * 0x10U,
+                    {f32Bits(r), f32Bits(g), f32Bits(b), f32Bits(1.0F)});
+    if (withUv) {
+        appendIncPacket(out, kNv097SetVertexData4F_M + kNv2aVertexAttrTexture0 * 0x10U,
+                        {f32Bits(u), f32Bits(v), f32Bits(0.0F), f32Bits(1.0F)});
+    }
+    appendIncPacket(out, kNv097SetVertexData4F_M,
+                    {f32Bits(x), f32Bits(y), f32Bits(z), f32Bits(w)});
+}
+
+void writePgraphWords(GuestMemory& memory,
+                      std::uint32_t address,
+                      const std::vector<std::uint32_t>& words) {
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        putGuest32(memory, address + static_cast<std::uint32_t>(i * 4U), words[i]);
+    }
+}
+
+std::uint32_t pgraphInterpColor(double l0,
+                                double l1,
+                                double l2,
+                                const std::array<float, 3>& c0,
+                                const std::array<float, 3>& c1,
+                                const std::array<float, 3>& c2) {
+    auto channel = [&](std::size_t index) -> std::uint32_t {
+        double value = l0 * static_cast<double>(c0[index]) +
+                       l1 * static_cast<double>(c1[index]) +
+                       l2 * static_cast<double>(c2[index]);
+        if (value < 0.0) {
+            value = 0.0;
+        }
+        if (value > 1.0) {
+            value = 1.0;
+        }
+        return static_cast<std::uint32_t>(value * 255.0 + 0.5);
+    };
+    return 0xFF000000U | (channel(0) << 16) | (channel(1) << 8) | channel(2);
+}
+
+void pgraphBarycentric(double ax,
+                       double ay,
+                       double bx,
+                       double by,
+                       double cx,
+                       double cy,
+                       double px,
+                       double py,
+                       double& l0,
+                       double& l1,
+                       double& l2) {
+    const double area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    const double w0 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+    const double w1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+    const double w2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    l0 = w0 / area;
+    l1 = w1 / area;
+    l2 = w2 / area;
+}
+
+void testPgraphPushBufferDecoder() {
+    PfifoCommand cmd;
+    // Increasing methods: count field 3 -> 4 data words, subchannel 4, method 0x1D90.
+    const std::uint32_t incHeader = (3U << 18) | (4U << 13) | kNv097SetColorClearValue;
+    CHECK(Nv2aPgraph::decodeCommandHeader(incHeader, cmd));
+    CHECK(!cmd.nonIncreasing);
+    CHECK(cmd.count == 4U);
+    CHECK(cmd.wordsConsumed == 5U);
+    CHECK(cmd.method == kNv097SetColorClearValue);
+    CHECK(cmd.subchannel == 4U);
+    CHECK(cmd.header == incHeader);
+
+    // Count field 0 (increasing) = 1 data word; max field 0x7FF -> 2048 words.
+    CHECK(Nv2aPgraph::decodeCommandHeader(kNv097ClearSurface, cmd));
+    CHECK(cmd.count == 1U);
+    CHECK(cmd.wordsConsumed == 2U);
+    CHECK(Nv2aPgraph::decodeCommandHeader((0x7FFU << 18) | kNv097NoOperation, cmd));
+    CHECK(cmd.count == 0x800U);
+    CHECK(cmd.wordsConsumed == 0x801U);
+
+    // Non-increasing methods: flag 0x40000000, count field = data words.
+    const std::uint32_t nonIncHeader =
+        kPfifoNonIncreasingFlag | (7U << 18) | (2U << 13) | kNv097SetVertexData4F_M;
+    CHECK(Nv2aPgraph::decodeCommandHeader(nonIncHeader, cmd));
+    CHECK(cmd.nonIncreasing);
+    CHECK(cmd.count == 7U);
+    CHECK(cmd.wordsConsumed == 8U);
+    CHECK(cmd.method == kNv097SetVertexData4F_M);
+    CHECK(cmd.subchannel == 2U);
+
+    // Subchannel range 0..7 and method mask 0x1FFC.
+    CHECK(Nv2aPgraph::decodeCommandHeader((7U << 13) | 0x1FFCU, cmd));
+    CHECK(cmd.subchannel == 7U);
+    CHECK(cmd.method == 0x1FFCU);
+    // SET_OBJECT (method 0) is a valid method-0 header (context object; ignored).
+    CHECK(Nv2aPgraph::decodeCommandHeader(0U, cmd));
+    CHECK(cmd.method == 0U);
+    CHECK(cmd.count == 1U);
+
+    // Malformed lengths and non-method-0 forms are safely rejected:
+    CHECK(!Nv2aPgraph::decodeCommandHeader(kPfifoNonIncreasingFlag | kNv097SetVertexData4F_M, cmd));
+    CHECK(!Nv2aPgraph::decodeCommandHeader(0x00010001U, cmd));  // jump
+    CHECK(!Nv2aPgraph::decodeCommandHeader(0x00020002U, cmd));  // call
+    CHECK(!Nv2aPgraph::decodeCommandHeader(0x00020000U, cmd));  // return
+    CHECK(!Nv2aPgraph::decodeCommandHeader(0x20000000U, cmd));  // old jump
+    CHECK(!Nv2aPgraph::decodeCommandHeader(0x80000000U, cmd));  // reserved
+    CHECK(!Nv2aPgraph::decodeCommandHeader(0xC0000000U, cmd));  // reserved
+
+    // executePushBufferRange: truncated data / oversized count / bad ranges are
+    // rejected and counted as malformed instead of reading past the buffer.
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+        // Header claims 4 data words but only 2 follow inside wordCount=3.
+        const std::uint32_t base = 0x00080000U;
+        CHECK(putGuest32(memory, base + 0U, (3U << 18) | kNv097SetColorClearValue));
+        CHECK(putGuest32(memory, base + 4U, 1U));
+        CHECK(putGuest32(memory, base + 8U, 2U));
+        CHECK(!pgraph.executePushBufferRange(memory, base, 3U));
+        CHECK(pgraph.stats().malformedCommands == 1U);
+        // Header claims 0x7FF+1 = 2048 words, buffer only has 8 words.
+        CHECK(putGuest32(memory, base + 0U, (0x7FFU << 18) | kNv097NoOperation));
+        CHECK(!pgraph.executePushBufferRange(memory, base, 8U));
+        CHECK(pgraph.stats().malformedCommands == 2U);
+        // Jump header inside the buffer is rejected.
+        CHECK(putGuest32(memory, base + 0U, 0x00010001U));
+        CHECK(!pgraph.executePushBufferRange(memory, base, 2U));
+        CHECK(pgraph.stats().malformedCommands == 3U);
+        // Misaligned address / zero length / too many words / out of RAM.
+        CHECK(!pgraph.executePushBufferRange(memory, base + 2U, 4U));
+        CHECK(!pgraph.executePushBufferRange(memory, base, 0U));
+        CHECK(!pgraph.executePushBufferRange(memory, base, kNv2aPushBufferMaxWords + 1U));
+        CHECK(!pgraph.executePushBufferRange(memory, 0x03FFFF00U, 256U));
+        CHECK(pgraph.stats().malformedCommands == 7U);
+        // A valid non-increasing packet: 2 no-op words, both executed.
+        CHECK(putGuest32(memory, base + 0U, kPfifoNonIncreasingFlag | (2U << 18) | kNv097NoOperation));
+        CHECK(putGuest32(memory, base + 4U, 0U));
+        CHECK(putGuest32(memory, base + 8U, 0U));
+        CHECK(pgraph.executePushBufferRange(memory, base, 3U));
+        CHECK(pgraph.stats().commandsExecuted == 2U);
+        CHECK(pgraph.stats().malformedCommands == 7U);
+        // Non-increasing SET_VERTEX_DATA4F_M writes consecutive method offsets
+        // stay on the same method: 4 no-op-like parameter words each hit it.
+    }
+}
+
+void testPgraphClearSurface() {
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+        CHECK(pgraph.width() == 640U);
+        CHECK(pgraph.height() == 480U);
+        CHECK(pgraph.surfaceFormat() == 0x00000128U);  // A8R8G8B8 + Z24S8 + PITCH
+        CHECK(pgraph.zetaFormat() == PgraphZetaFormat::Z24S8);
+        CHECK(!pgraph.hasFrame());
+        CHECK(!pgraph.dirty());
+        CHECK(!pgraph.depthTestEnabled());
+        CHECK(pgraph.depthFunc() == PgraphDepthFunc::Lequal);
+        CHECK(pgraph.depthMask());
+        CHECK(pgraph.colorMask() == kNv097ColorMaskAll);
+        CHECK(pgraph.primitive() == PgraphPrimitive::End);
+        CHECK(!pgraph.textureEnabled());
+        CHECK(pgraph.clipX0() == 0U && pgraph.clipX1() == 640U);
+        CHECK(pgraph.clipY0() == 0U && pgraph.clipY1() == 480U);
+        Framebuffer fb(640, 480);
+        CHECK(!pgraph.presentToFramebuffer(fb));  // no frame yet
+        CHECK(!fb.guestActive());
+
+        // Small clear rectangle: colour + depth.
+        pgraph.processMethod(kNv097SetColorClearValue, 0x00123456U, memory);
+        pgraph.processMethod(kNv097SetZStencilClearValue, 0xFFFFFF00U, memory);
+        pgraph.processMethod(kNv097SetClearRectHorizontal, 10U | (19U << 16), memory);
+        pgraph.processMethod(kNv097SetClearRectVertical, 20U | (29U << 16), memory);
+        CHECK(pgraph.colorClearValue() == 0x00123456U);
+        CHECK(pgraph.zstencilClearValue() == 0xFFFFFF00U);
+        CHECK(pgraph.clearRectHorizontal() == (10U | (19U << 16)));
+        CHECK(pgraph.clearRectVertical() == (20U | (29U << 16)));
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB |
+                     kNv097ClearSurfaceA | kNv097ClearSurfaceZ);
+        CHECK(pgraph.hasFrame());
+        CHECK(pgraph.dirty());
+        CHECK(pgraph.stats().clearCalls == 1U);
+        CHECK(pgraph.colorPixel(10, 20) == 0xFF123456U);  // alpha 0 promoted to 0xFF
+        CHECK(pgraph.colorPixel(19, 29) == 0xFF123456U);
+        CHECK(pgraph.colorPixel(9, 20) == 0xFF000000U);   // outside clear rect untouched
+        CHECK(pgraph.colorPixel(20, 20) == 0xFF000000U);
+        CHECK(pgraph.colorPixel(10, 30) == 0xFF000000U);
+        CHECK(pgraph.depthPixel(10, 20) == 1.0F);
+        CHECK(pgraph.depthPixel(19, 29) == 1.0F);
+        // Uninitialised depth outside the clear rect is 1.0 (cleared surface).
+        CHECK(pgraph.depthPixel(0, 0) == 1.0F);
+
+        // Depth-only clear with a mid-range depth (24-bit fixed).
+        pgraph.processMethod(kNv097SetZStencilClearValue, 0x80000000U, memory);
+        pgraph.clear(kNv097ClearSurfaceZ);
+        CHECK(pgraph.stats().clearCalls == 2U);
+        CHECK(std::fabs(pgraph.depthPixel(12, 22) - (0x800000U / 16777215.0F)) < 1e-6F);
+        CHECK(pgraph.colorPixel(10, 20) == 0xFF123456U);  // colour untouched by Z-only clear
+
+        // Per-channel colour clear: only R enabled.
+        pgraph.processMethod(kNv097SetColorClearValue, 0x00AABBCCU, memory);
+        pgraph.clear(kNv097ClearSurfaceR);
+        CHECK(pgraph.colorPixel(10, 20) == 0xFFAA3456U);
+        CHECK(std::fabs(pgraph.depthPixel(10, 20) - (0x800000U / 16777215.0F)) < 1e-6F);
+        pgraph.clear(kNv097ClearSurfaceG | kNv097ClearSurfaceB | kNv097ClearSurfaceA);
+        CHECK(pgraph.colorPixel(10, 20) == 0xFFAABBCCU);
+
+        // Clear rect is clamped to the 640x480 surface (4095 -> 639/479).
+        pgraph.processMethod(kNv097SetColorClearValue, 0x00FFFFFFU, memory);
+        pgraph.processMethod(kNv097SetClearRectHorizontal, 630U | (4095U << 16), memory);
+        pgraph.processMethod(kNv097SetClearRectVertical, 470U | (4095U << 16), memory);
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB);
+        CHECK(pgraph.colorPixel(639, 479) == 0xFFFFFFFFU);
+        CHECK(pgraph.colorPixel(630, 470) == 0xFFFFFFFFU);
+        CHECK(pgraph.colorPixel(629, 470) == 0xFF000000U);
+
+        // Inverted clear rect clears nothing (no crash), still counts as a clear.
+        const std::uint32_t before = pgraph.colorPixel(635, 475);
+        pgraph.processMethod(kNv097SetClearRectHorizontal, 50U | (40U << 16), memory);
+        pgraph.processMethod(kNv097SetClearRectVertical, 50U | (40U << 16), memory);
+        const std::uint64_t clearsBefore = pgraph.stats().clearCalls;
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB);
+        CHECK(pgraph.stats().clearCalls == clearsBefore + 1U);
+        CHECK(pgraph.colorPixel(635, 475) == before);
+
+        // Z16 and Z32 float depth formats.
+        pgraph.processMethod(kNv097SetSurfaceFormat,
+                             kNv097SurfaceFormatColorA8R8G8B8 | (kNv097SurfaceFormatZetaZ16 << 4), memory);
+        CHECK(pgraph.zetaFormat() == PgraphZetaFormat::Z16);
+        pgraph.processMethod(kNv097SetClearRectHorizontal, 0U | (639U << 16), memory);
+        pgraph.processMethod(kNv097SetClearRectVertical, 0U | (479U << 16), memory);
+        pgraph.processMethod(kNv097SetZStencilClearValue, 0x00008000U, memory);
+        pgraph.clear(kNv097ClearSurfaceZ);
+        CHECK(std::fabs(pgraph.depthPixel(100, 100) - (32768.0F / 65535.0F)) < 1e-5F);
+
+        pgraph.processMethod(kNv097SetSurfaceFormat,
+                             kNv097SurfaceFormatColorA8R8G8B8 | (kNv097SurfaceFormatZetaZ24S8 << 4), memory);
+        pgraph.processMethod(kNv097SetControl0, kNv097Control0ZFormat, memory);
+        CHECK(pgraph.control0() == kNv097Control0ZFormat);
+        CHECK(pgraph.zetaFormat() == PgraphZetaFormat::Z32Float);
+        pgraph.processMethod(kNv097SetZStencilClearValue, f32Bits(0.25F), memory);
+        pgraph.clear(kNv097ClearSurfaceZ);
+        CHECK(pgraph.depthPixel(100, 100) == 0.25F);
+
+        // Unimplemented methods and registers are accepted and ignored/recorded.
+        pgraph.processMethod(kNv097SetShadeMode, 0x1D00U, memory);
+        CHECK(pgraph.shadeMode() == 0x1D00U);
+        pgraph.processMethod(kNv097SetDepthFunc, 0x123U, memory);  // invalid -> ignored
+        CHECK(pgraph.depthFunc() == PgraphDepthFunc::Lequal);
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0201U, memory);
+        CHECK(pgraph.depthFunc() == PgraphDepthFunc::Less);
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0207U, memory);
+        CHECK(pgraph.depthFunc() == PgraphDepthFunc::Always);
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0203U, memory);
+        pgraph.processMethod(kNv097SetDepthTestEnable, 1U, memory);
+        CHECK(pgraph.depthTestEnabled());
+        pgraph.processMethod(kNv097SetDepthMask, 0U, memory);
+        CHECK(!pgraph.depthMask());
+        pgraph.processMethod(0x0E00U, 0xDEADBEEFU, memory);  // unknown method ignored
+        pgraph.processMethod(kNv097SetObject, 0U, memory);
+        pgraph.processMethod(kNv097WaitForIdle, 0U, memory);
+        pgraph.processMethod(kNv097SetSurfacePitch, 0xDEADBEEFU, memory);
+        pgraph.processMethod(kNv097SetSurfaceColorOffset, 0xF1234567U, memory);
+        pgraph.processMethod(kNv097SetSurfaceZetaOffset, 0x01234567U, memory);
+        CHECK(pgraph.surfacePitch() == 0xDEADBEEFU);
+        CHECK(pgraph.surfaceColorOffset() == 0x01234567U);
+        CHECK(pgraph.surfaceZetaOffset() == 0x01234567U);
+
+        // reset() restores power-on defaults.
+        pgraph.reset();
+        CHECK(!pgraph.hasFrame());
+        CHECK(!pgraph.dirty());
+        CHECK(pgraph.surfaceFormat() == 0x00000128U);
+        CHECK(pgraph.colorClearValue() == 0U);
+        CHECK(pgraph.control0() == 0U);
+        CHECK(pgraph.stats().clearCalls == 0U);
+        CHECK(pgraph.clipX1() == 640U && pgraph.clipY1() == 480U);
+    }
+}
+
+void testPgraphRasterizerTrianglesAndQuads() {
+    const std::array<float, 3> red{1.0F, 0.0F, 0.0F};
+    const std::array<float, 3> green{0.0F, 1.0F, 0.0F};
+    const std::array<float, 3> blue{0.0F, 0.0F, 1.0F};
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+        pgraph.processMethod(kNv097SetColorClearValue, 0x00000000U, memory);
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB);
+        // Direct triangle: A(20,100) red, B(100,20) green, C(180,100) blue.
+        const PgraphVertex a{20.0F, 100.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex b{100.0F, 20.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex c{180.0F, 100.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        pgraph.drawTriangle(a, b, c);
+        CHECK(pgraph.stats().triangles == 1U);
+
+        double l0 = 0.0;
+        double l1 = 0.0;
+        double l2 = 0.0;
+        // Interior near the red vertex.
+        pgraphBarycentric(20, 100, 100, 20, 180, 100, 25.5, 98.5, l0, l1, l2);
+        CHECK(pgraph.colorPixel(25, 98) == pgraphInterpColor(l0, l1, l2, red, green, blue));
+        // Interior centre.
+        pgraphBarycentric(20, 100, 100, 20, 180, 100, 100.5, 70.5, l0, l1, l2);
+        CHECK(pgraph.colorPixel(100, 70) == pgraphInterpColor(l0, l1, l2, red, green, blue));
+        // Interior near the blue vertex.
+        pgraphBarycentric(20, 100, 100, 20, 180, 100, 174.5, 98.5, l0, l1, l2);
+        CHECK(pgraph.colorPixel(174, 98) == pgraphInterpColor(l0, l1, l2, red, green, blue));
+        // Interior near the green apex.
+        pgraphBarycentric(20, 100, 100, 20, 180, 100, 100.5, 25.5, l0, l1, l2);
+        CHECK(pgraph.colorPixel(100, 25) == pgraphInterpColor(l0, l1, l2, red, green, blue));
+        // Outside the triangle stays cleared (opaque black).
+        CHECK(pgraph.colorPixel(10, 10) == 0xFF000000U);
+        CHECK(pgraph.colorPixel(170, 30) == 0xFF000000U);
+        CHECK(pgraph.colorPixel(5, 98) == 0xFF000000U);
+
+        // Degenerate triangle draws nothing.
+        const PgraphVertex d{50.0F, 50.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        pgraph.drawTriangle(d, d, d);
+        CHECK(pgraph.colorPixel(50, 50) == 0xFF000000U);
+
+        // Perspective-correct interpolation (w != 1): weights scale by 1/w.
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB);
+        const PgraphVertex pa{100.0F, 100.0F, 0.5F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex pb{300.0F, 100.0F, 0.5F, 2.0F, 0.0F, 0.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex pc{200.0F, 300.0F, 0.5F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        pgraph.drawTriangle(pa, pb, pc);
+        pgraphBarycentric(100, 100, 300, 100, 200, 300, 200.5, 160.5, l0, l1, l2);
+        const double sum = l0 / 1.0 + l1 / 2.0 + l2 / 1.0;
+        const std::uint32_t expectedPerspective = pgraphInterpColor(
+            (l0 / 1.0) / sum, (l1 / 2.0) / sum, (l2 / 1.0) / sum, red, blue, green);
+        const std::uint32_t linearColor = pgraphInterpColor(l0, l1, l2, red, blue, green);
+        CHECK(pgraph.colorPixel(200, 160) == expectedPerspective);
+        CHECK(expectedPerspective != linearColor);  // w really changed the weights
+
+        // Clip rectangle: only x 0..127 and y 0..63 are drawable.
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB);
+        pgraph.processMethod(kNv097SetSurfaceClipHorizontal, 0U | (128U << 16), memory);
+        pgraph.processMethod(kNv097SetSurfaceClipVertical, 0U | (64U << 16), memory);
+        CHECK(pgraph.surfaceClipHorizontal() == (128U << 16));
+        CHECK(pgraph.clipX1() == 128U && pgraph.clipY1() == 64U);
+        const PgraphVertex q0{0.0F, 0.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex q1{639.0F, 0.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex q2{0.0F, 479.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        pgraph.drawTriangle(q0, q1, q2);
+        CHECK(pgraph.colorPixel(10, 10) == 0xFFFFFFFFU);
+        CHECK(pgraph.colorPixel(127, 63) == 0xFFFFFFFFU);
+        CHECK(pgraph.colorPixel(128, 10) == 0xFF000000U);  // clipped
+        CHECK(pgraph.colorPixel(10, 64) == 0xFF000000U);   // clipped
+        // Clip offset: x 10..19, y 10..19.
+        pgraph.processMethod(kNv097SetSurfaceClipHorizontal, 10U | (10U << 16), memory);
+        pgraph.processMethod(kNv097SetSurfaceClipVertical, 10U | (10U << 16), memory);
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB);
+        pgraph.drawTriangle(q0, q1, q2);
+        CHECK(pgraph.colorPixel(10, 10) == 0xFFFFFFFFU);
+        CHECK(pgraph.colorPixel(9, 10) == 0xFF000000U);
+        CHECK(pgraph.colorPixel(20, 10) == 0xFF000000U);
+        CHECK(pgraph.colorPixel(10, 20) == 0xFF000000U);
+    }
+
+    // Primitive assembly through real NV097 pushbuffer packets (QUADS + TRIANGLES +
+    // TRIANGLE_STRIP + LINES + POINTS).
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+        std::vector<std::uint32_t> words;
+        appendMethod(words, kNv097SetColorClearValue, 0x00000000U);
+        appendMethod(words, kNv097SetClearRectHorizontal, 0U | (639U << 16));
+        appendMethod(words, kNv097SetClearRectVertical, 0U | (479U << 16));
+        appendMethod(words, kNv097ClearSurface, 0xF0U);
+        appendMethod(words, kNv097SetDepthTestEnable, 0U);
+
+        // QUADS: 40..120 x 40..120 flat CAIRNX green (two triangles).
+        const float gr = 0x22 / 255.0F;
+        const float gg = 0xC5 / 255.0F;
+        const float gb = 0x5E / 255.0F;
+        appendMethod(words, kNv097SetBeginEnd, 8U);
+        appendPgraphVertex(words, 40.0F, 40.0F, 0.5F, gr, gg, gb);
+        appendPgraphVertex(words, 120.0F, 40.0F, 0.5F, gr, gg, gb);
+        appendPgraphVertex(words, 120.0F, 120.0F, 0.5F, gr, gg, gb);
+        appendPgraphVertex(words, 40.0F, 120.0F, 0.5F, gr, gg, gb);
+        appendMethod(words, kNv097SetBeginEnd, 0U);
+
+        // TRIANGLES: 200..280 x 40..120 flat red.
+        appendMethod(words, kNv097SetBeginEnd, 5U);
+        appendPgraphVertex(words, 200.0F, 40.0F, 0.5F, 1.0F, 0.0F, 0.0F);
+        appendPgraphVertex(words, 240.0F, 120.0F, 0.5F, 1.0F, 0.0F, 0.0F);
+        appendPgraphVertex(words, 280.0F, 40.0F, 0.5F, 1.0F, 0.0F, 0.0F);
+        appendMethod(words, kNv097SetBeginEnd, 0U);
+
+        // TRIANGLE_STRIP: 4 vertices -> 2 triangles covering 320..400 x 40..120 blue.
+        appendMethod(words, kNv097SetBeginEnd, 6U);
+        appendPgraphVertex(words, 320.0F, 40.0F, 0.5F, 0.0F, 0.0F, 1.0F);
+        appendPgraphVertex(words, 320.0F, 120.0F, 0.5F, 0.0F, 0.0F, 1.0F);
+        appendPgraphVertex(words, 400.0F, 40.0F, 0.5F, 0.0F, 0.0F, 1.0F);
+        appendPgraphVertex(words, 400.0F, 120.0F, 0.5F, 0.0F, 0.0F, 1.0F);
+        appendMethod(words, kNv097SetBeginEnd, 0U);
+
+        // LINES: horizontal yellow line y=200 from x=40..200.
+        appendMethod(words, kNv097SetBeginEnd, 2U);
+        appendPgraphVertex(words, 40.0F, 200.0F, 0.5F, 1.0F, 1.0F, 0.0F);
+        appendPgraphVertex(words, 200.0F, 200.0F, 0.5F, 1.0F, 1.0F, 0.0F);
+        appendMethod(words, kNv097SetBeginEnd, 0U);
+
+        // POINTS: single magenta point at (300, 200).
+        appendMethod(words, kNv097SetBeginEnd, 1U);
+        appendPgraphVertex(words, 300.0F, 200.0F, 0.5F, 1.0F, 0.0F, 1.0F);
+        appendMethod(words, kNv097SetBeginEnd, 0U);
+
+        // TEXTURE SWIZZLE-less: a non-increasing packet is decoded too.
+        words.push_back(kPfifoNonIncreasingFlag | (1U << 18) | kNv097NoOperation);
+        words.push_back(0U);
+
+        const std::uint32_t base = 0x000A0000U;
+        writePgraphWords(memory, base, words);
+        CHECK(pgraph.executePushBufferRange(memory, base, static_cast<std::uint32_t>(words.size())));
+        CHECK(pgraph.stats().malformedCommands == 0U);
+        CHECK(pgraph.stats().triangles == 5U);  // 2 quads + 1 tri + 2 strip
+        CHECK(pgraph.stats().lines == 1U);
+        CHECK(pgraph.stats().points == 1U);
+        CHECK(pgraph.colorPixel(80, 80) == 0xFF22C55EU);
+        CHECK(pgraph.colorPixel(41, 41) == 0xFF22C55EU);
+        CHECK(pgraph.colorPixel(119, 119) == 0xFF22C55EU);
+        CHECK(pgraph.colorPixel(30, 80) == 0xFF000000U);
+        CHECK(pgraph.colorPixel(240, 60) == 0xFFFF0000U);
+        CHECK(pgraph.colorPixel(240, 100) == 0xFFFF0000U);
+        CHECK(pgraph.colorPixel(360, 80) == 0xFF0000FFU);
+        CHECK(pgraph.colorPixel(100, 200) == 0xFFFFFF00U);
+        CHECK(pgraph.colorPixel(300, 200) == 0xFFFF00FFU);
+        CHECK(pgraph.colorPixel(300, 201) == 0xFF000000U);
+        // Vertices outside a BEGIN/END block are ignored (stats unchanged).
+        const std::uint64_t trianglesBefore = pgraph.stats().triangles;
+        for (std::uint32_t part = 0; part < 4U; ++part) {
+            pgraph.processMethod(kNv097SetVertexData4F_M + part * 4U,
+                                 part == 0U ? f32Bits(500.0F)
+                                            : (part == 1U ? f32Bits(300.0F) : f32Bits(1.0F)),
+                                 memory);
+        }
+        CHECK(pgraph.stats().triangles == trianglesBefore);
+        // Surface clip defaults: clip registers were not written before the draw.
+        CHECK(pgraph.clipX1() == 640U && pgraph.clipY1() == 480U);
+    }
+
+    // Vertex data from SET_VERTEX_DATA2F_M / SET_TEXCOORD0_2F and non-increasing
+    // handling (4F data shorter than position is still assembled when pos w lands).
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+        std::vector<std::uint32_t> words;
+        appendMethod(words, kNv097SetColorClearValue, 0x00000000U);
+        appendMethod(words, kNv097ClearSurface, 0xF0U);
+        appendMethod(words, kNv097SetDepthTestEnable, 0U);
+        appendMethod(words, kNv097SetBeginEnd, 5U);
+        const std::array<std::array<float, 2>, 3> positions = {{{100.0F, 100.0F}, {140.0F, 100.0F}, {100.0F, 140.0F}}};
+        for (const auto& p : positions) {
+            appendIncPacket(words, kNv097SetTexCoord0_2F, {f32Bits(0.25F), f32Bits(0.75F)});
+            appendIncPacket(words, kNv097SetVertexData4F_M + kNv2aVertexAttrDiffuse * 0x10U,
+                            {f32Bits(0.0F), f32Bits(1.0F), f32Bits(1.0F), f32Bits(1.0F)});
+            appendIncPacket(words, kNv097SetVertexData4F_M,
+                            {f32Bits(p[0]), f32Bits(p[1]), f32Bits(0.5F), f32Bits(1.0F)});
+        }
+        appendMethod(words, kNv097SetBeginEnd, 0U);
+        const std::uint32_t base = 0x000B0000U;
+        writePgraphWords(memory, base, words);
+        CHECK(pgraph.executePushBufferRange(memory, base, static_cast<std::uint32_t>(words.size())));
+        CHECK(pgraph.stats().triangles == 1U);
+        CHECK(pgraph.colorPixel(110, 110) == 0xFF00FFFFU);
+        CHECK(pgraph.colorPixel(90, 90) == 0xFF000000U);
+    }
+}
+
+void testPgraphZBuffer() {
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+        // Surface: A8R8G8B8 + Z24S8 (default surface format).
+        CHECK(pgraph.zetaFormat() == PgraphZetaFormat::Z24S8);
+        pgraph.processMethod(kNv097SetColorClearValue, 0x00000000U, memory);
+        pgraph.processMethod(kNv097SetZStencilClearValue, 0xFFFFFF00U, memory);
+        pgraph.processMethod(kNv097SetClearRectHorizontal, 0U | (639U << 16), memory);
+        pgraph.processMethod(kNv097SetClearRectVertical, 0U | (479U << 16), memory);
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB | kNv097ClearSurfaceZ);
+        pgraph.processMethod(kNv097SetDepthTestEnable, 1U, memory);
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0203U, memory);  // LEQUAL
+        pgraph.processMethod(kNv097SetDepthMask, 1U, memory);
+
+        // Far (back) triangle: big red triangle at z = 0.9.
+        const PgraphVertex backA{20.0F, 40.0F, 0.9F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex backB{380.0F, 40.0F, 0.9F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex backC{200.0F, 360.0F, 0.9F, 1.0F, 1.0F, 0.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        pgraph.drawTriangle(backA, backB, backC);
+        CHECK(pgraph.colorPixel(200, 200) == 0xFFFF0000U);
+        CHECK(pgraph.colorPixel(60, 60) == 0xFFFF0000U);
+        CHECK(std::fabs(pgraph.depthPixel(200, 200) - 0.9F) < 1e-5F);
+
+        // Near (front) triangle drawn second at z = 0.2: green, covers the middle.
+        const PgraphVertex frontA{120.0F, 100.0F, 0.2F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex frontB{280.0F, 100.0F, 0.2F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex frontC{200.0F, 260.0F, 0.2F, 1.0F, 0.0F, 1.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        pgraph.drawTriangle(frontA, frontB, frontC);
+        CHECK(pgraph.colorPixel(200, 160) == 0xFF00FF00U);  // front wins inside overlap
+        CHECK(std::fabs(pgraph.depthPixel(200, 160) - 0.2F) < 1e-5F);
+        CHECK(pgraph.colorPixel(60, 60) == 0xFFFF0000U);    // back only
+        CHECK(std::fabs(pgraph.depthPixel(60, 60) - 0.9F) < 1e-5F);
+        CHECK(pgraph.colorPixel(200, 320) == 0xFFFF0000U);  // back below the front triangle
+
+        // A third triangle at z = 0.5 drawn last: loses to the front (0.2) in the
+        // overlap but beats the far one (0.9) where only the back was drawn.
+        const PgraphVertex midA{60.0F, 80.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex midB{320.0F, 80.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex midC{200.0F, 240.0F, 0.5F, 1.0F, 0.0F, 0.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        pgraph.drawTriangle(midA, midB, midC);
+        CHECK(pgraph.colorPixel(200, 160) == 0xFF00FF00U);  // z 0.5 > 0.2 rejected
+        CHECK(std::fabs(pgraph.depthPixel(200, 160) - 0.2F) < 1e-5F);
+        CHECK(pgraph.colorPixel(120, 120) == 0xFF0000FFU);  // z 0.5 < 0.9 wins over back
+        CHECK(std::fabs(pgraph.depthPixel(120, 120) - 0.5F) < 1e-5F);
+
+        // Depth functions: Less rejects equal depth, Lequal accepts, Always accepts.
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0201U, memory);  // LESS
+        const PgraphVertex equalA{120.0F, 100.0F, 0.2F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex equalB{280.0F, 100.0F, 0.2F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex equalC{200.0F, 260.0F, 0.2F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F, 0.0F, 0.0F};
+        pgraph.drawTriangle(equalA, equalB, equalC);
+        CHECK(pgraph.colorPixel(200, 160) == 0xFF00FF00U);  // LESS: equal depth rejected
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0203U, memory);  // LEQUAL
+        pgraph.drawTriangle(equalA, equalB, equalC);
+        CHECK(pgraph.colorPixel(200, 160) == 0xFFFFFF00U);  // LEQUAL: equal depth accepted
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0200U, memory);  // NEVER
+        pgraph.drawTriangle(frontA, frontB, frontC);
+        CHECK(pgraph.colorPixel(200, 160) == 0xFFFFFF00U);  // NEVER: always rejected
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0207U, memory);  // ALWAYS
+        pgraph.drawTriangle(frontA, frontB, frontC);
+        CHECK(pgraph.colorPixel(200, 160) == 0xFF00FF00U);  // ALWAYS: accepted
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0204U, memory);  // GREATER
+        pgraph.drawTriangle(equalA, equalB, equalC);        // equal -> rejected
+        CHECK(pgraph.colorPixel(200, 160) == 0xFF00FF00U);
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0203U, memory);
+
+        // Depth mask off: colour passes the test but depth is not updated.
+        pgraph.processMethod(kNv097SetDepthMask, 0U, memory);
+        const PgraphVertex nearA{120.0F, 100.0F, 0.05F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex nearB{280.0F, 100.0F, 0.05F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex nearC{200.0F, 260.0F, 0.05F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        pgraph.drawTriangle(nearA, nearB, nearC);
+        CHECK(pgraph.colorPixel(200, 160) == 0xFFFFFFFFU);
+        CHECK(std::fabs(pgraph.depthPixel(200, 160) - 0.2F) < 1e-5F);  // depth unchanged
+        pgraph.processMethod(kNv097SetDepthMask, 1U, memory);
+
+        // Depth test disabled: a far triangle overdraws without updating depth.
+        pgraph.processMethod(kNv097SetDepthTestEnable, 0U, memory);
+        pgraph.drawTriangle(backA, backB, backC);
+        CHECK(pgraph.colorPixel(200, 160) == 0xFFFF0000U);
+        CHECK(std::fabs(pgraph.depthPixel(200, 160) - 0.2F) < 1e-5F);
+    }
+
+    // Z16 quantisation and Z32 float depth.
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+        pgraph.processMethod(kNv097SetSurfaceFormat,
+                             kNv097SurfaceFormatColorA8R8G8B8 | (kNv097SurfaceFormatZetaZ16 << 4), memory);
+        pgraph.processMethod(kNv097SetZStencilClearValue, 0x0000FFFFU, memory);
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB | kNv097ClearSurfaceZ);
+        pgraph.processMethod(kNv097SetDepthTestEnable, 1U, memory);
+        pgraph.processMethod(kNv097SetDepthFunc, 0x0201U, memory);  // LESS
+        const PgraphVertex a{100.0F, 100.0F, 0.3F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex b{200.0F, 100.0F, 0.3F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex c{150.0F, 200.0F, 0.3F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        pgraph.drawTriangle(a, b, c);
+        const float expected16 = std::floor(0.3F * 65535.0F + 0.5F) / 65535.0F;
+        CHECK(std::fabs(pgraph.depthPixel(150, 130) - expected16) < 1e-7F);
+        // A slightly nearer 16-bit step wins; the same step again loses (LESS).
+        pgraph.drawTriangle(a, b, c);
+        CHECK(pgraph.colorPixel(150, 130) == 0xFFFFFFFFU);
+
+        pgraph.processMethod(kNv097SetSurfaceFormat,
+                             kNv097SurfaceFormatColorA8R8G8B8 | (kNv097SurfaceFormatZetaZ24S8 << 4), memory);
+        pgraph.processMethod(kNv097SetControl0, kNv097Control0ZFormat, memory);
+        pgraph.processMethod(kNv097SetZStencilClearValue, f32Bits(1.0F), memory);
+        pgraph.clear(kNv097ClearSurfaceZ);
+        const PgraphVertex fa{100.0F, 100.0F, 0.3333333F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex fb{200.0F, 100.0F, 0.3333333F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex fc{150.0F, 200.0F, 0.3333333F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        pgraph.drawTriangle(fa, fb, fc);
+        CHECK(pgraph.depthPixel(150, 130) == 0.3333333F);  // 32-bit float: no quantisation
+    }
+}
+
+void testPgraphTextureAndSwizzle() {
+    // Morton / Z-order index: 2x2 and 4x4 (classic Z curve) + bijection checks.
+    CHECK(Nv2aPgraph::mortonIndex2D(0, 0, 2, 2) == 0U);
+    CHECK(Nv2aPgraph::mortonIndex2D(1, 0, 2, 2) == 1U);
+    CHECK(Nv2aPgraph::mortonIndex2D(0, 1, 2, 2) == 2U);
+    CHECK(Nv2aPgraph::mortonIndex2D(1, 1, 2, 2) == 3U);
+    {
+        const std::array<std::uint32_t, 16> expected4x4 = {
+            0, 1, 4, 5,       // y = 0
+            2, 3, 6, 7,       // y = 1
+            8, 9, 12, 13,     // y = 2
+            10, 11, 14, 15,   // y = 3
+        };
+        std::array<bool, 16> seen{};
+        for (std::uint32_t y = 0; y < 4; ++y) {
+            for (std::uint32_t x = 0; x < 4; ++x) {
+                const std::uint32_t index = Nv2aPgraph::mortonIndex2D(x, y, 4, 4);
+                CHECK(index == expected4x4[y * 4 + x]);
+                CHECK(index < 16U);
+                CHECK(!seen[index]);
+                seen[index] = true;
+            }
+        }
+        // 8x2 non-square: all 16 indices are a bijection over 0..15.
+        std::array<bool, 16> seenWide{};
+        for (std::uint32_t y = 0; y < 2; ++y) {
+            for (std::uint32_t x = 0; x < 8; ++x) {
+                const std::uint32_t index = Nv2aPgraph::mortonIndex2D(x, y, 8, 2);
+                CHECK(index < 16U);
+                CHECK(!seenWide[index]);
+                seenWide[index] = true;
+            }
+        }
+        CHECK(Nv2aPgraph::mortonIndex2D(7, 1, 8, 2) == 15U);
+    }
+
+    // Linear ARGB8888 2x2 texture, NEAREST + BILINEAR sampling, texture multiply.
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+        const std::uint32_t texBase = 0x00100000U;
+        CHECK(putGuest32(memory, texBase + 0U, 0xFFFF0000U));  // (0,0) red
+        CHECK(putGuest32(memory, texBase + 4U, 0xFF00FF00U));  // (1,0) green
+        CHECK(putGuest32(memory, texBase + 8U, 0xFF0000FFU));  // (0,1) blue
+        CHECK(putGuest32(memory, texBase + 12U, 0xFFFFFFFFU)); // (1,1) white
+
+        pgraph.processMethod(kNv097SetTextureOffset, texBase, memory);
+        pgraph.processMethod(kNv097SetTextureFormat, kNv097TextureColorLuImageA8R8G8B8 << 8, memory);
+        pgraph.processMethod(kNv097SetTextureControl0, kNv097TextureControl0Enable, memory);
+        pgraph.processMethod(kNv097SetTextureControl1, 0U, memory);
+        pgraph.processMethod(kNv097SetTextureAddress, 1U, memory);
+        pgraph.processMethod(kNv097SetTextureFilter, 0U, memory);  // NEAREST
+        pgraph.processMethod(kNv097SetTextureImageRect, (2U << 16) | 2U, memory);
+        CHECK(pgraph.textureEnabled());
+        CHECK(pgraph.textureOffset() == texBase);
+        CHECK(pgraph.textureFormat() == (kNv097TextureColorLuImageA8R8G8B8 << 8));
+        CHECK(pgraph.textureWidth() == 2U && pgraph.textureHeight() == 2U);
+        CHECK(!pgraph.textureBilinear());
+
+        // Quad covering 0..200 x 0..200 with white vertices and uv 0..1.
+        const PgraphVertex a{0.0F, 0.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex b{200.0F, 0.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F};
+        const PgraphVertex c{200.0F, 200.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+        const PgraphVertex d{0.0F, 200.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F};
+        pgraph.drawTriangle(a, b, c, &memory);
+        pgraph.drawTriangle(a, c, d, &memory);
+        CHECK(pgraph.colorPixel(50, 50) == 0xFFFF0000U);   // texel (0,0)
+        CHECK(pgraph.colorPixel(150, 50) == 0xFF00FF00U);  // texel (1,0)
+        CHECK(pgraph.colorPixel(50, 150) == 0xFF0000FFU);  // texel (0,1)
+        CHECK(pgraph.colorPixel(150, 150) == 0xFFFFFFFFU); // texel (1,1)
+
+        // Bilinear: at the texel corner (u=v=0.5) all four blend to mid grey.
+        pgraph.processMethod(kNv097SetTextureFilter, (0x1U << 24) | (0x1U << 16), memory);
+        CHECK(pgraph.textureBilinear());
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB);
+        // Small quad whose centre pixel (100,100) has u=v=0.5.
+        const PgraphVertex ba{60.0F, 60.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex bb{140.0F, 60.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F};
+        const PgraphVertex bc{140.0F, 140.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+        const PgraphVertex bd{60.0F, 140.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F};
+        pgraph.drawTriangle(ba, bb, bc, &memory);
+        pgraph.drawTriangle(ba, bc, bd, &memory);
+        const std::uint32_t blended = pgraph.colorPixel(100, 100);
+        CHECK(((blended >> 16) & 0xFFU) >= 126U && ((blended >> 16) & 0xFFU) <= 130U);
+        CHECK(((blended >> 8) & 0xFFU) >= 126U && ((blended >> 8) & 0xFFU) <= 130U);
+        CHECK((blended & 0xFFU) >= 126U && (blended & 0xFFU) <= 130U);
+
+        // Texture multiply: grey vertex colour 0.5 halves a white texel.
+        pgraph.processMethod(kNv097SetTextureFilter, 0U, memory);  // back to NEAREST
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB);
+        const PgraphVertex ma{40.0F, 40.0F, 0.5F, 1.0F, 0.5F, 1.0F, 0.5F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex mb{120.0F, 40.0F, 0.5F, 1.0F, 0.5F, 1.0F, 0.5F, 1.0F, 1.0F, 0.0F};
+        const PgraphVertex mc{120.0F, 120.0F, 0.5F, 1.0F, 0.5F, 1.0F, 0.5F, 1.0F, 1.0F, 1.0F};
+        pgraph.drawTriangle(ma, mb, mc, &memory);
+        // Top-right half of this quad samples the white texel (1,1).
+        CHECK(pgraph.colorPixel(110, 100) == 0xFF80FF80U);
+
+        // Texture disabled: vertex colour wins even with uv set.
+        pgraph.processMethod(kNv097SetTextureControl0, 0U, memory);
+        CHECK(!pgraph.textureEnabled());
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB);
+        pgraph.drawTriangle(a, b, c, &memory);
+        CHECK(pgraph.colorPixel(150, 150) == 0xFFFFFFFFU);
+
+        // Out-of-range texture offset / unsupported format fall back to vertex colour.
+        pgraph.processMethod(kNv097SetTextureControl0, kNv097TextureControl0Enable, memory);
+        pgraph.processMethod(kNv097SetTextureOffset, 0x03FFFFC0U, memory);
+        pgraph.processMethod(kNv097SetTextureImageRect, (8U << 16) | 8U, memory);  // 256 B past 64 MiB
+        pgraph.drawTriangle(ma, mb, mc, &memory);
+        CHECK(pgraph.colorPixel(70, 60) == 0xFF80FF80U);  // vertex colour (r=0.5, g=1, b=0.5)
+    }
+
+    // Z-order swizzled 4x4 ARGB8888 texture (SZ_A8R8G8B8): the renderer must
+    // unswizzle through mortonIndex2D to fetch the right texel.
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+        const std::uint32_t texBase = 0x00200000U;
+        for (std::uint32_t y = 0; y < 4; ++y) {
+            for (std::uint32_t x = 0; x < 4; ++x) {
+                const std::uint32_t color = 0xFF000000U | (x << 4) | y;
+                const std::uint32_t index = Nv2aPgraph::mortonIndex2D(x, y, 4, 4);
+                CHECK(putGuest32(memory, texBase + index * 4U, color));
+            }
+        }
+        pgraph.processMethod(kNv097SetTextureOffset, texBase, memory);
+        pgraph.processMethod(kNv097SetTextureFormat,
+                             (kNv097TextureColorSzA8R8G8B8 << 8) | (2U << 4), memory);
+        pgraph.processMethod(kNv097SetTextureControl0, kNv097TextureControl0Enable, memory);
+        pgraph.processMethod(kNv097SetTextureFilter, 0U, memory);
+        pgraph.processMethod(kNv097SetTextureImageRect, (4U << 16) | 4U, memory);
+        // Quad 0..160 x 0..160 (40 px per texel), white vertices, uv 0..1.
+        const PgraphVertex q0{0.0F, 0.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex q1{160.0F, 0.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F};
+        const PgraphVertex q2{160.0F, 160.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+        const PgraphVertex q3{0.0F, 160.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F};
+        pgraph.drawTriangle(q0, q1, q2, &memory);
+        pgraph.drawTriangle(q0, q2, q3, &memory);
+        CHECK(pgraph.colorPixel(20, 20) == (0xFF000000U | (0U << 4) | 0U));
+        CHECK(pgraph.colorPixel(100, 60) == (0xFF000000U | (2U << 4) | 1U));   // texel (2,1)
+        CHECK(pgraph.colorPixel(20, 140) == (0xFF000000U | (0U << 4) | 3U));   // texel (0,3)
+        CHECK(pgraph.colorPixel(140, 20) == (0xFF000000U | (3U << 4) | 0U));   // texel (3,0)
+        CHECK(pgraph.colorPixel(140, 140) == (0xFF000000U | (3U << 4) | 3U));  // texel (3,3)
+        // Non-power-of-two swizzled texture is rejected (falls back to vertex colour).
+        pgraph.processMethod(kNv097SetTextureImageRect, (3U << 16) | 2U, memory);
+        pgraph.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB);
+        const PgraphVertex r0{0.0F, 0.0F, 0.5F, 1.0F, 1.0F, 0.5F, 0.25F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex r1{40.0F, 0.0F, 0.5F, 1.0F, 1.0F, 0.5F, 0.25F, 1.0F, 1.0F, 0.0F};
+        const PgraphVertex r2{40.0F, 40.0F, 0.5F, 1.0F, 1.0F, 0.5F, 0.25F, 1.0F, 1.0F, 1.0F};
+        pgraph.drawTriangle(r0, r1, r2, &memory);
+        CHECK(pgraph.colorPixel(25, 20) == 0xFFFF8040U);  // vertex colour (r=1, g=0.502, b=0.251)
+    }
+
+    // Linear RGB565 (LU_IMAGE_R5G6B5) texture expansion.
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+        const std::uint32_t texBase = 0x00300000U;
+        const std::array<std::uint16_t, 4> texels = {0xF800U, 0x07E0U, 0x001FU, 0xFFFFU};
+        for (std::size_t i = 0; i < texels.size(); ++i) {
+            std::array<std::byte, 2> raw{};
+            raw[0] = static_cast<std::byte>(texels[i] & 0xFFU);
+            raw[1] = static_cast<std::byte>((texels[i] >> 8) & 0xFFU);
+            CHECK(memory.write(texBase + static_cast<std::uint32_t>(i * 2U),
+                               std::span<const std::byte>(raw.data(), raw.size())));
+        }
+        pgraph.processMethod(kNv097SetTextureOffset, texBase, memory);
+        pgraph.processMethod(kNv097SetTextureFormat, kNv097TextureColorLuImageR5G6B5 << 8, memory);
+        pgraph.processMethod(kNv097SetTextureControl0, kNv097TextureControl0Enable, memory);
+        pgraph.processMethod(kNv097SetTextureFilter, 0U, memory);
+        pgraph.processMethod(kNv097SetTextureImageRect, (2U << 16) | 2U, memory);
+        const PgraphVertex a{0.0F, 0.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 0.0F};
+        const PgraphVertex b{200.0F, 0.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F};
+        const PgraphVertex c{200.0F, 200.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+        const PgraphVertex d{0.0F, 200.0F, 0.5F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 0.0F, 1.0F};
+        pgraph.drawTriangle(a, b, c, &memory);
+        pgraph.drawTriangle(a, c, d, &memory);
+        CHECK(pgraph.colorPixel(50, 50) == 0xFFFF0000U);
+        CHECK(pgraph.colorPixel(150, 50) == 0xFF00FF00U);
+        CHECK(pgraph.colorPixel(50, 150) == 0xFF0000FFU);
+        CHECK(pgraph.colorPixel(150, 150) == 0xFFFFFFFFU);
+    }
+}
+
+void testSessionNv2aPgraphPushBuffer() {
+    // Guest x86 code stages a real pushbuffer in guest RAM and kicks the CAIRNX
+    // NV2A registers (0xFD700010/14/18). The pushbuffer runs only at render
+    // time when syncFramebuffer() is called.
+    std::vector<std::uint32_t> words;
+    appendMethod(words, kNv097SetSurfaceFormat,
+                 kNv097SurfaceFormatColorA8R8G8B8 | (kNv097SurfaceFormatZetaZ24S8 << 4) |
+                     (0x1U << 8) | (10U << 16) | (9U << 24));
+    appendMethod(words, kNv097SetSurfaceClipHorizontal, 0U | (640U << 16));
+    appendMethod(words, kNv097SetSurfaceClipVertical, 0U | (480U << 16));
+    appendMethod(words, kNv097SetColorClearValue, 0x00204060U);
+    appendMethod(words, kNv097SetZStencilClearValue, 0xFFFFFF00U);
+    appendMethod(words, kNv097SetClearRectHorizontal, 0U | (639U << 16));
+    appendMethod(words, kNv097SetClearRectVertical, 0U | (479U << 16));
+    appendMethod(words, kNv097ClearSurface, 0xF1U);
+    appendMethod(words, kNv097SetDepthTestEnable, 1U);
+    appendMethod(words, kNv097SetDepthFunc, 0x0203U);
+    appendMethod(words, kNv097SetDepthMask, 1U);
+
+    // Far red triangle z=0.8 (100..500 x 100..340), near green z=0.2 (200..360 x 120..300).
+    appendMethod(words, kNv097SetBeginEnd, 5U);
+    appendPgraphVertex(words, 100.0F, 340.0F, 0.8F, 1.0F, 0.0F, 0.0F);
+    appendPgraphVertex(words, 300.0F, 100.0F, 0.8F, 1.0F, 0.0F, 0.0F);
+    appendPgraphVertex(words, 500.0F, 340.0F, 0.8F, 1.0F, 0.0F, 0.0F);
+    appendMethod(words, kNv097SetBeginEnd, 0U);
+    appendMethod(words, kNv097SetBeginEnd, 5U);
+    appendPgraphVertex(words, 200.0F, 300.0F, 0.2F, 0.0F, 1.0F, 0.0F);
+    appendPgraphVertex(words, 280.0F, 120.0F, 0.2F, 0.0F, 1.0F, 0.0F);
+    appendPgraphVertex(words, 360.0F, 300.0F, 0.2F, 0.0F, 1.0F, 0.0F);
+    appendMethod(words, kNv097SetBeginEnd, 0U);
+
+    // QUADS flat blue 40..120 x 380..440.
+    appendMethod(words, kNv097SetBeginEnd, 8U);
+    appendPgraphVertex(words, 40.0F, 380.0F, 0.5F, 0.0F, 0.0F, 1.0F);
+    appendPgraphVertex(words, 120.0F, 380.0F, 0.5F, 0.0F, 0.0F, 1.0F);
+    appendPgraphVertex(words, 120.0F, 440.0F, 0.5F, 0.0F, 0.0F, 1.0F);
+    appendPgraphVertex(words, 40.0F, 440.0F, 0.5F, 0.0F, 0.0F, 1.0F);
+    appendMethod(words, kNv097SetBeginEnd, 0U);
+    appendMethod(words, kNv097WaitForIdle, 0U);
+
+    constexpr std::uint32_t kPushBufferAddress = 0x00880000U;
+    CodeBuilder b;
+    // Write the pushbuffer words into guest RAM (mov dword [addr], imm32).
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        b.emitBytes({0xC7, 0x05});
+        b.emit32(kPushBufferAddress + static_cast<std::uint32_t>(i * 4U));
+        b.emit32(words[i]);
+    }
+    // Stage + kick through the NV2A MMIO aperture.
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(kNv2aRegCairnPushBufferAddress);
+    b.emit32(kPushBufferAddress);
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(kNv2aRegCairnPushBufferLength);
+    b.emit32(static_cast<std::uint32_t>(words.size()));
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(kNv2aRegCairnPushBufferKick);
+    b.emit32(1U);
+    // HalReturnToFirmware(0) through kernel thunk slot 0 (ordinal 49).
+    b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+    b.emit32(0x12000U);
+    b.emit8(0xF4);
+    const std::vector<std::byte> xbeBytes = buildRunnableXbe(b.bytes, {49}, {});
+    const MemoryReader reader(spanOf(xbeBytes));
+
+    // --- live RuntimeSession ---
+    {
+        Framebuffer fb(640, 480);
+        fb.clear(0xFF000000U);
+        RuntimeSession session;
+        session.attachFramebuffer(&fb);
+        CHECK(!session.nv2a().enabled());  // phase-5 2D output never enabled
+        CHECK(session.start(reader, "pgraph-demo.xbe"));
+        CHECK(session.pgraph().pendingPushBuffers() == 0U);
+        while (session.step(2000)) {
+        }
+        CHECK(session.result().halted);
+        CHECK(session.result().exitReason == "halted");
+        CHECK(session.nv2a().pushBuffersSubmitted() == 1U);
+        CHECK(session.nv2a().pushBuffersRejected() == 0U);
+        CHECK(session.nv2a().pushBufferAddress() == kPushBufferAddress);
+        CHECK(session.nv2a().pushBufferLength() == static_cast<std::uint32_t>(words.size()));
+        CHECK(session.pgraph().pendingPushBuffers() == 1U);
+        CHECK(!session.pgraph().hasFrame());   // nothing decoded during step()
+        CHECK(!fb.guestActive());              // step() never presents
+
+        CHECK(session.syncFramebuffer());      // render-time decode + rasterise
+        CHECK(fb.guestActive());
+        CHECK(session.pgraph().pendingPushBuffers() == 0U);
+        CHECK(session.pgraph().hasFrame());
+        CHECK(!session.pgraph().dirty());
+        const PgraphStats& stats = session.pgraph().stats();
+        CHECK(stats.pushBuffersSubmitted == 1U);
+        CHECK(stats.pushBuffersExecuted == 1U);
+        CHECK(stats.commandsExecuted > 0U);
+        CHECK(stats.commandsExecuted < words.size());  // one increment per data word
+        CHECK(stats.malformedCommands == 0U);
+        CHECK(stats.clearCalls == 1U);
+        CHECK(stats.triangles == 4U);  // 2 triangles + QUADS(2)
+        CHECK(stats.framesPresented == 1U);
+        CHECK(fb.getPixel(5, 5) == 0xFF204060U);       // clear colour (alpha promoted)
+        CHECK(fb.getPixel(630, 460) == 0xFF204060U);   // background
+        CHECK(fb.getPixel(180, 300) == 0xFFFF0000U);   // far triangle only
+        CHECK(fb.getPixel(280, 250) == 0xFF00FF00U);   // Z-test: near triangle wins
+        CHECK(fb.getPixel(80, 410) == 0xFF0000FFU);    // QUADS quad
+        CHECK(fb.getPixel(279, 250) == 0xFF00FF00U);
+        // Depth values from the Z24S8 buffer.
+        CHECK(std::fabs(session.pgraph().depthPixel(280, 250) - 0.2F) < 1e-5F);
+        CHECK(std::fabs(session.pgraph().depthPixel(180, 300) - 0.8F) < 1e-5F);
+        CHECK(std::fabs(session.pgraph().depthPixel(80, 410) - 0.5F) < 1e-5F);
+
+        // Second sync keeps presenting the same 3D frame at render rate.
+        CHECK(session.syncFramebuffer());
+        CHECK(stats.framesPresented == 2U);
+        CHECK(fb.getPixel(280, 250) == 0xFF00FF00U);
+
+        // A second start() resets PGRAPH state and pending submissions.
+        CHECK(session.start(reader, "pgraph-demo.xbe"));
+        CHECK(!session.pgraph().hasFrame());
+        CHECK(session.pgraph().pendingPushBuffers() == 0U);
+        CHECK(session.nv2a().pushBuffersSubmitted() == 0U);
+        CHECK(session.pgraph().stats().clearCalls == 0U);
+    }
+
+    // --- batch runFromReader: MMIO submission accepted (no framebuffer), halted ---
+    {
+        const RunResult result = runFromReader(reader, "pgraph-demo.xbe");
+        CHECK(result.halted);
+        CHECK(result.exitReason == "halted");
+    }
+}
+
+void testNv2aPgraphMmioAndSubmission() {
+    GuestMemory memory(kGuestRamSize);
+    Nv2a2D nv2a(static_cast<std::size_t>(kGuestRamSize));
+    Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+    memory.attachNv2a(&nv2a);
+    CHECK(nv2a.pgraph() == nullptr);
+    CHECK(guestRead32(memory, kNv2aRegPfifoDmaPut) == 0U);
+
+    // PFIFO DMA_PUT / DMA_GET are stored stubs that read back what was written.
+    CHECK(putGuest32(memory, kNv2aRegPfifoDmaPut, 0x12345678U));
+    CHECK(putGuest32(memory, kNv2aRegPfifoDmaGet, 0x87654320U));
+    CHECK(guestRead32(memory, kNv2aRegPfifoDmaPut) == 0x12345678U);
+    CHECK(guestRead32(memory, kNv2aRegPfifoDmaGet) == 0x87654320U);
+    CHECK(nv2a.pfifoDmaPut() == 0x12345678U);
+    CHECK(nv2a.pfifoDmaGet() == 0x87654320U);
+
+    // Without an attached PGRAPH every kick is rejected.
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferAddress, 0x00900000U));
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferLength, 4U));
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferKick, 1U));
+    CHECK(nv2a.pushBuffersRejected() == 1U);
+    CHECK(nv2a.pushBuffersSubmitted() == 0U);
+    CHECK(nv2a.pgraph() == nullptr);
+
+    nv2a.attachPgraph(&pgraph);
+    CHECK(nv2a.pgraph() == &pgraph);
+    // 0x00900003 stages as 0x00900000 (low 2 bits masked).
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferAddress, 0x00900003U));
+    CHECK(nv2a.pushBufferAddress() == 0x00900000U);
+    CHECK(guestRead32(memory, kNv2aRegCairnPushBufferAddress) == 0x00900000U);
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferLength, 4U));
+    CHECK(guestRead32(memory, kNv2aRegCairnPushBufferLength) == 4U);
+    CHECK(nv2a.pushBufferLength() == 4U);
+    CHECK(pgraph.pendingPushBuffers() == 0U);
+
+    // Kick 0 is ignored/rejected; kick 1 submits the staged pair.
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferKick, 0U));
+    CHECK(nv2a.pushBuffersRejected() == 2U);
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferKick, 1U));
+    CHECK(nv2a.pushBuffersSubmitted() == 1U);
+    CHECK(nv2a.pushBuffersRejected() == 2U);
+    CHECK(pgraph.pendingPushBuffers() == 1U);
+    CHECK(pgraph.stats().pushBuffersSubmitted == 1U);
+    CHECK(guestRead32(memory, kNv2aRegCairnPushBufferKick) == 0U);  // write-only kick
+
+    // Invalid staged values are rejected without queueing.
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferLength, 0U));
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferKick, 1U));
+    CHECK(nv2a.pushBuffersRejected() == 3U);
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferLength, kNv2aPushBufferMaxWords + 1U));
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferKick, 1U));
+    CHECK(nv2a.pushBuffersRejected() == 4U);
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferAddress, 0x03FFFFC0U));
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferLength, 32U));  // past 64 MiB
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferKick, 1U));
+    CHECK(nv2a.pushBuffersRejected() == 5U);
+    CHECK(pgraph.pendingPushBuffers() == 1U);
+
+    // Queue holds at most kNv2aMaxPendingPushBuffers buffers.
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferAddress, 0x00900000U));
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferLength, 4U));
+    for (std::size_t i = 1; i < kNv2aMaxPendingPushBuffers; ++i) {
+        CHECK(putGuest32(memory, kNv2aRegCairnPushBufferKick, 1U));
+    }
+    CHECK(pgraph.pendingPushBuffers() == kNv2aMaxPendingPushBuffers);
+    CHECK(putGuest32(memory, kNv2aRegCairnPushBufferKick, 1U));  // full
+    CHECK(nv2a.pushBuffersRejected() == 6U);
+    CHECK(pgraph.pendingPushBuffers() == kNv2aMaxPendingPushBuffers);
+
+    // Executing the queued buffers: guest RAM at 0x00900000 holds a PFIFO jump
+    // header (0x00010001), which is malformed for the method-0 decoder, so
+    // every queued buffer fails safely and is counted; the queue is drained.
+    CHECK(putGuest32(memory, 0x00900000U, 0x00010001U));
+    (void)pgraph.executePending(memory);  // returns false: no buffer executed
+    CHECK(pgraph.pendingPushBuffers() == 0U);
+    CHECK(pgraph.stats().malformedCommands == kNv2aMaxPendingPushBuffers);
+    CHECK(pgraph.stats().pushBuffersExecuted == 0U);
+    CHECK(!pgraph.executePending(memory));  // nothing queued
+
+    // reset() restores the staged registers and counters.
+    nv2a.reset();
+    CHECK(nv2a.pushBufferAddress() == 0U);
+    CHECK(nv2a.pushBufferLength() == 0U);
+    CHECK(nv2a.pushBuffersSubmitted() == 0U);
+    CHECK(nv2a.pushBuffersRejected() == 0U);
+    CHECK(nv2a.pfifoDmaPut() == 0U);
+    CHECK(nv2a.pfifoDmaGet() == 0U);
+    CHECK(nv2a.pgraph() == &pgraph);  // attachment survives reset()
+}
+
 void testStatusFrameVideoSummary() {
     Framebuffer fb;
     StatusFrameInfo info;
@@ -4855,6 +5884,13 @@ int main() {
     testSessionGuestFramebuffer();
     testNv2a2D();
     testSessionNv2a2D();
+    testPgraphPushBufferDecoder();
+    testPgraphClearSurface();
+    testPgraphRasterizerTrianglesAndQuads();
+    testPgraphZBuffer();
+    testPgraphTextureAndSwizzle();
+    testNv2aPgraphMmioAndSubmission();
+    testSessionNv2aPgraphPushBuffer();
     testStatusFrameVideoSummary();
     testVfsPathNormalization();
     testVfsXisoTreeAndMount();

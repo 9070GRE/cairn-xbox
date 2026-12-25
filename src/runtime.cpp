@@ -86,7 +86,12 @@ RunResult runFromReader(const ByteReader& reader,
         // Attach the minimal NV2A 2D MMIO device so batch runs (CLI / nativeRunFd)
         // accept the same 0xFD000000..0xFDFFFFFF register accesses as the live
         // RuntimeSession. There is no host framebuffer here, so nothing is blitted.
+        // Phase 7: a local PGRAPH device accepts CAIRNX pushbuffer submissions
+        // (validated and queued); batch runs never call syncFramebuffer(), so
+        // queued buffers are simply not rendered.
         Nv2a2D nv2a(static_cast<std::size_t>(kGuestRamSize));
+        Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+        nv2a.attachPgraph(&pgraph);
         memory.attachNv2a(&nv2a);
         LoadedImage image;
         std::string loadError;
@@ -328,6 +333,7 @@ std::string toText(const RunResult& result) {
 struct RuntimeSession::Impl {
     std::unique_ptr<GuestMemory> memory;
     Nv2a2D nv2a;
+    Nv2aPgraph pgraph;
     LoadedImage image;
     CpuState cpu;
     std::unique_ptr<ByteReader> ownedReader;  // declared before vfs so vfs is destroyed first
@@ -432,7 +438,9 @@ bool RuntimeSession::startFromReader(const ByteReader& reader,
 
     try {
         impl_->memory = std::make_unique<GuestMemory>(kGuestRamSize);
+        impl_->pgraph.reset();
         impl_->nv2a.reset();
+        impl_->nv2a.attachPgraph(&impl_->pgraph);
         impl_->memory->attachNv2a(&impl_->nv2a);
         std::string loadError;
         if (!loadXbeImage(reader, displayName, *impl_->memory, impl_->image, loadError)) {
@@ -546,6 +554,15 @@ bool RuntimeSession::syncFramebuffer() {
     if (!impl_->memory || impl_->framebuffer == nullptr || !impl_->loaded) {
         return false;
     }
+    // Phase 7: decode and rasterise every queued NV2A PGRAPH pushbuffer at
+    // render rate (30 fps). A produced 3D frame is presented through the
+    // attached Framebuffer (presentGuestBuffer -> guestActive, so the existing
+    // VideoSettings filter / scale / interpolation chain applies to it too).
+    (void)impl_->pgraph.executePending(*impl_->memory);
+    if (impl_->pgraph.hasFrame() && impl_->pgraph.presentToFramebuffer(*impl_->framebuffer)) {
+        return true;
+    }
+    // Otherwise fall back to the phase-5 2D path selected by PCRTC_START.
     if (!impl_->nv2a.enabled()) {
         return false;
     }
@@ -558,6 +575,14 @@ Nv2a2D& RuntimeSession::nv2a() {
 
 const Nv2a2D& RuntimeSession::nv2a() const {
     return impl_->nv2a;
+}
+
+Nv2aPgraph& RuntimeSession::pgraph() {
+    return impl_->pgraph;
+}
+
+const Nv2aPgraph& RuntimeSession::pgraph() const {
+    return impl_->pgraph;
 }
 
 bool RuntimeSession::step(std::uint32_t maxSteps) {

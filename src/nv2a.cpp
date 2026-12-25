@@ -8,6 +8,7 @@
 
 #include "cairn/display.hpp"
 #include "cairn/guest_memory.hpp"
+#include "cairn/nv2a_pgraph.hpp"
 
 namespace cairn {
 
@@ -38,6 +39,16 @@ std::uint32_t Nv2a2D::readRegister(std::uint32_t alignedAddress) const noexcept 
             return width_;
         case kNv2aRegCairnHeight:
             return height_;
+        case kNv2aRegPfifoDmaPut:
+            return pfifoDmaPut_;
+        case kNv2aRegPfifoDmaGet:
+            return pfifoDmaGet_;
+        case kNv2aRegCairnPushBufferAddress:
+            return pushBufferAddress_;
+        case kNv2aRegCairnPushBufferLength:
+            return pushBufferLength_;
+        case kNv2aRegCairnPushBufferKick:
+            return 0U;  // write-only kick; staged registers read back instead
         default:
             break;
     }
@@ -95,6 +106,33 @@ void Nv2a2D::writeRegister(std::uint32_t alignedAddress, std::uint32_t value) no
                 ++rejectedWrites_;
             }
             return;
+        case kNv2aRegPfifoDmaPut:
+            // Stored stub: real PFIFO DMA submission needs RAMHT channel
+            // objects and context switching (not modelled). Reads back the
+            // last value; actual pushbuffer execution uses the CAIRNX registers.
+            pfifoDmaPut_ = value;
+            return;
+        case kNv2aRegPfifoDmaGet:
+            pfifoDmaGet_ = value;  // stored stub, see DMA_PUT above
+            return;
+        case kNv2aRegCairnPushBufferAddress:
+            pushBufferAddress_ = value & ~3U;  // 4-byte aligned guest RAM offset
+            return;
+        case kNv2aRegCairnPushBufferLength:
+            pushBufferLength_ = value;  // length in 32-bit words, validated on kick
+            return;
+        case kNv2aRegCairnPushBufferKick: {
+            // Kick submits the staged {address, length} pushbuffer to Nv2aPgraph.
+            // Nothing is decoded here: RuntimeSession::syncFramebuffer() runs
+            // queued buffers at render rate (30 fps), never per guest step.
+            if (value == 0U || pgraph_ == nullptr ||
+                !pgraph_->submitPushBuffer(pushBufferAddress_, pushBufferLength_)) {
+                ++pushBuffersRejected_;
+                return;
+            }
+            ++pushBuffersSubmitted_;
+            return;
+        }
         default:
             break;
     }
@@ -216,6 +254,12 @@ void Nv2a2D::reset() noexcept {
     mmioWrites_ = 0;
     rejectedWrites_ = 0;
     framesFlushed_ = 0;
+    pfifoDmaPut_ = 0;
+    pfifoDmaGet_ = 0;
+    pushBufferAddress_ = 0;
+    pushBufferLength_ = 0;
+    pushBuffersSubmitted_ = 0;
+    pushBuffersRejected_ = 0;
     scratch_.clear();
 }
 

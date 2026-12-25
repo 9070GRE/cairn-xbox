@@ -11,10 +11,13 @@ namespace cairn {
 
 class Framebuffer;
 class GuestMemory;
+class Nv2aPgraph;
 
 // Original Xbox NV2A register aperture: physical 0xFD000000..0xFDFFFFFF
-// (16 MiB). Only the minimal 2D display path is modelled here; the 3D
-// PGRAPH shader pipeline is still future work.
+// (16 MiB). Phase 5 modelled the minimal 2D display path; phase 7 adds the
+// CAIRNX pushbuffer submission registers that feed Nv2aPgraph (PFIFO method
+// decoder + basic NV097 3D state + software rasteriser in nv2a_pgraph.hpp).
+// The real PFIFO channel/RAMHT/context object machinery is still not modelled.
 inline constexpr std::uint32_t kNv2aMmioBase = 0xFD000000U;
 inline constexpr std::uint32_t kNv2aMmioEnd = 0xFE000000U;  // exclusive
 inline constexpr std::uint32_t kNv2aMmioSize = kNv2aMmioEnd - kNv2aMmioBase;
@@ -32,6 +35,24 @@ inline constexpr std::uint32_t kNv2aPramdacWindowSize = 0x100U;
 // rejected and the previous value is kept.
 inline constexpr std::uint32_t kNv2aRegCairnWidth = 0xFD700000U;
 inline constexpr std::uint32_t kNv2aRegCairnHeight = 0xFD700004U;
+
+// Phase-7 NV2A pushbuffer submission (CAIRNX extension registers at unused
+// NV2A offsets):
+//   0xFD700010 PUSH_BUFFER_ADDRESS — guest RAM offset of a 4-byte aligned
+//                                    PFIFO method-0 pushbuffer (low 2 bits masked)
+//   0xFD700014 PUSH_BUFFER_LENGTH  — length in 32-bit words (1..16384)
+//   0xFD700018 PUSH_BUFFER_KICK    — write non-zero to submit the staged
+//                                    address/length pair to Nv2aPgraph. The
+//                                    buffer is decoded and rendered at render
+//                                    time by RuntimeSession::syncFramebuffer().
+// Real NV2A PFIFO DMA_PUT/DMA_GET (0xFD003240/0xFD003244) are stored stubs
+// that read back what was written: executing them would require RAMHT channel
+// objects and context switching, which CAIRNX does not implement yet.
+inline constexpr std::uint32_t kNv2aRegPfifoDmaPut = 0xFD003240U;
+inline constexpr std::uint32_t kNv2aRegPfifoDmaGet = 0xFD003244U;
+inline constexpr std::uint32_t kNv2aRegCairnPushBufferAddress = 0xFD700010U;
+inline constexpr std::uint32_t kNv2aRegCairnPushBufferLength = 0xFD700014U;
+inline constexpr std::uint32_t kNv2aRegCairnPushBufferKick = 0xFD700018U; 
 
 inline constexpr std::uint32_t kNv2aDefaultFbWidth = 640U;
 inline constexpr std::uint32_t kNv2aDefaultFbHeight = 480U;
@@ -94,6 +115,18 @@ public:
     [[nodiscard]] std::uint32_t rejectedWrites() const noexcept { return rejectedWrites_; }
     [[nodiscard]] std::uint64_t framesFlushed() const noexcept { return framesFlushed_; }
 
+    // Phase-7 PGRAPH hookup: when attached, a PUSH_BUFFER_KICK write submits
+    // the staged {address, length} pushbuffer to the PGRAPH for render-time
+    // execution. The device is not owned and must outlive this Nv2a2D.
+    void attachPgraph(Nv2aPgraph* pgraph) noexcept { pgraph_ = pgraph; }
+    [[nodiscard]] Nv2aPgraph* pgraph() const noexcept { return pgraph_; }
+    [[nodiscard]] std::uint32_t pfifoDmaPut() const noexcept { return pfifoDmaPut_; }
+    [[nodiscard]] std::uint32_t pfifoDmaGet() const noexcept { return pfifoDmaGet_; }
+    [[nodiscard]] std::uint32_t pushBufferAddress() const noexcept { return pushBufferAddress_; }
+    [[nodiscard]] std::uint32_t pushBufferLength() const noexcept { return pushBufferLength_; }
+    [[nodiscard]] std::uint64_t pushBuffersSubmitted() const noexcept { return pushBuffersSubmitted_; }
+    [[nodiscard]] std::uint64_t pushBuffersRejected() const noexcept { return pushBuffersRejected_; }
+
     // Restores power-on defaults (unused NV2A offsets read as zero).
     void reset() noexcept;
 
@@ -119,6 +152,13 @@ private:
     mutable std::uint64_t mmioWrites_ = 0;
     std::uint32_t rejectedWrites_ = 0;
     std::uint64_t framesFlushed_ = 0;
+    Nv2aPgraph* pgraph_ = nullptr;
+    std::uint32_t pfifoDmaPut_ = 0;
+    std::uint32_t pfifoDmaGet_ = 0;
+    std::uint32_t pushBufferAddress_ = 0;
+    std::uint32_t pushBufferLength_ = 0;
+    std::uint64_t pushBuffersSubmitted_ = 0;
+    std::uint64_t pushBuffersRejected_ = 0;
     std::vector<std::uint32_t> scratch_;
 };
 

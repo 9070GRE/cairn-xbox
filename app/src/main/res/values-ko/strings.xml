@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   게임 파일 추가"</string>
     <string name="supported_types">"XBE 실행 파일   •   XISO 디스크 이미지   •   ISO 디스크 덤프"</string>
     <string name="library_heading">"게임 라이브러리  ·  %1$d"</string>
-    <string name="native_status">"Cairn 네이티브 코어 %1$s 로드됨; 6단계 실시간 세션·D:/T:/U: 가상 파일시스템·파일 I/O HLE·타이머·XID 입력·게스트 프레임버퍼·비디오 설정 준비 완료."</string>
+    <string name="native_status">"Cairn 네이티브 코어 %1$s 로드됨; 7단계 NV2A PGRAPH 푸시버퍼 디코더·NV097 3D 상태·소프트웨어 3D 래스터라이저·실시간 세션·D:/T:/U: 가상 파일시스템·XID 입력·게스트 프레임버퍼·비디오 설정 준비 완료."</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"아직 게임이 없습니다"</string>
@@ -73,7 +73,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: 없음\n"</string>
     <string name="dialog_status_parsed">"파싱됨"</string>
     <string name="dialog_status_failed">"실패"</string>
-    <string name="dialog_phase2_notice">"\n4단계 안내: 실행을 누르면 실시간 RuntimeSession 플레이어가 열리며 가상 터치 컨트롤러, 물리 USB/블루투스 패드 지원, 퀵 메뉴와 비디오/화질 설정(0.5x~1080p, 16:9 와이드, 프레임 스킵·보간, Nearest/Bilinear/Sharpen 필터)을 사용할 수 있습니다. 상용 NV2A 3D 그래픽과 오디오는 아직 미구현입니다."</string>
+    <string name="dialog_phase2_notice">"\n7단계 안내: 실행을 누르면 실시간 RuntimeSession 플레이어가 열리며 가상 터치 컨트롤러, 물리 USB/블루투스 패드 지원, 퀵 메뉴와 비디오/화질 설정(0.5x~1080p, 16:9 와이드, 프레임 스킵·보간, Nearest/Bilinear/Sharpen 필터), 그리고 NV2A 3D 첫 경로(PFIFO 푸시버퍼 디코더, 기본 NV097 상태(CLEAR_SURFACE·깊이 테스트·인라인 정점·2D 텍스처 0), 640×480 소프트웨어 래스터라이저)를 사용할 수 있습니다. NV2A 버텍스 셰이더(VP)·레지스터 컴바이너(RC)·하드웨어 드로우콜·오디오는 아직 미구현입니다."</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"선택한 게임 파일"</string>
@@ -144,7 +144,9 @@
     <string name="video_renderer_gles3">"OpenGL ES 3.0 (권장)"</string>
     <string name="video_renderer_vulkan">"Vulkan"</string>
     <string name="video_renderer_gles2">"OpenGL ES 2.0 (구형 폴백)"</string>
-    <string name="video_renderer_notice">"※ 현재는 640×480 소프트웨어 프레임버퍼로 출력하며, NV2A 하드웨어 셰이더 파이프라인은 추후 연결됩니다."</string>
+    <string name="video_renderer_supported">"지원됨"</string>
+    <string name="video_renderer_unsupported">"미지원"</string>
+    <string name="video_renderer_notice">"※ 현재는 640×480 소프트웨어 프레임버퍼와 7단계 NV2A PGRAPH 소프트웨어 래스터라이저(푸시버퍼 + 기본 삼각형/텍스처)로 출력하며, NV2A 하드웨어 셰이더 파이프라인은 추후 연결됩니다."</string>
     <string name="video_frameskip_label">"프레임 스킵: %1$s"</string>
     <string name="video_frameskip_off">"OFF"</string>
     <string name="video_frameskip_auto">"Auto"</string>

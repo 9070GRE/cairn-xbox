@@ -1,9 +1,12 @@
 package org.cairn.xbox;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ConfigurationInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -1043,16 +1046,63 @@ public final class PlayerActivity extends Activity {
                 getString(videoWidescreen ? R.string.video_on : R.string.video_off));
     }
 
+    // --- Phase 7: graphics API capability detection ------------------------
+    // The renderer entry shows what this device actually supports:
+    // OpenGL ES 3.0+ / 2.0 via ActivityManager.getDeviceConfigurationInfo()
+    // (reqGlEsVersion >= 0x00030000 / 0x00020000) and Vulkan via
+    // PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL. The choice stays a
+    // preference: the phase-7 NV2A PGRAPH software rasteriser presents through
+    // the 32-bit software framebuffer and issues no hardware draw calls yet.
+    private int deviceGlEsVersion() {
+        try {
+            final ActivityManager activityManager =
+                    (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (activityManager != null) {
+                final ConfigurationInfo info = activityManager.getDeviceConfigurationInfo();
+                if (info != null) {
+                    return info.reqGlEsVersion;
+                }
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "GLES capability query failed", error);
+        }
+        return 0;
+    }
+
+    private boolean isGles3Supported() {
+        return deviceGlEsVersion() >= 0x00030000;
+    }
+
+    private boolean isGles2Supported() {
+        return deviceGlEsVersion() >= 0x00020000;
+    }
+
+    private boolean isVulkanSupported() {
+        try {
+            return getPackageManager().hasSystemFeature(
+                    PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL);
+        } catch (Throwable error) {
+            return false;
+        }
+    }
+
     private String videoRendererLabel() {
         final int labelRes;
+        final boolean supported;
         if (videoRenderer == 1) {
             labelRes = R.string.video_renderer_vulkan;
+            supported = isVulkanSupported();
         } else if (videoRenderer == 2) {
             labelRes = R.string.video_renderer_gles2;
+            supported = isGles2Supported();
         } else {
             labelRes = R.string.video_renderer_gles3;
+            supported = isGles3Supported();
         }
-        return getString(R.string.video_renderer_label, getString(labelRes));
+        final String status = getString(supported ? R.string.video_renderer_supported
+                : R.string.video_renderer_unsupported);
+        return getString(R.string.video_renderer_label,
+                getString(labelRes) + " (" + status + ")");
     }
 
     private String videoFrameSkipLabel() {

@@ -9,6 +9,7 @@
 #include "cairn/kernel_hle.hpp"
 #include "cairn/loader.hpp"
 #include "cairn/nv2a.hpp"
+#include "cairn/nv2a_pgraph.hpp"
 #include "cairn/reader.hpp"
 #include "cairn/x86.hpp"
 
@@ -118,17 +119,23 @@ public:
     void attachInput(InputState* input);
     void attachFramebuffer(Framebuffer* framebuffer);
 
-    // Render-time NV2A 2D flush (call at ~30 fps, never per guest step).
-    // Copies the guest framebuffer selected by PCRTC_START from guest RAM into
-    // the attached Framebuffer (guest output becomes active on success).
-    // Returns false when no Framebuffer is attached or PCRTC_START has not
-    // been enabled with a valid offset.
+    // Render-time NV2A flush (call at ~30 fps, never per guest step).
+    // Phase 7: queued PGRAPH pushbuffers are decoded and rasterised first; if
+    // the PGRAPH has produced a 3D frame, that surface is presented into the
+    // attached Framebuffer (guest output becomes active). Otherwise the phase-5
+    // 2D guest framebuffer selected by PCRTC_START is copied from guest RAM.
+    // Returns false when no Framebuffer is attached or nothing is enabled.
     [[nodiscard]] bool syncFramebuffer();
 
     // NV2A 2D register state / MMIO device attached to this session's guest
     // memory bus (0xFD000000..0xFDFFFFFF).
     [[nodiscard]] Nv2a2D& nv2a();
     [[nodiscard]] const Nv2a2D& nv2a() const;
+
+    // Phase-7 NV2A PGRAPH 3D device (pushbuffer decoder, NV097 state and
+    // software rasteriser) attached to the session's Nv2a2D MMIO device.
+    [[nodiscard]] Nv2aPgraph& pgraph();
+    [[nodiscard]] const Nv2aPgraph& pgraph() const;
 
     // Advances up to maxSteps guest steps (kernel trampolines count as one
     // step, exactly like runFromReader). Returns true while still running.

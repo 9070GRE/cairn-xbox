@@ -134,7 +134,7 @@ Java_org_cairn_xbox_NativeBridge_nativeStatus(JNIEnv* env, jclass /* clazz */) {
     try {
         const std::string status =
             "Cairn native core " CAIRN_VERSION
-            " loaded; phase 6 live session, D:/T:/U: VFS, file I/O HLE, timers, XID input, guest framebuffer, NV2A 2D MMIO, and video settings ready.";
+            " loaded; phase 7 NV2A PGRAPH pushbuffer decoder, NV097 3D state, software 3D rasteriser, live session, D:/T:/U: VFS, XID input, guest framebuffer, and video settings ready.";
         return env->NewStringUTF(status.c_str());
     } catch (...) {
         return env->NewStringUTF("Cairn native core " CAIRN_VERSION " loaded");
