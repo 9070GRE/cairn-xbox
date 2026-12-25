@@ -1,6 +1,7 @@
 #include "cairn/runtime.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <exception>
@@ -82,6 +83,10 @@ RunResult runFromReader(const ByteReader& reader,
     } progressFinish{progress};
 
     try {
+        // Phase-9 basic-block cache (declared first so it outlives the guest
+        // RAM / interpreter that point at it). Batch runs get the same cache
+        // as live sessions, so the CLI benefits from decoded blocks too.
+        BasicBlockCache blockCache;
         GuestMemory memory(kGuestRamSize);
         // Attach the minimal NV2A 2D MMIO device so batch runs (CLI / nativeRunFd)
         // accept the same 0xFD000000..0xFDFFFFFF register accesses as the live
@@ -93,6 +98,7 @@ RunResult runFromReader(const ByteReader& reader,
         Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
         nv2a.attachPgraph(&pgraph);
         memory.attachNv2a(&nv2a);
+        memory.attachBlockCache(&blockCache);
         LoadedImage image;
         std::string loadError;
         if (!loadXbeImage(reader, displayName, memory, image, loadError)) {
@@ -139,6 +145,7 @@ RunResult runFromReader(const ByteReader& reader,
         limits.stackHigh = image.stackTop;
         limits.hasStackBounds = true;
         X86Interpreter interpreter(memory, cpu, limits);
+        interpreter.attachBlockCache(&blockCache);
 
         ExitReason reason = ExitReason::None;
         std::string error;
@@ -331,6 +338,10 @@ std::string toText(const RunResult& result) {
 // --- Phase-4 live RuntimeSession -----------------------------------------
 
 struct RuntimeSession::Impl {
+    // Declared first so the block cache outlives the guest RAM and interpreter
+    // that hold non-owning pointers to it.
+    BasicBlockCache blockCache;
+    bool blockCacheEnabled = true;
     std::unique_ptr<GuestMemory> memory;
     Nv2a2D nv2a;
     Nv2aPgraph pgraph;
@@ -346,6 +357,8 @@ struct RuntimeSession::Impl {
     std::atomic<bool> stopRequested{false};
     std::mutex stepMutex;
     std::uint64_t steps = 0;
+    std::uint64_t busyNs = 0;       // time spent inside step() calls (perf stats)
+    std::uint64_t lastRenderUs = 0;  // last syncFramebuffer() duration
     std::size_t drainedLogs = 0;
     InputState* input = nullptr;
     Framebuffer* framebuffer = nullptr;
@@ -426,6 +439,8 @@ bool RuntimeSession::startFromReader(const ByteReader& reader,
     impl_->progress.eip.store(0);
     impl_->progress.eax.store(0);
     impl_->steps = 0;
+    impl_->busyNs = 0;
+    impl_->lastRenderUs = 0;
     impl_->drainedLogs = 0;
     impl_->loaded = false;
     impl_->hle.reset();
@@ -443,6 +458,10 @@ bool RuntimeSession::startFromReader(const ByteReader& reader,
         impl_->nv2a.reset();
         impl_->nv2a.attachPgraph(&impl_->pgraph);
         impl_->memory->attachNv2a(&impl_->nv2a);
+        // Phase-9: fresh block cache for every session start.
+        impl_->blockCache.reset();
+        impl_->blockCache.setEnabled(impl_->blockCacheEnabled);
+        impl_->memory->attachBlockCache(&impl_->blockCache);
         std::string loadError;
         if (!loadXbeImage(reader, displayName, *impl_->memory, impl_->image, loadError)) {
             impl_->result.ok = false;
@@ -496,6 +515,8 @@ bool RuntimeSession::startFromReader(const ByteReader& reader,
         limits.stackHigh = image.stackTop;
         limits.hasStackBounds = true;
         impl_->interpreter = std::make_unique<X86Interpreter>(*impl_->memory, impl_->cpu, limits);
+        impl_->interpreter->attachBlockCache(&impl_->blockCache);
+        impl_->interpreter->setBlockCacheEnabled(impl_->blockCacheEnabled);
 
         impl_->loaded = true;
         impl_->running.store(true);
@@ -563,6 +584,17 @@ bool RuntimeSession::syncFramebuffer() {
     if (!impl_->memory || impl_->framebuffer == nullptr || !impl_->loaded) {
         return false;
     }
+    const auto renderStart = std::chrono::steady_clock::now();
+    struct RenderTimer {
+        Impl* impl;
+        std::chrono::steady_clock::time_point start;
+        ~RenderTimer() {
+            impl->lastRenderUs = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count());
+        }
+    } renderTimer{impl_.get(), renderStart};
     // Phase 7: decode and rasterise every queued NV2A PGRAPH pushbuffer at
     // render rate (30 fps). A produced 3D frame is presented through the
     // attached Framebuffer (presentGuestBuffer -> guestActive, so the existing
@@ -594,6 +626,51 @@ const Nv2aPgraph& RuntimeSession::pgraph() const {
     return impl_->pgraph;
 }
 
+void RuntimeSession::setBlockCacheEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(impl_->stepMutex);
+    impl_->blockCacheEnabled = enabled;
+    impl_->blockCache.setEnabled(enabled);
+    if (impl_->interpreter) {
+        impl_->interpreter->setBlockCacheEnabled(enabled);
+    }
+}
+
+bool RuntimeSession::blockCacheEnabled() const {
+    std::lock_guard<std::mutex> lock(impl_->stepMutex);
+    return impl_->blockCacheEnabled;
+}
+
+BasicBlockCache& RuntimeSession::blockCache() {
+    return impl_->blockCache;
+}
+
+const BasicBlockCache& RuntimeSession::blockCache() const {
+    return impl_->blockCache;
+}
+
+PerfStats RuntimeSession::perfStats() const {
+    std::lock_guard<std::mutex> lock(impl_->stepMutex);
+    PerfStats stats;
+    stats.stepsExecuted = impl_->steps;
+    stats.elapsedNs = impl_->busyNs;
+    stats.stepsPerSecond = impl_->busyNs > 0
+                               ? static_cast<double>(impl_->steps) * 1.0e9 /
+                                     static_cast<double>(impl_->busyNs)
+                               : 0.0;
+    stats.cacheHits = impl_->blockCache.hits();
+    stats.cacheMisses = impl_->blockCache.misses();
+    stats.cacheInvalidations = impl_->blockCache.invalidations();
+    stats.cachedBlocks = impl_->blockCache.cachedBlocks();
+    stats.blockCacheEnabled = impl_->blockCacheEnabled;
+    stats.blockCacheHitRate = impl_->blockCache.hitRate();
+    stats.lastRenderUs = impl_->lastRenderUs;
+    if (impl_->audio != nullptr) {
+        stats.audioUnderruns = impl_->audio->underrunFrames();
+        stats.audioOverruns = impl_->audio->overrunFrames();
+    }
+    return stats;
+}
+
 bool RuntimeSession::step(std::uint32_t maxSteps) {
     std::lock_guard<std::mutex> lock(impl_->stepMutex);
     if (!impl_->running.load() || !impl_->loaded) {
@@ -602,6 +679,7 @@ bool RuntimeSession::step(std::uint32_t maxSteps) {
     if (maxSteps == 0) {
         maxSteps = 1;
     }
+    const auto stepStart = std::chrono::steady_clock::now();
     ExitReason reason = ExitReason::None;
     std::string error;
     std::uint32_t executed = 0;
@@ -640,6 +718,10 @@ bool RuntimeSession::step(std::uint32_t maxSteps) {
     impl_->result.steps = impl_->steps;
     impl_->result.eip = impl_->cpu.eip;
     impl_->result.eax = impl_->cpu.eax;
+    impl_->busyNs += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - stepStart)
+            .count());
     impl_->progress.steps.store(impl_->steps);
     impl_->progress.eip.store(impl_->cpu.eip);
     impl_->progress.eax.store(impl_->cpu.eax);

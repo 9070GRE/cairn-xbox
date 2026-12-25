@@ -111,6 +111,8 @@ public final class PlayerActivity extends Activity {
     private static final String KEY_VIDEO_WIDESCREEN = "video_widescreen";
     private static final String KEY_AUDIO_MUTED = "audio_muted";
     private static final String KEY_AUDIO_VOLUME = "audio_volume_percent";
+    // Phase 9: x86 basic-block decode cache ON/OFF (quick-menu video dialog).
+    private static final String KEY_BLOCK_CACHE = "x86_block_cache_enabled";
 
     // Must stay in sync with cairn::VideoSettings::targetSize() in
     // include/cairn/video_settings.hpp (4:3 sizes and 16:9 wide sizes).
@@ -134,6 +136,12 @@ public final class PlayerActivity extends Activity {
     private static final int HUD_WIDEST_LINE_CHARS = 29;
     private static final float HUD_MAX_WIDTH_FRACTION = 0.21f;
     private static final int HUD_MARGIN_DP = 4;
+    // Phase 9: the HUD gained a 4th perf line (steps/s + cache hit rate). The
+    // font size is also capped by height so the whole HUD still ends above the
+    // central 4:3 key zone (top 12% of the screen).
+    private static final int HUD_LINE_COUNT = 4;
+    private static final float HUD_MAX_HEIGHT_FRACTION = 0.118f;
+    private static final float HUD_LINE_HEIGHT_EM = 1.20f;
 
     private FrameLayout rootLayout;
     private SurfaceView surfaceView;
@@ -176,6 +184,7 @@ public final class PlayerActivity extends Activity {
     // Phase-8 audio settings and the cairn-audio AudioTrack thread state.
     private volatile boolean audioMuted = false;
     private volatile int audioVolumePercent = 100;
+    private volatile boolean blockCacheEnabled = true;
     private volatile boolean audioRunning = false;
     private Thread audioThread;
     private AudioTrack audioTrack;
@@ -250,6 +259,9 @@ public final class PlayerActivity extends Activity {
             final SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
             virtualEnabled = prefs.getBoolean(KEY_VIRTUAL_CONTROLLER, true);
             autoHideOnPhysical = prefs.getBoolean(KEY_AUTO_HIDE, true);
+            // Phase 9: generalized device-RAM profile, applied only on the very
+            // first run (before any value is stored) and never over user choices.
+            applyDeviceDefaultProfileIfFirstRun(prefs);
             videoScale = clampInt(prefs.getInt(KEY_VIDEO_SCALE, 1), 0, 3);
             videoRenderer = clampInt(prefs.getInt(KEY_VIDEO_RENDERER, 0), 0, 2);
             videoFrameSkip = clampInt(prefs.getInt(KEY_VIDEO_FRAMESKIP, 0), 0, 3);
@@ -260,6 +272,8 @@ public final class PlayerActivity extends Activity {
             audioMuted = prefs.getBoolean(KEY_AUDIO_MUTED, false);
             audioVolumePercent = clampInt(prefs.getInt(KEY_AUDIO_VOLUME, 100), 0, 100);
             applyAudioSettingsToNative();
+            blockCacheEnabled = prefs.getBoolean(KEY_BLOCK_CACHE, true);
+            applyBlockCacheToNative();
 
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
@@ -452,7 +466,13 @@ public final class PlayerActivity extends Activity {
         final float widthCappedPx =
                 (hudMetrics.widthPixels * HUD_MAX_WIDTH_FRACTION - 3f * dp(HUD_MARGIN_DP))
                         / (HUD_WIDEST_LINE_CHARS * 0.60f);
-        hudView.setTextSize(TypedValue.COMPLEX_UNIT_PX, Math.max(1f, Math.min(tenSpPx, widthCappedPx)));
+        // Phase 9: cap by height too so the 4-line HUD (stats / regs / video /
+        // perf) stays entirely above the central key zone on any screen.
+        final float heightCappedPx =
+                (hudMetrics.heightPixels * HUD_MAX_HEIGHT_FRACTION - dp(HUD_MARGIN_DP) - 2f * dp(3))
+                        / (HUD_LINE_COUNT * HUD_LINE_HEIGHT_EM);
+        hudView.setTextSize(TypedValue.COMPLEX_UNIT_PX,
+                Math.max(1f, Math.min(tenSpPx, Math.min(widthCappedPx, heightCappedPx))));
         hudView.setTypeface(Typeface.MONOSPACE);
         hudView.setLineSpacing(0f, 1.0f);
         hudView.setPadding(dp(HUD_MARGIN_DP), dp(3), dp(HUD_MARGIN_DP), dp(3));
@@ -652,6 +672,7 @@ public final class PlayerActivity extends Activity {
 
     private void renderLoopInternal() {
         final long[] progress = new long[4];
+        final long[] perf = new long[6];
         final Rect dstRect = new Rect();
         int[] pixels = null;
         Bitmap bitmap = null;
@@ -761,7 +782,8 @@ public final class PlayerActivity extends Activity {
                     }
                     if (nowElapsed - lastHudUpdate >= 250L) {
                         lastHudUpdate = nowElapsed;
-                        final String hud = buildHudText(steps, eip, eax, currentFps, running);
+                        NativeBridge.nativeGetPerfStats(perf);
+                        final String hud = buildHudText(steps, eip, eax, currentFps, running, perf);
                         runOnUiThread(() -> {
                             if (hudView != null && !isFinishing() && !isDestroyed()) {
                                 hudView.setText(hud);
@@ -780,8 +802,9 @@ public final class PlayerActivity extends Activity {
                     if (nowElapsed - lastHudUpdate >= 250L) {
                         lastHudUpdate = nowElapsed;
                         NativeBridge.nativeGetRunProgress(progress);
+                        NativeBridge.nativeGetPerfStats(perf);
                         final String hud = buildHudText((int) progress[1], (int) progress[2], (int) progress[3],
-                                currentFps, progress[0] != 0);
+                                currentFps, progress[0] != 0, perf);
                         runOnUiThread(() -> {
                             if (hudView != null && !isFinishing() && !isDestroyed()) {
                                 hudView.setText(hud);
@@ -822,7 +845,7 @@ public final class PlayerActivity extends Activity {
         }
     }
 
-    private String buildHudText(int steps, int eip, int eax, float fps, boolean running) {
+    private String buildHudText(int steps, int eip, int eax, float fps, boolean running, long[] perf) {
         String summary = null;
         try {
             summary = NativeBridge.nativeGetGamepadSummary();
@@ -838,11 +861,28 @@ public final class PlayerActivity extends Activity {
             summary = summary.substring(0, 8) + "…";
         }
         final String fpsText = String.format(Locale.US, "%.1f", fps);
-        // Compact 3-line HUD (10sp): stats / registers / video-state-input.
+        // Phase 9: 4th lightweight perf line, e.g. "1.2M/s · CACHE 96%".
+        final long stepsPerSecond = (perf != null && perf.length >= 6) ? Math.max(0L, perf[0]) : 0L;
+        final int cachePercent = (perf != null && perf.length >= 6)
+                ? clampInt((int) (perf[3] / 10L), 0, 100) : 0;
+        final String perfLine = getString(R.string.hud_line_perf,
+                formatStepsPerSecond(stepsPerSecond), cachePercent);
+        // Compact 4-line HUD: stats / registers / video-state-input / perf.
         return getString(R.string.hud_line_stats, fpsText, steps)
                 + "\n" + getString(R.string.hud_line_regs, hex32(eip), hex32(eax))
                 + "\n" + getString(R.string.hud_line_video, videoPresetLabel(), running ? "RUN" : "IDLE")
-                + " · " + summary;
+                + " · " + summary
+                + "\n" + perfLine;
+    }
+
+    private static String formatStepsPerSecond(long stepsPerSecond) {
+        if (stepsPerSecond >= 1_000_000L) {
+            return String.format(Locale.US, "%.1fM/s", stepsPerSecond / 1_000_000.0);
+        }
+        if (stepsPerSecond >= 1_000L) {
+            return String.format(Locale.US, "%.0fK/s", stepsPerSecond / 1_000.0);
+        }
+        return stepsPerSecond + "/s";
     }
 
     private String videoPresetLabel() {
@@ -1010,6 +1050,7 @@ public final class PlayerActivity extends Activity {
             final Button skipButton = menuButton(videoFrameSkipLabel(), Color.rgb(45, 58, 86));
             final Button interpButton = menuButton(videoInterpLabel(), Color.rgb(45, 58, 86));
             final Button filterButton = menuButton(videoFilterLabel(), Color.rgb(45, 58, 86));
+            final Button cacheButton = menuButton(blockCacheLabel(), Color.rgb(45, 58, 86));
 
             final TextView notice = new TextView(this);
             notice.setText(R.string.video_renderer_notice);
@@ -1025,6 +1066,7 @@ public final class PlayerActivity extends Activity {
             box.addView(skipButton, menuButtonParams(8, false));
             box.addView(interpButton, menuButtonParams(8, false));
             box.addView(filterButton, menuButtonParams(8, false));
+            box.addView(cacheButton, menuButtonParams(8, false));
             box.addView(notice, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             box.addView(closeButton, menuButtonParams(12, false));
@@ -1067,11 +1109,90 @@ public final class PlayerActivity extends Activity {
                 saveVideoPrefs();
                 filterButton.setText(videoFilterLabel());
             });
+            cacheButton.setOnClickListener(view -> {
+                // Phase 9: x86 basic-block decode cache ON/OFF (persisted).
+                blockCacheEnabled = !blockCacheEnabled;
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                        .putBoolean(KEY_BLOCK_CACHE, blockCacheEnabled).apply();
+                applyBlockCacheToNative();
+                cacheButton.setText(blockCacheLabel());
+            });
             closeButton.setOnClickListener(view -> dialog.dismiss());
             dialog.show();
         } catch (Throwable error) {
             handleCrash("showVideoSettingsDialog", error);
         }
+    }
+
+    // --- Phase 9: device-RAM profile + x86 block cache ----------------------
+
+    // Generalized low-end / mid-range / high-end default profile based only on
+    // ActivityManager.MemoryInfo.totalMem (no device model or SoC hardcoding):
+    //   <= 4,500 MB -> 0.5x (240p) + Frame skip Auto
+    //   <= 7,000 MB -> 1x (480p)  + Frame skip Auto
+    //   >  7,000 MB -> 1.5x (720p) + Frame skip OFF
+    // Applied at most once: only when SharedPreferences has no stored video
+    // scale / frame-skip value yet, so any choice the user makes is respected.
+    private void applyDeviceDefaultProfileIfFirstRun(SharedPreferences prefs) {
+        try {
+            if (prefs.contains(KEY_VIDEO_SCALE) || prefs.contains(KEY_VIDEO_FRAMESKIP)) {
+                return;
+            }
+            final long totalMb = deviceTotalRamMb();
+            if (totalMb <= 0L) {
+                return;  // unknown RAM: keep the built-in defaults without persisting
+            }
+            final int scale;
+            final int skip;
+            if (totalMb <= 4500L) {
+                scale = 0;  // 0.5x (240p)
+                skip = 1;   // Frame skip: Auto
+            } else if (totalMb <= 7000L) {
+                scale = 1;  // 1x (480p)
+                skip = 1;   // Frame skip: Auto
+            } else {
+                scale = 2;  // 1.5x (720p)
+                skip = 0;   // Frame skip: OFF
+            }
+            prefs.edit()
+                    .putInt(KEY_VIDEO_SCALE, scale)
+                    .putInt(KEY_VIDEO_FRAMESKIP, skip)
+                    .apply();
+        } catch (Throwable error) {
+            Log.w(TAG, "device profile detection failed", error);
+        }
+    }
+
+    private long deviceTotalRamMb() {
+        try {
+            final ActivityManager activityManager =
+                    (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (activityManager == null) {
+                return -1L;
+            }
+            final ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+            activityManager.getMemoryInfo(info);
+            if (info.totalMem <= 0L) {
+                return -1L;
+            }
+            return info.totalMem / (1024L * 1024L);
+        } catch (Throwable error) {
+            Log.w(TAG, "totalMem query failed", error);
+            return -1L;
+        }
+    }
+
+    private void applyBlockCacheToNative() {
+        try {
+            NativeBridge.nativeSetBlockCacheEnabled(blockCacheEnabled);
+        } catch (Throwable error) {
+            handleCrash("nativeSetBlockCacheEnabled", error);
+        }
+    }
+
+    private String blockCacheLabel() {
+        return getString(R.string.video_blockcache_label,
+                getString(blockCacheEnabled ? R.string.video_on : R.string.video_off));
     }
 
     // --- Phase-8 audio output pipeline and audio settings dialog -----------

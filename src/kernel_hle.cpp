@@ -1212,6 +1212,9 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 return result;
             }
             const bool freed = freeHeap(pointer);
+            // Phase-9: freed code pages may be reused for new code, so drop
+            // every cached decoded block immediately.
+            memory_.invalidateCodeCacheAll();
             addLog(std::string("[HLE] ExFreePool(") + hex32(pointer) + ") -> " +
                    (freed ? "freed" : "ignored unknown pointer"));
             finishStdCall(esp, returnAddress, 4, 0);
@@ -1333,6 +1336,7 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 return result;
             }
             const bool freed = freeHeap(pointer);
+            memory_.invalidateCodeCacheAll();
             addLog(std::string("[HLE] MmFreeContiguousMemory(") + hex32(pointer) + ") -> " +
                    (freed ? "freed" : "ignored unknown pointer"));
             finishStdCall(esp, returnAddress, 4, 0);
@@ -1412,6 +1416,7 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 return result;
             }
             const bool freed = freeHeap(baseValue);
+            memory_.invalidateCodeCacheAll();
             if (!writeU32(basePtr, 0) || (sizePtr != 0 && !writeU32(sizePtr, 0))) {
                 result.exit = ExitReason::MemoryFault;
                 result.error = "NtFreeVirtualMemory: output pointer out of bounds";

@@ -73,4 +73,15 @@ public final class NativeBridge {
 
     // Clears the audio ring buffer and statistics (mute/volume settings stay).
     public static native void nativeResetAudio();
+
+    // --- Phase 9: performance profile + x86 basic-block decode cache ---
+
+    // Copies {stepsPerSec, cacheHits, cacheMisses, hitRatePermille,
+    // invalidations, audioUnderruns} into a caller-reused preallocated long[6].
+    // Lock-free / allocation-free so the 30 fps render loop can poll it for the HUD.
+    public static native void nativeGetPerfStats(long[] out);
+
+    // Turns the x86 basic-block decode cache ON/OFF for the running session
+    // (and remembers it for the next session).
+    public static native void nativeSetBlockCacheEnabled(boolean enabled);
 }

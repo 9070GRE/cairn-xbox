@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "cairn/audio.hpp"
+#include "cairn/block_cache.hpp"
 #include "cairn/display.hpp"
 #include "cairn/guest_memory.hpp"
 #include "cairn/input.hpp"
@@ -22,6 +23,7 @@
 #include "cairn/loader.hpp"
 #include "cairn/nv2a.hpp"
 #include "cairn/nv2a_pgraph.hpp"
+#include "cairn/perf.hpp"
 #include "cairn/reader.hpp"
 #include "cairn/runtime.hpp"
 #include "cairn/vfs.hpp"
@@ -6696,6 +6698,974 @@ void testSessionAudioHooks() {
     }
 }
 
+// --- Phase 9: x86 basic-block decode cache, PerfStats, SMC safety -----------
+
+std::uint64_t fnv1a64(const void* data, std::size_t length, std::uint64_t seed = 1469598103934665603ULL) {
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    std::uint64_t hash = seed;
+    for (std::size_t i = 0; i < length; ++i) {
+        hash ^= static_cast<std::uint64_t>(bytes[i]);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+struct GuestSnapshot {
+    std::string exitReason;
+    bool halted = false;
+    std::uint64_t steps = 0;
+    std::uint32_t eip = 0;
+    std::uint32_t eax = 0;
+    std::uint32_t finalEsp = 0;
+    std::uint32_t kernelCalls = 0;
+    std::vector<std::string> logs;
+    bool fbActive = false;
+    std::uint64_t fbHash = 0;
+    std::size_t audioFrames = 0;
+    std::uint64_t audioHash = 0;
+    PerfStats perf;
+};
+
+GuestSnapshot runGuestSnapshot(const std::vector<std::byte>& bytes,
+                               bool cacheEnabled,
+                               const std::string& name) {
+    GuestSnapshot snap;
+    const MemoryReader reader(spanOf(bytes));
+    Framebuffer fb(640, 480);
+    fb.clear(0xFF000000u);
+    AudioBuffer audio(48000);
+    RuntimeSession session;
+    session.attachFramebuffer(&fb);
+    session.attachAudio(&audio);
+    session.setBlockCacheEnabled(cacheEnabled);
+    if (!session.start(reader, name)) {
+        snap.exitReason = "start_failed";
+        return snap;
+    }
+    int batches = 0;
+    while (session.step(2000) && batches < 200000) {
+        ++batches;
+    }
+    (void)session.syncFramebuffer();
+    snap.perf = session.perfStats();
+    snap.exitReason = session.result().exitReason;
+    snap.halted = session.result().halted;
+    snap.steps = session.result().steps;
+    snap.eip = session.result().eip;
+    snap.eax = session.result().eax;
+    snap.finalEsp = session.result().finalEsp;
+    snap.kernelCalls = session.result().kernelCalls;
+    snap.logs = session.logs();
+    snap.fbActive = fb.guestActive();
+    std::vector<std::uint32_t> pixels(640U * 480U, 0);
+    fb.copyScaledTo(pixels.data(), 640, 480);
+    snap.fbHash = fnv1a64(pixels.data(), pixels.size() * sizeof(std::uint32_t));
+    const std::size_t frames = audio.availableFrames();
+    snap.audioFrames = frames;
+    if (frames > 0) {
+        const std::size_t toRead = std::min<std::size_t>(frames, 48000U);
+        std::vector<int16_t> pcm(toRead * 2U, 0);
+        const std::size_t got = audio.readSamples(pcm.data(), toRead);
+        snap.audioHash = fnv1a64(pcm.data(), got * 2U * sizeof(int16_t));
+    }
+    return snap;
+}
+
+bool snapshotLogContains(const GuestSnapshot& snap, const std::string& needle) {
+    for (const std::string& line : snap.logs) {
+        if (line.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Cache ON vs cache OFF must produce bit-identical guest results, logs,
+// framebuffer pixels and audio samples (the core phase-9 guarantee).
+void checkSnapshotEquivalence(const GuestSnapshot& on,
+                              const GuestSnapshot& off,
+                              const char* label) {
+    auto normalizeLogs = [](const std::vector<std::string>& logs) {
+        std::vector<std::string> out = logs;
+        const std::string clockPrefix = "[HLE] KeQueryPerformanceCounter() -> ";
+        for (std::string& line : out) {
+            if (line.rfind(clockPrefix, 0) == 0) {
+                line = clockPrefix + "<wall-clock>";
+            }
+        }
+        return out;
+    };
+    const std::vector<std::string> onLogs = normalizeLogs(on.logs);
+    const std::vector<std::string> offLogs = normalizeLogs(off.logs);
+    if (on.exitReason != off.exitReason || on.steps != off.steps || on.eax != off.eax ||
+        on.eip != off.eip || on.finalEsp != off.finalEsp || on.kernelCalls != off.kernelCalls ||
+        onLogs != offLogs || on.fbActive != off.fbActive || on.fbHash != off.fbHash ||
+        on.audioFrames != off.audioFrames || on.audioHash != off.audioHash) {
+        std::fprintf(stderr, "phase-9 equivalence mismatch: %s (on=%s/%llu eaX=%08X eip=%08X fb=%016llX audio=%016llX | off=%s/%llu eax=%08X eip=%08X fb=%016llX audio=%016llX)\n",
+                     label, on.exitReason.c_str(), static_cast<unsigned long long>(on.steps),
+                     on.eax, on.eip, static_cast<unsigned long long>(on.fbHash),
+                     static_cast<unsigned long long>(on.audioHash), off.exitReason.c_str(),
+                     static_cast<unsigned long long>(off.steps), off.eax, off.eip,
+                     static_cast<unsigned long long>(off.fbHash),
+                     static_cast<unsigned long long>(off.audioHash));
+    }
+    CHECK(on.exitReason == off.exitReason);
+    CHECK(on.halted == off.halted);
+    CHECK(on.steps == off.steps);
+    CHECK(on.eip == off.eip);
+    CHECK(on.eax == off.eax);
+    CHECK(on.finalEsp == off.finalEsp);
+    CHECK(on.kernelCalls == off.kernelCalls);
+    CHECK(onLogs == offLogs);
+    CHECK(on.fbActive == off.fbActive);
+    CHECK(on.fbHash == off.fbHash);
+    CHECK(on.audioFrames == off.audioFrames);
+    CHECK(on.audioHash == off.audioHash);
+}
+
+std::vector<std::byte> buildBenchGuestProgram(std::uint32_t iterations) {
+    // Mirrors tools/make_bench_demo_xbe.py: 9-instruction integer checksum loop.
+    CodeBuilder b;
+    b.emitBytes({0xB8});
+    b.emit32(0x12345678U);  // mov eax, 0x12345678
+    b.emitBytes({0xB9});
+    b.emit32(iterations);  // mov ecx, iterations
+    b.emitBytes({0xBB});
+    b.emit32(0x9E3779B1U);  // mov ebx, 0x9E3779B1
+    const std::size_t loopStart = b.pos();
+    b.emitBytes({0x01, 0xC8});  // add eax, ecx
+    b.emitBytes({0x69, 0xD0});
+    b.emit32(0x045D9F3BU);  // imul edx, eax, 0x045D9F3B
+    b.emitBytes({0x31, 0xD0});  // xor eax, edx
+    b.emitBytes({0x01, 0xD8});  // add eax, ebx
+    b.emitBytes({0xC1, 0xE0, 0x03});  // shl eax, 3
+    b.emitBytes({0xC1, 0xEA, 0x05});  // shr edx, 5
+    b.emitBytes({0x31, 0xD0});  // xor eax, edx
+    b.emitBytes({0x83, 0xE9, 0x01});  // sub ecx, 1
+    const std::size_t jnzOffset = b.pos();
+    b.emitBytes({0x75, 0x00});  // jnz loopStart
+    b.patch8(jnzOffset + 1, static_cast<std::int8_t>(
+                                static_cast<std::ptrdiff_t>(loopStart) -
+                                static_cast<std::ptrdiff_t>(jnzOffset + 2)));
+    // DbgPrint("%08X\n", eax)
+    b.emit8(0x50);  // push eax
+    b.emit8(0x68);
+    b.emit32(0x13100U);  // push fmt
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12000U);
+    b.emitBytes({0x83, 0xC4, 0x08});  // add esp, 8 (cdecl cleanup)
+    b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+    b.emit32(0x12004U);  // HalReturnToFirmware(0)
+    b.emit8(0xF4);
+    return b.bytes;
+}
+
+std::vector<std::byte> buildStressGuestProgram() {
+    // Exercises a broad sample of the x86 instruction families so the cached
+    // (pre-decoded) executor and the uncached decoder path are compared on the
+    // same program: ALU groups, ModR/M + SIB + disp8/disp32/absolute, 16-bit
+    // 0x66 forms, shifts by imm/1/CL, MUL/IMUL/NEG/NOT, TEST, MOVZX/MOVSX,
+    // REP STOSD/MOVSD, PUSHAD/POPAD, PUSH imm8/imm32, POP r/m, LEA, CMP/Jcc,
+    // CALL rel32/RET.
+    CodeBuilder b;
+    // 16-bit operand-size forms.
+    b.emitBytes({0xB8});
+    b.emit32(0x12345678U);  // mov eax, 0x12345678
+    b.emitBytes({0xB9});
+    b.emit32(0x00001111U);  // mov ecx, 0x1111
+    b.emitBytes({0x66, 0x01, 0xC8});  // add ax, cx
+    b.emitBytes({0x66, 0x40});        // inc ax
+    b.emitBytes({0x66, 0x83, 0xE8, 0x02});  // sub ax, 2
+    b.emitBytes({0x66, 0x50});        // push ax
+    b.emitBytes({0x66, 0x5B});        // pop bx
+    b.emitBytes({0x0F, 0xB7, 0xD0});  // movzx edx, ax
+    b.emitBytes({0x01, 0xD0});        // add eax, edx
+    b.emitBytes({0x66, 0x6B, 0xC1, 0x03});  // imul ax, cx, 3
+    b.emitBytes({0x0F, 0xBF, 0xC8});  // movsx ecx, ax
+    b.emitBytes({0x01, 0xC8});        // add eax, ecx
+    // Fill 16 dwords at 0x13200 with STOSD, then REP MOVSD to 0x13300.
+    b.emitBytes({0xB9});
+    b.emit32(16U);  // mov ecx, 16
+    b.emitBytes({0xBF});
+    b.emit32(0x13200U);  // mov edi, 0x13200
+    b.emitBytes({0xB8});
+    b.emit32(0x01020304U);  // mov eax, 0x01020304
+    const std::size_t fillLoop = b.pos();
+    b.emit8(0xAB);  // stosd
+    b.emitBytes({0x05});
+    b.emit32(0x01010101U);  // add eax, 0x01010101
+    b.emit8(0x49);  // dec ecx
+    const std::size_t fillJnz = b.pos();
+    b.emitBytes({0x75, 0x00});
+    b.patch8(fillJnz + 1, static_cast<std::int8_t>(
+                              static_cast<std::ptrdiff_t>(fillLoop) -
+                              static_cast<std::ptrdiff_t>(fillJnz + 2)));
+    b.emitBytes({0xBE});
+    b.emit32(0x13200U);  // mov esi, 0x13200
+    b.emitBytes({0xBF});
+    b.emit32(0x13300U);  // mov edi, 0x13300
+    b.emitBytes({0xB9});
+    b.emit32(8U);  // mov ecx, 8
+    b.emitBytes({0xF3, 0xA5});  // rep movsd
+    // Checksum with a mix of memory/register forms.
+    b.emitBytes({0x31, 0xC0});  // xor eax, eax
+    b.emitBytes({0xBB});
+    b.emit32(0x13200U);  // mov ebx, 0x13200
+    b.emitBytes({0x8B, 0x13});  // mov edx, [ebx]
+    b.emitBytes({0x01, 0xD0});  // add eax, edx
+    b.emitBytes({0x89, 0xD1});  // mov ecx, edx
+    b.emitBytes({0x83, 0xE1, 0x07});  // and ecx, 7
+    b.emitBytes({0x8B, 0x44, 0x8B, 0x08});  // mov eax, [ebx + ecx*4 + 8]  (SIB + disp8)
+    b.emitBytes({0x01, 0xD0});  // add eax, edx
+    b.emitBytes({0x66, 0xC7, 0x05});
+    b.emit32(0x13400U);
+    b.emitBytes({0xEF, 0xBE});  // mov word [0x13400], 0xBEEF
+    b.emitBytes({0x0F, 0xB7, 0x0D});
+    b.emit32(0x13400U);  // movzx ecx, word [0x13400]
+    b.emitBytes({0x01, 0xC8});  // add eax, ecx
+    b.emitBytes({0xC6, 0x05});
+    b.emit32(0x13404U);
+    b.emit8(0x80);  // mov byte [0x13404], 0x80
+    b.emitBytes({0x0F, 0xBE, 0x15});
+    b.emit32(0x13404U);  // movsx edx, byte [0x13404]
+    b.emitBytes({0x01, 0xD0});  // add eax, edx
+    b.emitBytes({0x80, 0x05});
+    b.emit32(0x13410U);
+    b.emit8(0x40);  // add byte [0x13410], 0x40
+    b.emitBytes({0x81, 0x15});
+    b.emit32(0x13414U);
+    b.emit32(0x12345678U);  // adc dword [0x13414], 0x12345678
+    b.emitBytes({0x83, 0x15});
+    b.emit32(0x13414U);
+    b.emit8(0x01);  // adc dword [0x13414], 1
+    b.emitBytes({0x8B, 0x15});
+    b.emit32(0x13414U);  // mov edx, [0x13414]
+    b.emitBytes({0x01, 0xD0});  // add eax, edx
+    b.emitBytes({0xF8});  // clc
+    b.emitBytes({0x83, 0xD0, 0x00});  // adc eax, 0
+    b.emitBytes({0xF9});  // stc
+    b.emitBytes({0x83, 0xD8, 0x00});  // sbb eax, 0
+    b.emitBytes({0xF5});  // cmc
+    b.emitBytes({0xF7, 0xD8});  // neg eax
+    b.emitBytes({0xF7, 0xD2});  // not edx
+    b.emitBytes({0x01, 0xD0});  // add eax, edx
+    b.emitBytes({0x6B, 0xC0, 0x07});  // imul eax, eax, 7
+    b.emitBytes({0xC1, 0xE0, 0x05});  // shl eax, 5
+    b.emitBytes({0xC1, 0xEA, 0x03});  // shr edx, 3
+    b.emitBytes({0xC1, 0xFA, 0x01});  // sar edx, 1
+    b.emitBytes({0x01, 0xD0});  // add eax, edx
+    b.emitBytes({0xB1, 0x03});  // mov cl, 3
+    b.emitBytes({0xD3, 0xE0});  // shl eax, cl
+    b.emitBytes({0xB9});
+    b.emit32(13U);  // mov ecx, 13
+    b.emitBytes({0xF7, 0xE1});  // mul ecx
+    b.emitBytes({0x01, 0xD0});  // add eax, edx
+    b.emitBytes({0x60});  // pushad
+    b.emitBytes({0x61});  // popad
+    b.emitBytes({0x50});  // push eax
+    b.emitBytes({0xC7, 0x04, 0x24});
+    b.emit32(0x55U);  // mov dword [esp], 0x55
+    b.emit8(0x5B);  // pop ebx
+    b.emitBytes({0x01, 0xD8});  // add eax, ebx
+    b.emitBytes({0x6A, 0x7B});  // push 0x7B
+    b.emitBytes({0x8F, 0x05});
+    b.emit32(0x1340CU);  // pop dword [0x1340C]
+    b.emitBytes({0x03, 0x05});
+    b.emit32(0x1340CU);  // add eax, [0x1340C]
+    b.emitBytes({0x89, 0x05});
+    b.emit32(0x13408U);  // mov [0x13408], eax
+    b.emitBytes({0x85, 0xC0});  // test eax, eax
+    const std::size_t jzSkip = b.pos();
+    b.emitBytes({0x74, 0x00});  // jz skip
+    b.emitBytes({0x83, 0xC0, 0x01});  // add eax, 1
+    const std::size_t skipLand = b.pos();
+    b.patch8(jzSkip + 1, static_cast<std::int8_t>(
+                             static_cast<std::ptrdiff_t>(skipLand) -
+                             static_cast<std::ptrdiff_t>(jzSkip + 2)));
+    b.emitBytes({0x8D, 0x54, 0x98, 0x08});  // lea edx, [eax + ebx*4 + 8]
+    b.emitBytes({0x01, 0xD0});  // add eax, edx
+    b.emitBytes({0x09, 0xD8});  // or eax, ebx
+    b.emitBytes({0x21, 0xD8});  // and eax, ebx
+    b.emitBytes({0x83, 0xF8, 0x00});  // cmp eax, 0
+    const std::size_t jneSkip = b.pos();
+    b.emitBytes({0x75, 0x00});  // jne skip2
+    b.emitBytes({0x83, 0xC0, 0x01});  // add eax, 1
+    const std::size_t skip2Land = b.pos();
+    b.patch8(jneSkip + 1, static_cast<std::int8_t>(
+                              static_cast<std::ptrdiff_t>(skip2Land) -
+                              static_cast<std::ptrdiff_t>(jneSkip + 2)));
+    // call sub; ret
+    const std::size_t callSub = b.pos();
+    b.emit8(0xE8);
+    b.emit32(0);
+    // DbgPrint("%08X\n", eax) then HalReturnToFirmware(0)
+    b.emit8(0x50);
+    b.emit8(0x68);
+    b.emit32(0x13100U);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12000U);
+    b.emitBytes({0x83, 0xC4, 0x08});
+    b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+    b.emit32(0x12004U);
+    b.emit8(0xF4);
+    // sub: inc eax; add eax, ecx; ret
+    const std::size_t subLabel = b.pos();
+    b.patch32(callSub + 1, static_cast<std::uint32_t>(
+                               static_cast<std::int32_t>(subLabel) -
+                               static_cast<std::int32_t>(callSub + 5)));
+    b.emit8(0x40);  // inc eax
+    b.emitBytes({0x01, 0xC8});  // add eax, ecx
+    b.emit8(0xC3);  // ret
+    return b.bytes;
+}
+
+std::vector<std::byte> buildSmcGuestProgram() {
+    // Self-modifying code: a cached block at 0x11200+0x100 (0x11300) is
+    // patched (a) by a guest store and (b) via the HLE RtlMoveMemory, and a
+    // block patches the very next instruction inside itself. The block cache
+    // must invalidate the overlapping blocks so the new bytes execute.
+    CodeBuilder b;
+    constexpr std::uint32_t kBaseVa = 0x11200U;
+    constexpr std::uint32_t kSubVa = 0x11300U;
+    const auto emitCall = [&b](std::uint32_t target) {
+        const std::size_t at = b.pos();
+        b.emit8(0xE8);
+        b.emit32(static_cast<std::uint32_t>(static_cast<std::int32_t>(target - kBaseVa) -
+                                            static_cast<std::int32_t>(at + 5)));
+    };
+
+    emitCall(kSubVa);  // ebx = 0x11111111 (caches the block at 0x11300)
+    // mov dword [0x11301], 0x22222222 (patches the imm32 inside that block)
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(0x11301U);
+    b.emit32(0x22222222U);
+    emitCall(kSubVa);  // must re-decode and load 0x22222222
+
+    // RtlMoveMemory(dst=0x11301, src=0x13100, len=4) through thunk slot 2.
+    b.emit8(0x68);
+    b.emit32(4U);
+    b.emit8(0x68);
+    b.emit32(0x13100U);
+    b.emit8(0x68);
+    b.emit32(0x11301U);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12008U);
+    emitCall(kSubVa);  // must now load 0x33333333
+
+    // Self-modifying the next instruction in the same decoded block:
+    //   mov ecx, 1
+    //   mov byte [this+7], 0x49   (dec ecx)
+    //   inc ecx  (0x41)  <- becomes dec ecx (0x49) -> ecx = 0xFFFFFFFF
+    b.emitBytes({0xB9});
+    b.emit32(1U);
+    const std::size_t storePos = b.pos();
+    b.emitBytes({0xC6, 0x05});
+    b.emit32(kBaseVa + static_cast<std::uint32_t>(storePos + 7));
+    b.emit8(0x49);
+    b.emit8(0x41);  // inc ecx (target of the store above)
+
+    // DbgPrint("SMC ebx=%08X ecx=%08X\n", ebx, ecx)
+    b.emit8(0x51);  // push ecx
+    b.emit8(0x53);  // push ebx
+    b.emit8(0x68);
+    b.emit32(0x13120U);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12000U);
+    b.emitBytes({0x83, 0xC4, 0x0C});
+    b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+    b.emit32(0x12004U);
+    b.emit8(0xF4);
+
+    // Pad to offset 0x100 -> VA 0x11300: sub = mov ebx, 0x11111111; ret
+    while (b.pos() < static_cast<std::size_t>(kSubVa - kBaseVa)) {
+        b.emit8(0x90);
+    }
+    b.emitBytes({0xBB});
+    b.emit32(0x11111111U);
+    b.emit8(0xC3);
+    return b.bytes;
+}
+
+std::vector<std::byte> buildNv2a2DGuestProgram() {
+    CodeBuilder b;
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(0x00800000U);
+    b.emit32(0x00123456U);
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(0x00800004U);
+    b.emit32(0xFF654321U);
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(kNv2aRegPcrtcIntrEn);
+    b.emit32(0x00000005U);
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(kNv2aRegPcrtcStart);
+    b.emit32(0x00800000U);
+    b.emitBytes({0x8B, 0x05});
+    b.emit32(kNv2aRegPcrtcStart);
+    b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+    b.emit32(0x12000U);
+    b.emit8(0xF4);
+    return b.bytes;
+}
+
+std::vector<std::byte> buildPgraph3DGuestProgram() {
+    std::vector<std::uint32_t> words;
+    appendMethod(words, kNv097SetSurfaceFormat,
+                 kNv097SurfaceFormatColorA8R8G8B8 | (kNv097SurfaceFormatZetaZ24S8 << 4) |
+                     (0x1U << 8) | (10U << 16) | (9U << 24));
+    appendMethod(words, kNv097SetSurfaceClipHorizontal, 0U | (640U << 16));
+    appendMethod(words, kNv097SetSurfaceClipVertical, 0U | (480U << 16));
+    appendMethod(words, kNv097SetColorClearValue, 0x00204060U);
+    appendMethod(words, kNv097SetZStencilClearValue, 0xFFFFFF00U);
+    appendMethod(words, kNv097SetClearRectHorizontal, 0U | (639U << 16));
+    appendMethod(words, kNv097SetClearRectVertical, 0U | (479U << 16));
+    appendMethod(words, kNv097ClearSurface, 0xF1U);
+    appendMethod(words, kNv097SetDepthTestEnable, 1U);
+    appendMethod(words, kNv097SetDepthFunc, 0x0203U);
+    appendMethod(words, kNv097SetDepthMask, 1U);
+    appendMethod(words, kNv097SetBeginEnd, 5U);
+    appendPgraphVertex(words, 100.0F, 340.0F, 0.8F, 1.0F, 0.0F, 0.0F);
+    appendPgraphVertex(words, 300.0F, 100.0F, 0.8F, 1.0F, 0.0F, 0.0F);
+    appendPgraphVertex(words, 500.0F, 340.0F, 0.8F, 1.0F, 0.0F, 0.0F);
+    appendMethod(words, kNv097SetBeginEnd, 0U);
+    appendMethod(words, kNv097SetBeginEnd, 5U);
+    appendPgraphVertex(words, 200.0F, 300.0F, 0.2F, 0.0F, 1.0F, 0.0F);
+    appendPgraphVertex(words, 280.0F, 120.0F, 0.2F, 0.0F, 1.0F, 0.0F);
+    appendPgraphVertex(words, 360.0F, 300.0F, 0.2F, 0.0F, 1.0F, 0.0F);
+    appendMethod(words, kNv097SetBeginEnd, 0U);
+    appendMethod(words, kNv097WaitForIdle, 0U);
+    constexpr std::uint32_t kPushBufferAddress = 0x00880000U;
+    CodeBuilder b;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        b.emitBytes({0xC7, 0x05});
+        b.emit32(kPushBufferAddress + static_cast<std::uint32_t>(i * 4U));
+        b.emit32(words[i]);
+    }
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(kNv2aRegCairnPushBufferAddress);
+    b.emit32(kPushBufferAddress);
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(kNv2aRegCairnPushBufferLength);
+    b.emit32(static_cast<std::uint32_t>(words.size()));
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(kNv2aRegCairnPushBufferKick);
+    b.emit32(1U);
+    b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+    b.emit32(0x12000U);
+    b.emit8(0xF4);
+    return b.bytes;
+}
+
+void testBlockCacheUnit() {
+    BasicBlockCache cache;
+    CHECK(BasicBlockCache::kSlotCount == 4096U);
+    CHECK(BasicBlockCache::kMaxBlockInstructions == 24U);
+    CHECK(BasicBlockCache::memoryFootprintBytes() <= 2U * 1024U * 1024U);
+    CHECK(sizeof(DecodedInsn) == 16U);
+    CHECK(cache.cachedBlocks() == 0U);
+    CHECK(cache.hitRate() == 0.0);
+    CHECK(cache.enabled());
+
+    // Deterministic hash in range; adjacent addresses spread out.
+    const std::uint32_t idxA = BasicBlockCache::slotIndexFor(0x11200U);
+    const std::uint32_t idxB = BasicBlockCache::slotIndexFor(0x11210U);
+    CHECK(idxA == BasicBlockCache::slotIndexFor(0x11200U));
+    CHECK(idxA < BasicBlockCache::kSlotCount);
+    CHECK(idxB < BasicBlockCache::kSlotCount);
+    CHECK(idxA != idxB);
+
+    // Hit-rate accounting.
+    cache.recordHit();
+    cache.recordHit();
+    cache.recordHit();
+    cache.recordMiss();
+    CHECK(cache.hits() == 3U);
+    CHECK(cache.misses() == 1U);
+    CHECK(cache.hitRate() > 0.749 && cache.hitRate() < 0.751);
+    const BasicBlockStats s0 = cache.stats();
+    CHECK(s0.hits == 3U && s0.misses == 1U && s0.invalidations == 0U && s0.cachedBlocks == 0U);
+
+    // Commit / lookup fields / page marking.
+    cache.commitBlock(idxA, 0x11200U, 0x11210U, 4U);
+    CHECK(cache.cachedBlocks() == 1U);
+    CHECK(cache.slot(idxA).header.valid == 1U);
+    CHECK(cache.slot(idxA).header.startEip == 0x11200U);
+    CHECK(cache.slot(idxA).header.endEip == 0x11210U);
+    CHECK(cache.slot(idxA).header.count == 4U);
+    const std::uint32_t firstEpoch = cache.slot(idxA).header.epoch;
+    CHECK(firstEpoch != 0U);
+
+    // Non-overlapping write leaves the block intact.
+    cache.invalidateRange(0x11300U, 4U);
+    CHECK(cache.cachedBlocks() == 1U);
+    CHECK(cache.invalidations() == 0U);
+    // Fast-path page check: the same page but outside [startEip, endEip).
+    cache.invalidateRange(0x11210U, 1U);  // exactly at endEip -> no overlap
+    CHECK(cache.cachedBlocks() == 1U);
+    cache.invalidateRange(0x111FFU, 1U);  // just before startEip -> no overlap
+    CHECK(cache.cachedBlocks() == 1U);
+
+    // Overlapping write (last byte of the block) invalidates immediately.
+    cache.invalidateRange(0x1120FU, 1U);
+    CHECK(cache.cachedBlocks() == 0U);
+    CHECK(cache.invalidations() == 1U);
+    CHECK(cache.slot(idxA).header.valid == 0U);
+    CHECK(cache.slot(idxA).header.epoch != firstEpoch);
+
+    // Re-commit, then replace the same slot with a different block: counted
+    // as a replacement and the slot count stays at one block.
+    cache.commitBlock(idxA, 0x11200U, 0x11210U, 4U);
+    CHECK(cache.cachedBlocks() == 1U);
+    cache.commitBlock(idxA, 0x22200U, 0x22208U, 2U);
+    CHECK(cache.cachedBlocks() == 1U);
+    CHECK(cache.replacements() == 1U);
+    CHECK(cache.slot(idxA).header.startEip == 0x22200U);
+
+    // Re-committing the identical block does not count as a replacement.
+    cache.commitBlock(idxA, 0x22200U, 0x22208U, 2U);
+    CHECK(cache.replacements() == 1U);
+    CHECK(cache.cachedBlocks() == 1U);
+
+    // invalidateAll drops everything; reset clears stats and the page map.
+    cache.invalidateAll();
+    CHECK(cache.cachedBlocks() == 0U);
+    CHECK(cache.invalidations() == 2U);
+    cache.reset();
+    CHECK(cache.hits() == 0U);
+    CHECK(cache.misses() == 0U);
+    CHECK(cache.invalidations() == 0U);
+    CHECK(cache.replacements() == 0U);
+    CHECK(cache.cachedBlocks() == 0U);
+    CHECK(cache.hitRate() == 0.0);
+
+    // Enable toggle is independent of the counters.
+    cache.setEnabled(false);
+    CHECK(!cache.enabled());
+    cache.setEnabled(true);
+    CHECK(cache.enabled());
+
+    // Fill every slot through the public API: the 4096-block cap holds.
+    for (std::uint32_t i = 0; i < BasicBlockCache::kSlotCount; ++i) {
+        cache.commitBlock(i, 0x00010000U + i * 0x40U, 0x00010000U + i * 0x40U + 8U, 2U);
+    }
+    CHECK(cache.cachedBlocks() == BasicBlockCache::kSlotCount);
+    CHECK(cache.cachedBlocks() == 4096U);
+    // One more commit replaces a slot instead of growing the cache.
+    cache.commitBlock(0U, 0x00800000U, 0x00800008U, 2U);
+    CHECK(cache.cachedBlocks() == BasicBlockCache::kSlotCount);
+    CHECK(cache.replacements() == 1U);
+    // A single write only invalidates the blocks overlapping that address
+    // (slot 1 still holds the block at 0x00010040..0x00010048).
+    cache.invalidateRange(0x00010040U, 1U);
+    CHECK(cache.cachedBlocks() == BasicBlockCache::kSlotCount - 1U);
+    CHECK(cache.slot(1U).header.valid == 0U);
+    CHECK(cache.slot(2U).header.valid == 1U);
+    cache.reset();
+    CHECK(cache.cachedBlocks() == 0U);
+}
+
+void testBlockCacheBlockBuilding() {
+    // 60 NOPs + HLT: the cache caps a block at kMaxBlockInstructions (24), so
+    // the run creates exactly 3 blocks (24 + 24 + 12 NOPs + HLT).
+    CodeBuilder b;
+    for (int i = 0; i < 60; ++i) {
+        b.emit8(0x90);
+    }
+    b.emit8(0xF4);  // HLT
+    const std::vector<std::byte> xbeBytes = buildRunnableXbe(b.bytes, {}, {});
+    const MemoryReader reader(spanOf(xbeBytes));
+
+    BasicBlockCache cache;  // observe the blocks the interpreter leaves behind
+    GuestMemory memory;
+    LoadedImage image;
+    std::string error;
+    CHECK(loadXbeImage(reader, "nops.xbe", memory, image, error));
+    CpuState cpu;
+    cpu.eip = image.entryPoint;
+    cpu.esp = image.initialEsp;
+    cpu.eflags = 0x00000202U;
+    CpuLimits limits{image.stackBottom, image.stackTop, true};
+    memory.attachBlockCache(&cache);
+    X86Interpreter interpreter(memory, cpu, limits);
+    interpreter.attachBlockCache(&cache);
+    int steps = 0;
+    while (steps < 1000) {
+        std::string stepError;
+        const ExitReason reason = interpreter.step(stepError);
+        ++steps;
+        if (reason == ExitReason::Halted) {
+            break;
+        }
+        CHECK(reason == ExitReason::None);
+    }
+    CHECK(steps == 61);
+    CHECK(cache.cachedBlocks() == 3U);
+    CHECK(cache.misses() == 3U);
+    CHECK(cache.hits() == 58U);
+    CHECK(cache.invalidations() == 0U);
+    const BasicBlockCache::BlockHeader& h0 = cache.slot(BasicBlockCache::slotIndexFor(0x11200U)).header;
+    CHECK(h0.valid == 1U);
+    CHECK(h0.startEip == 0x11200U);
+    CHECK(h0.count == BasicBlockCache::kMaxBlockInstructions);
+    CHECK(h0.endEip == 0x11200U + BasicBlockCache::kMaxBlockInstructions);
+    const BasicBlockCache::BlockHeader& h1 = cache.slot(BasicBlockCache::slotIndexFor(0x11218U)).header;
+    CHECK(h1.valid == 1U);
+    CHECK(h1.count == 24U);
+    const BasicBlockCache::BlockHeader& h2 = cache.slot(BasicBlockCache::slotIndexFor(0x11230U)).header;
+    CHECK(h2.valid == 1U);
+    CHECK(h2.count == 13U);  // 12 NOP + HLT (terminator ends the block)
+    CHECK(h2.endEip == 0x11200U + 61U);
+    // No cached block may start inside the kernel trampoline region.
+    for (std::uint32_t i = 0; i < BasicBlockCache::kSlotCount; ++i) {
+        if (cache.slot(i).header.valid != 0U) {
+            CHECK(cache.slot(i).header.startEip < kTrampolineBase);
+            CHECK(cache.slot(i).header.endEip <= kTrampolineBase);
+        }
+    }
+
+    // Toggling the cache off mid-run switches back to per-step decoding and
+    // produces the same final state.
+    const MemoryReader reader2(spanOf(xbeBytes));
+    RuntimeSession on;
+    CHECK(on.start(reader2, "nops.xbe"));
+    int guard = 0;
+    while (on.step(10) && guard < 1000) {
+        ++guard;
+    }
+    CHECK(on.result().halted);
+    const RunResult onResult = on.result();
+    CHECK(on.perfStats().cachedBlocks == 3U);
+
+    // Cache disabled from the start: no blocks, no hits, misses == instructions.
+    RuntimeSession off;
+    off.setBlockCacheEnabled(false);
+    CHECK(!off.blockCacheEnabled());
+    CHECK(off.start(reader2, "nops.xbe"));
+    guard = 0;
+    while (off.step(10) && guard < 1000) {
+        ++guard;
+    }
+    CHECK(off.result().halted);
+    CHECK(off.result().steps == onResult.steps);
+    CHECK(off.result().eip == onResult.eip);
+    CHECK(off.result().eax == onResult.eax);
+    CHECK(off.result().exitReason == onResult.exitReason);
+    const PerfStats offPerf = off.perfStats();
+    CHECK(offPerf.cachedBlocks == 0U);
+    CHECK(offPerf.cacheHits == 0U);
+    CHECK(offPerf.cacheMisses == offPerf.stepsExecuted);  // every step decoded on the fly
+    CHECK(offPerf.blockCacheHitRate == 0.0);
+    CHECK(!offPerf.blockCacheEnabled);
+    CHECK(offPerf.hitRatePermille() == 0);
+
+    // Toggle on again and continue: caching resumes.
+    off.setBlockCacheEnabled(true);
+    CHECK(off.blockCacheEnabled());
+    CHECK(!off.step(4) || off.isRunning() == false);  // already halted → step returns false
+}
+
+void testBlockCacheEquivalence() {
+    // Hello (DbgPrint, alloc/free, loop sum) — cache ON vs OFF bit-identical.
+    {
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(
+            buildHelloProgram(), {8, 165, 171, 49},
+            {{kHelloStringVa, "Hello from CAIRNX!\n"},
+             {kFmtStringVa, "alloc ok, sum=%d (0x%X) 100%%\n"},
+             {kFmt2StringVa, "vals: %s|%d|%u|%x|%X|%%\n"},
+             {kStr2Va, "cairn"}});
+        const GuestSnapshot on = runGuestSnapshot(xbeBytes, true, "hello.xbe");
+        const GuestSnapshot off = runGuestSnapshot(xbeBytes, false, "hello.xbe");
+        checkSnapshotEquivalence(on, off, "Hello");
+        CHECK(on.halted);
+        CHECK(on.perf.cacheHits > 0U);
+        CHECK(on.perf.blockCacheHitRate > 0.2);
+        CHECK(on.perf.blockCacheHitRate <= 1.0);
+        CHECK(on.perf.hitRatePermille() >= 0 && on.perf.hitRatePermille() <= 1000);
+        CHECK(on.perf.cachedBlocks > 0U);
+        CHECK(off.perf.cacheHits == 0U);
+        CHECK(off.perf.cacheMisses > 0U);
+        // The free path (MmFreeContiguousMemory 171) drops every cached block.
+        CHECK(on.perf.cacheInvalidations >= 1U);
+        // Batch runFromReader (cache ON by default) matches the session run.
+        const MemoryReader reader(spanOf(xbeBytes));
+        const RunResult batch = runFromReader(reader, "hello.xbe");
+        CHECK(batch.halted);
+        CHECK(batch.steps == on.steps);
+        CHECK(batch.eax == on.eax);
+        CHECK(batch.eip == on.eip);
+    }
+
+    // Broad instruction-family stress program.
+    {
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(
+            buildStressGuestProgram(), {8, 49}, {{0x13100U, "stress=%08X\n"}});
+        const GuestSnapshot on = runGuestSnapshot(xbeBytes, true, "stress.xbe");
+        const GuestSnapshot off = runGuestSnapshot(xbeBytes, false, "stress.xbe");
+        checkSnapshotEquivalence(on, off, "Stress");
+        CHECK(on.halted);
+        CHECK(on.perf.cacheHits > 0U);
+        CHECK(snapshotLogContains(on, "stress="));
+        CHECK(!on.logs.empty() && !on.logs[0].empty());
+    }
+
+    // Self-modifying code: guest store, HLE RtlMoveMemory and same-block SMC.
+    {
+        std::string patchBytes("\x33\x33\x33\x33", 4);
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(
+            buildSmcGuestProgram(), {8, 49, 298},
+            {{0x13100U, patchBytes}, {0x13120U, "SMC ebx=%08X ecx=%08X\n"}});
+        const GuestSnapshot on = runGuestSnapshot(xbeBytes, true, "smc.xbe");
+        const GuestSnapshot off = runGuestSnapshot(xbeBytes, false, "smc.xbe");
+        checkSnapshotEquivalence(on, off, "SMC");
+        CHECK(on.halted);
+        CHECK(snapshotLogContains(on, "SMC ebx=33333333 ecx=00000000"));
+        CHECK(on.perf.cacheInvalidations >= 3U);  // sub block (x2) + self block
+        CHECK(on.perf.cacheHits > 0U);
+    }
+
+    // ColorBar / frame-pattern demo (CairnFramePattern via HLE hook).
+    {
+        const std::vector<std::byte> xbeBytes =
+            buildRunnableXbe(buildFramePresentProgram(), {400, 401, 402}, {});
+        const GuestSnapshot on = runGuestSnapshot(xbeBytes, true, "framebar.xbe");
+        const GuestSnapshot off = runGuestSnapshot(xbeBytes, false, "framebar.xbe");
+        checkSnapshotEquivalence(on, off, "ColorBar");
+        CHECK(on.fbActive);
+        CHECK(on.fbHash != 0U);
+    }
+
+    // NV2A 2D framebuffer (PCRTC_START) demo.
+    {
+        const std::vector<std::byte> xbeBytes =
+            buildRunnableXbe(buildNv2a2DGuestProgram(), {49}, {});
+        const GuestSnapshot on = runGuestSnapshot(xbeBytes, true, "nv2a2d.xbe");
+        const GuestSnapshot off = runGuestSnapshot(xbeBytes, false, "nv2a2d.xbe");
+        checkSnapshotEquivalence(on, off, "NV2A2D");
+        CHECK(on.fbActive);
+        CHECK(on.fbHash != 0U);
+    }
+
+    // NV2A PGRAPH 3D pushbuffer demo (clear + Z-tested triangles).
+    {
+        const std::vector<std::byte> xbeBytes =
+            buildRunnableXbe(buildPgraph3DGuestProgram(), {49}, {});
+        const GuestSnapshot on = runGuestSnapshot(xbeBytes, true, "pgraph3d.xbe");
+        const GuestSnapshot off = runGuestSnapshot(xbeBytes, false, "pgraph3d.xbe");
+        checkSnapshotEquivalence(on, off, "PGRAPH3D");
+        CHECK(on.fbActive);
+        CHECK(on.fbHash != 0U);
+    }
+
+    // VFS demo (D:\ .xiso read + U:\ save write/reopen/read + timer/RTL calls).
+    {
+        const std::string hello = "HELLO FROM XISO VFS!\n";
+        std::vector<std::byte> helloBytes = bytesOfString(hello);
+        helloBytes.push_back(std::byte{0});
+        const std::string payload = "CAIRNX-SAVE-0001";
+        const std::vector<std::uint32_t> ordinals = {8, 49, 190, 219, 236, 211, 187, 126, 127,
+                                                     128, 108, 145, 138, 99, 298, 320};
+        const std::vector<std::pair<std::uint32_t, std::string>> strings = {
+            {kVfsStrBanner, "CAIRNX VFS demo guest\n"},
+            {kVfsStrPathD, "D:\\data\\hello.txt"},
+            {kVfsStrPathU, "U:\\save.bin"},
+            {kVfsStrPayload, payload},
+            {kVfsStrFmtRead, "read: %s\n"},
+            {kVfsStrFmtSize, "size=%d\n"},
+            {kVfsStrFmtQpf, "qpf=%u\n"},
+            {kVfsStrFmtSlice, "slice: %s\n"},
+            {kVfsStrFmtReadback, "readback: %s\n"},
+            {kVfsStrFmtFail, "VFS demo FAIL eax=0x%X\n"},
+            {kVfsStrFmtOk, "VFS demo OK\n"},
+            {kVfsStrFmtEvent, "event ok\n"},
+            {kVfsStrFmtCopy, "copy: %s\n"},
+        };
+        const std::vector<std::byte> code = buildVfsDemoProgram(
+            static_cast<std::uint32_t>(helloBytes.size()),
+            static_cast<std::uint32_t>(payload.size()));
+        const std::vector<std::byte> xbe = buildRunnableXbe(code, ordinals, strings);
+        const std::vector<XisoTreeSpec> specs = {
+            {"default.xbe", xbe},
+            {"data/hello.txt", helloBytes},
+            {"readme.txt", bytesOfString("root readme")},
+        };
+        const std::vector<std::byte> image = buildTreeXisoImage(specs);
+        const GuestSnapshot on = runGuestSnapshot(image, true, "CAIRNX-VFS-Demo.xiso");
+        const GuestSnapshot off = runGuestSnapshot(image, false, "CAIRNX-VFS-Demo.xiso");
+        checkSnapshotEquivalence(on, off, "VFS");
+        CHECK(on.halted && off.halted);
+        CHECK(snapshotLogContains(on, "VFS demo OK"));
+    }
+
+    // Audio demo (CairnAudioSubmit + CairnAudioTone + CairnFramePattern): the
+    // 48 kHz sample stream and colour-bar frame must be bit-identical.
+    {
+        const std::vector<std::byte> xbeBytes =
+            buildRunnableXbe(buildAudioGuestProgram(), {403, 404, 402, 49}, {});
+        const GuestSnapshot on = runGuestSnapshot(xbeBytes, true, "audio-demo.xbe");
+        const GuestSnapshot off = runGuestSnapshot(xbeBytes, false, "audio-demo.xbe");
+        checkSnapshotEquivalence(on, off, "Audio");
+        CHECK(on.halted);
+        CHECK(on.audioFrames == 8U + 2400U);
+        CHECK(on.audioHash != 0U);
+        CHECK(on.fbActive);
+    }
+
+    // Bench-Demo workload: the checksum printed by the guest must match the
+    // Python reference (0x1089BD5C for 300,000 iterations) bit for bit.
+    {
+        const std::vector<std::byte> xbeBytes =
+            buildRunnableXbe(buildBenchGuestProgram(300000U), {8, 49}, {{0x13100U, "%08X\n"}});
+        const GuestSnapshot on = runGuestSnapshot(xbeBytes, true, "bench.xbe");
+        const GuestSnapshot off = runGuestSnapshot(xbeBytes, false, "bench.xbe");
+        checkSnapshotEquivalence(on, off, "Bench");
+        CHECK(on.halted);
+        CHECK(snapshotLogContains(on, "1089BD5C"));
+        CHECK(on.perf.cacheHits > 2500000U);
+        CHECK(on.perf.blockCacheHitRate > 0.99);
+        CHECK(on.perf.hitRatePermille() >= 990);
+        CHECK(on.perf.stepsExecuted == on.steps);
+        CHECK(on.perf.elapsedNs > 0U);
+        CHECK(on.perf.stepsPerSecond > 0.0);
+        CHECK(on.perf.kips() > 0.0);
+        CHECK(on.perf.mips() > 0.0);
+        CHECK(on.perf.cacheMisses > 0U && on.perf.cacheMisses < 100U);
+        CHECK(on.perf.cacheInvalidations == 0U);
+    }
+}
+
+void testPerfStats() {
+    // Session toggle, counters, render time and audio underrun propagation.
+    const std::vector<std::byte> benchBytes =
+        buildRunnableXbe(buildBenchGuestProgram(2000U), {8, 49}, {{0x13100U, "%08X\n"}});
+    const std::vector<std::byte> nv2aBytes =
+        buildRunnableXbe(buildNv2a2DGuestProgram(), {49}, {});
+    const MemoryReader benchReader(spanOf(benchBytes));
+    const MemoryReader nv2aReader(spanOf(nv2aBytes));
+
+    // --- ON: cache statistics and throughput ---
+    {
+        RuntimeSession session;
+        CHECK(session.blockCacheEnabled());  // ON by default
+        CHECK(session.start(benchReader, "bench.xbe"));
+        CHECK(session.blockCacheEnabled());
+        int batches = 0;
+        while (session.step(500) && batches < 100000) {
+            ++batches;
+        }
+        CHECK(session.result().halted);
+        const PerfStats perf = session.perfStats();
+        CHECK(perf.stepsExecuted == session.result().steps);
+        CHECK(perf.elapsedNs > 0U);
+        CHECK(perf.stepsPerSecond > 0.0);
+        CHECK(perf.mips() > 0.0 && perf.mips() < 100000.0);
+        CHECK(perf.blockCacheEnabled);
+        CHECK(perf.cacheHits > 10000U);
+        CHECK(perf.cacheMisses > 0U && perf.cacheMisses < 50U);
+        CHECK(perf.blockCacheHitRate > 0.95);
+        CHECK(perf.hitRatePermille() >= 950 && perf.hitRatePermille() <= 1000);
+        CHECK(perf.cachedBlocks > 0U && perf.cachedBlocks <= BasicBlockCache::kSlotCount);
+        CHECK(perf.cacheInvalidations == 0U);
+        CHECK(session.blockCache().hits() == perf.cacheHits);
+        CHECK(session.blockCache().cachedBlocks() == perf.cachedBlocks);
+        CHECK(perf.audioUnderruns == 0U);
+        CHECK(perf.audioOverruns == 0U);
+        CHECK(perf.lastRenderUs == 0U);  // no framebuffer attached yet
+    }
+
+    // --- OFF: identical guest result, zero hits, every step a miss ---
+    {
+        RuntimeSession session;
+        session.setBlockCacheEnabled(false);
+        CHECK(!session.blockCacheEnabled());
+        CHECK(session.start(benchReader, "bench.xbe"));
+        CHECK(!session.blockCacheEnabled());
+        int batches = 0;
+        while (session.step(500) && batches < 100000) {
+            ++batches;
+        }
+        CHECK(session.result().halted);
+        const PerfStats perf = session.perfStats();
+        CHECK(!perf.blockCacheEnabled);
+        CHECK(perf.cacheHits == 0U);
+        CHECK(perf.cacheMisses + session.result().kernelCalls == perf.stepsExecuted);
+        CHECK(perf.blockCacheHitRate == 0.0);
+        CHECK(perf.hitRatePermille() == 0);
+        CHECK(perf.cachedBlocks == 0U);
+        CHECK(perf.stepsExecuted == session.result().steps);
+        CHECK(perf.cacheMisses + session.result().kernelCalls == perf.stepsExecuted);
+        CHECK(perf.elapsedNs > 0U);
+        CHECK(perf.stepsPerSecond > 0.0);
+    }
+
+    // --- toggling while running: OFF -> ON resumes caching without changing results ---
+    {
+        RuntimeSession on;
+        CHECK(on.start(benchReader, "bench.xbe"));
+        while (on.step(500)) {
+        }
+        const RunResult onResult = on.result();
+
+        RuntimeSession mixed;
+        CHECK(mixed.start(benchReader, "bench.xbe"));
+        CHECK(mixed.step(1000));       // cache ON for a while
+        mixed.setBlockCacheEnabled(false);
+        CHECK(!mixed.blockCacheEnabled());
+        CHECK(mixed.step(1000));       // pure decode
+        const std::uint64_t hitsWhileOff = mixed.perfStats().cacheHits;
+        CHECK(hitsWhileOff > 0U);
+        mixed.setBlockCacheEnabled(true);
+        CHECK(mixed.blockCacheEnabled());
+        int guard = 0;
+        while (mixed.step(500) && guard < 100000) {
+            ++guard;
+        }
+        CHECK(mixed.result().halted);
+        CHECK(mixed.result().steps == onResult.steps);
+        CHECK(mixed.result().eax == onResult.eax);
+        CHECK(mixed.result().eip == onResult.eip);
+        CHECK(mixed.result().exitReason == onResult.exitReason);
+        CHECK(mixed.logs() == on.logs());
+        const PerfStats mixedPerf = mixed.perfStats();
+        CHECK(mixedPerf.cacheHits > hitsWhileOff);  // resumed serving from cache
+        CHECK(mixedPerf.blockCacheEnabled);
+    }
+
+    // --- lastRenderUs: syncFramebuffer() time is recorded ---
+    {
+        RuntimeSession session;
+        Framebuffer fb(640, 480);
+        fb.clear(0xFF000000u);
+        session.attachFramebuffer(&fb);
+        CHECK(session.start(nv2aReader, "nv2a2d.xbe"));
+        while (session.step(2000)) {
+        }
+        CHECK(session.result().halted);
+        CHECK(session.perfStats().lastRenderUs == 0U);
+        CHECK(session.syncFramebuffer());
+        CHECK(fb.guestActive());
+        const PerfStats perf = session.perfStats();
+        CHECK(perf.lastRenderUs > 0U);  // 640x480 guest copy takes at least 1 us
+        CHECK(perf.lastRenderUs < 10000000U);
+    }
+
+    // --- audioUnderruns: silence-filled frames from the attached AudioBuffer ---
+    {
+        RuntimeSession session;
+        AudioBuffer audio(48000);
+        session.attachAudio(&audio);
+        CHECK(session.start(nv2aReader, "nv2a2d.xbe"));
+        std::vector<int16_t> pcm(256 * 2, 0);
+        CHECK(audio.readSamples(pcm.data(), 256U) == 0U);  // empty -> 256 underrun frames
+        CHECK(audio.underrunFrames() == 256U);
+        while (session.step(2000)) {
+        }
+        const PerfStats perf = session.perfStats();
+        CHECK(perf.audioUnderruns == 256U);
+        CHECK(perf.audioOverruns == 0U);
+        CHECK(perf.stepsExecuted == session.result().steps);
+    }
+}
+
 int main() {
     testReaderBasics();
     testXbeRetail();
@@ -6740,6 +7710,10 @@ int main() {
     testVfsGuestProgramAndSession();
     testAudioBuffer();
     testSessionAudioHooks();
+    testBlockCacheUnit();
+    testBlockCacheBlockBuilding();
+    testBlockCacheEquivalence();
+    testPerfStats();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

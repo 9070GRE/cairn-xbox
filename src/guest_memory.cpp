@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "cairn/block_cache.hpp"
 #include "cairn/nv2a.hpp"
 
 namespace cairn {
@@ -41,7 +42,18 @@ bool GuestMemory::write(std::uint32_t address, std::span<const std::byte> source
         return false;
     }
     std::copy(source.begin(), source.end(), ram_.begin() + address);
+    if (blockCache_ != nullptr) {
+        // Phase-9 SMC safety: any store that overlaps a cached decoded block
+        // drops that block before the next guest step can reuse it.
+        blockCache_->invalidateRange(address, static_cast<std::uint32_t>(source.size()));
+    }
     return true;
+}
+
+void GuestMemory::invalidateCodeCacheAll() noexcept {
+    if (blockCache_ != nullptr) {
+        blockCache_->invalidateAll();
+    }
 }
 
 }  // namespace cairn

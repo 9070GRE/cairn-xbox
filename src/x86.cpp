@@ -1,5 +1,9 @@
 #include "cairn/x86.hpp"
 
+#include <algorithm>
+
+#include "cairn/loader.hpp"
+
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -148,93 +152,98 @@ void X86Interpreter::fail(ExitReason reason, const std::string& message) {
     error_ = message;
 }
 
-bool X86Interpreter::fetch8(std::uint8_t& out) {
+void X86Interpreter::attachBlockCache(BasicBlockCache* cache) noexcept {
+    blockCache_ = cache;
+    cursorSlot_ = kNoSlot;
+}
+
+void X86Interpreter::setBlockCacheEnabled(bool enabled) noexcept {
+    blockCacheEnabled_ = enabled;
+    cursorSlot_ = kNoSlot;
+    if (blockCache_ != nullptr) {
+        blockCache_->setEnabled(enabled);
+    }
+}
+
+bool X86Interpreter::fetchByteAt(std::uint32_t& pos, std::uint8_t& out) {
     std::byte byte{};
-    if (!memory_.read(state_.eip, std::span<std::byte>(&byte, 1))) {
-        fail(ExitReason::MemoryFault, "instruction fetch out of bounds at 0x" + hex32(state_.eip));
+    if (!memory_.read(pos, std::span<std::byte>(&byte, 1))) {
+        fail(ExitReason::MemoryFault, "instruction fetch out of bounds at 0x" + hex32(pos));
         return false;
     }
     out = std::to_integer<std::uint8_t>(byte);
-    state_.eip += 1U;
+    pos += 1U;
     return true;
 }
 
-bool X86Interpreter::fetch16(std::uint16_t& out) {
-    std::uint8_t low = 0;
-    std::uint8_t high = 0;
-    if (!fetch8(low) || !fetch8(high)) {
-        return false;
+bool X86Interpreter::fetchImmAt(std::uint32_t& pos, int width, std::uint32_t& out) {
+    std::uint32_t value = 0;
+    for (int i = 0; i < width; ++i) {
+        std::uint8_t byte = 0;
+        if (!fetchByteAt(pos, byte)) {
+            return false;
+        }
+        value |= static_cast<std::uint32_t>(byte) << (8 * i);
     }
-    out = static_cast<std::uint16_t>(static_cast<std::uint16_t>(low) |
-                                     static_cast<std::uint16_t>(static_cast<std::uint16_t>(high) << 8));
+    out = value;
     return true;
 }
 
-bool X86Interpreter::fetch32(std::uint32_t& out) {
-    std::uint16_t low = 0;
-    std::uint16_t high = 0;
-    if (!fetch16(low) || !fetch16(high)) {
-        return false;
-    }
-    out = static_cast<std::uint32_t>(low) | (static_cast<std::uint32_t>(high) << 16);
-    return true;
-}
-
-bool X86Interpreter::decodeModRm(ModRm& out) {
+// Decodes the ModR/M (and optional SIB / displacement) bytes into the compact
+// DecodedInsn form. The effective address is NOT computed here (registers
+// change at execution time): the static parts (sib byte and final
+// displacement) are stored and makeModRm() combines them with the current
+// register values.
+bool X86Interpreter::decodeModRmFields(std::uint32_t& pos, DecodedInsn& out) {
     std::uint8_t modrm = 0;
-    if (!fetch8(modrm)) {
+    if (!fetchByteAt(pos, modrm)) {
         return false;
     }
+    out.modrm = modrm;
+    out.flags |= insn_flags::HasModRm;
     const std::uint8_t mod = static_cast<std::uint8_t>(modrm >> 6);
-    out.reg = static_cast<std::uint8_t>((modrm >> 3) & 7U);
-    out.rm = static_cast<std::uint8_t>(modrm & 7U);
+    const std::uint8_t rm = static_cast<std::uint8_t>(modrm & 7U);
     if (mod == 3U) {
-        out.isMemory = false;
-        out.address = 0;
+        out.flags |= insn_flags::RegOperand;
         return true;
     }
-    out.isMemory = true;
-    std::uint32_t address = 0;
-    if (out.rm == 4U) {
+    std::int32_t disp = 0;
+    if (rm == 4U) {
         // SIB byte: scale, index, base.
         std::uint8_t sib = 0;
-        if (!fetch8(sib)) {
+        if (!fetchByteAt(pos, sib)) {
             return false;
         }
-        const std::uint8_t scale = static_cast<std::uint8_t>((sib >> 6) & 3U);
-        const std::uint8_t index = static_cast<std::uint8_t>((sib >> 3) & 7U);
+        out.sib = sib;
         const std::uint8_t base = static_cast<std::uint8_t>(sib & 7U);
         if (base == 5U && mod == 0U) {
-            if (!fetch32(address)) {
+            std::uint32_t absolute = 0;
+            if (!fetchImmAt(pos, 4, absolute)) {
                 return false;
             }
-        } else {
-            address = state_.reg(base);
+            disp = static_cast<std::int32_t>(absolute);
         }
-        if (index != 4U) {
-            address += state_.reg(index) << scale;
-        }
-    } else if (out.rm == 5U && mod == 0U) {
-        if (!fetch32(address)) {
+    } else if (rm == 5U && mod == 0U) {
+        std::uint32_t absolute = 0;
+        if (!fetchImmAt(pos, 4, absolute)) {
             return false;
         }
-    } else {
-        address = state_.reg(out.rm);
+        disp = static_cast<std::int32_t>(absolute);
     }
     if (mod == 1U) {
         std::uint8_t disp8 = 0;
-        if (!fetch8(disp8)) {
+        if (!fetchByteAt(pos, disp8)) {
             return false;
         }
-        address += static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(disp8)));
+        disp = static_cast<std::int32_t>(static_cast<std::int8_t>(disp8));
     } else if (mod == 2U) {
         std::uint32_t disp32 = 0;
-        if (!fetch32(disp32)) {
+        if (!fetchImmAt(pos, 4, disp32)) {
             return false;
         }
-        address += disp32;
+        disp = static_cast<std::int32_t>(disp32);
     }
-    out.address = address;
+    out.disp = disp;
     return true;
 }
 
@@ -582,296 +591,358 @@ bool X86Interpreter::evalCondition(std::uint8_t condition) const {
     }
 }
 
-void X86Interpreter::executeAluOpcode(std::uint8_t opcode, bool opsize16) {
-    const AluOp op = static_cast<AluOp>((opcode >> 3) & 7U);
-    const std::uint8_t form = static_cast<std::uint8_t>(opcode & 7U);
-    if (form <= 3U) {
-        ModRm m{};
-        if (!decodeModRm(m)) {
-            return;
-        }
-        const int width = (form == 0U || form == 2U) ? kWidthByte
-                                                       : (opsize16 ? kWidthWord : kWidthDword);
-        std::uint32_t a = 0;
-        std::uint32_t b = 0;
-        if (form == 0U || form == 1U) {
-            if (!readRm(m, width, a)) {
-                return;
-            }
-            b = readRegField(m, width);
-        } else {
-            a = readRegField(m, width);
-            if (!readRm(m, width, b)) {
-                return;
-            }
-        }
-        const std::uint32_t result = applyAlu(op, a, b, width);
-        if (op != AluOp::Cmp) {
-            if (form == 0U || form == 1U) {
-                writeRm(m, width, result);
-            } else {
-                writeRegField(m, width, result);
-            }
-        }
-        return;
-    }
-    const int width = form == 4U ? kWidthByte : (opsize16 ? kWidthWord : kWidthDword);
-    const std::uint32_t a = (width == kWidthByte)
-                                ? (state_.eax & 0xFFU)
-                                : (width == kWidthWord ? (state_.eax & 0xFFFFU) : state_.eax);
-    std::uint32_t b = 0;
-    if (width == kWidthByte) {
-        std::uint8_t immediate = 0;
-        if (!fetch8(immediate)) {
-            return;
-        }
-        b = immediate;
-    } else if (width == kWidthWord) {
-        std::uint16_t immediate = 0;
-        if (!fetch16(immediate)) {
-            return;
-        }
-        b = immediate;
-    } else {
-        if (!fetch32(b)) {
-            return;
-        }
-    }
-    const std::uint32_t result = applyAlu(op, a, b, width);
-    if (op == AluOp::Cmp) {
-        return;
-    }
-    if (width == kWidthByte) {
-        state_.setReg8(0, static_cast<std::uint8_t>(result));
-    } else if (width == kWidthWord) {
-        state_.setReg16(0, static_cast<std::uint16_t>(result));
-    } else {
-        state_.eax = result;
-    }
-}
+// Phase-9 decoder. Parses prefixes, opcode, ModR/M, SIB and immediates into a
+// 16-byte DecodedInsn without touching CpuState::eip. Every failure path uses
+// the exact same ExitReason and message as the historical inline decoder.
+bool X86Interpreter::decodeInstruction(std::uint32_t startEip, DecodedInsn& out) {
+    out = DecodedInsn{};
+    std::uint32_t pos = startEip;
+    bool opsize16 = false;
+    bool rep = false;
+    int prefixCount = 0;
+    std::uint8_t opcode = 0;
 
-ExitReason X86Interpreter::executeTwoByteOpcode(bool opsize16) {
-    std::uint8_t second = 0;
-    if (!fetch8(second)) {
-        return ExitReason::None;
-    }
-    if (second >= 0x80U && second <= 0x8FU) {  // Jcc rel16/rel32
-        std::int32_t relative = 0;
-        if (opsize16) {
-            std::uint16_t rel16 = 0;
-            if (!fetch16(rel16)) {
-                return ExitReason::None;
-            }
-            relative = static_cast<std::int16_t>(rel16);
+    while (true) {
+        if (!fetchByteAt(pos, opcode)) {
+            return false;
+        }
+        if (opcode == 0x66U) {
+            opsize16 = true;
+        } else if (opcode == 0xF3U || opcode == 0xF2U) {
+            rep = true;
+        } else if (opcode == 0xF0U || opcode == 0x26U || opcode == 0x2EU || opcode == 0x36U ||
+                   opcode == 0x3EU || opcode == 0x64U || opcode == 0x65U) {
+            // Lock and segment-override prefixes are accepted and ignored.
+        } else if (opcode == 0x67U) {
+            fail(ExitReason::UnimplementedOpcode,
+                 "address-size prefix 0x67 is not supported at 0x" + hex32(startEip));
+            return false;
         } else {
-            std::uint32_t rel32 = 0;
-            if (!fetch32(rel32)) {
-                return ExitReason::None;
-            }
-            relative = static_cast<std::int32_t>(rel32);
+            break;
         }
-        if (evalCondition(static_cast<std::uint8_t>(second & 0x0FU))) {
-            state_.eip += static_cast<std::uint32_t>(relative);
+        ++prefixCount;
+        if (prefixCount > 8) {
+            fail(ExitReason::InvalidInstruction,
+                 "instruction has too many prefixes at 0x" + hex32(startEip));
+            return false;
         }
-        return ExitReason::None;
     }
-    switch (second) {
-        case 0x1F: {  // multi-byte NOP r/m
-            ModRm m{};
-            decodeModRm(m);
-            return ExitReason::None;
+
+    out.opcode = opcode;
+    out.flags = static_cast<std::uint8_t>((opsize16 ? insn_flags::Opsize16 : 0U) |
+                                          (rep ? insn_flags::Rep : 0U));
+    const int opWidth = opsize16 ? kWidthWord : kWidthDword;
+
+    auto readImm = [&](int width) -> bool {
+        std::uint32_t value = 0;
+        if (!fetchImmAt(pos, width, value)) {
+            return false;
         }
-        case 0xB6:
-        case 0xB7:
-        case 0xBE:
-        case 0xBF: {  // MOVZX / MOVSX
-            ModRm m{};
-            if (!decodeModRm(m)) {
-                return ExitReason::None;
-            }
-            const bool sourceWord = (second == 0xB7U || second == 0xBFU);
-            const bool signExtend = (second == 0xBEU || second == 0xBFU);
-            const int sourceWidth = sourceWord ? kWidthWord : kWidthByte;
-            std::uint32_t value = 0;
-            if (!readRm(m, sourceWidth, value)) {
-                return ExitReason::None;
-            }
-            if (signExtend) {
-                value = static_cast<std::uint32_t>(signExtendValue(value, sourceWidth));
-            }
-            writeRegField(m, opsize16 ? kWidthWord : kWidthDword, value);
-            return ExitReason::None;
+        out.imm = value;
+        return true;
+    };
+    // Reads a signed relative/imm8 immediate and stores its sign-extended
+    // 32-bit bit pattern in out.imm.
+    auto readSigned = [&](int width) -> bool {
+        std::uint32_t raw = 0;
+        if (!fetchImmAt(pos, width, raw)) {
+            return false;
         }
-        case 0xAF: {  // IMUL r, r/m
-            ModRm m{};
-            if (!decodeModRm(m)) {
-                return ExitReason::None;
+        if (width == 1) {
+            out.imm = static_cast<std::uint32_t>(
+                static_cast<std::int32_t>(static_cast<std::int8_t>(raw & 0xFFU)));
+        } else if (width == 2) {
+            out.imm = static_cast<std::uint32_t>(
+                static_cast<std::int32_t>(static_cast<std::int16_t>(raw & 0xFFFFU)));
+        } else {
+            out.imm = raw;
+        }
+        return true;
+    };
+    auto markModRm = [&]() -> bool {
+        return decodeModRmFields(pos, out);
+    };
+    auto finishDecode = [&]() -> bool {
+        const std::uint32_t length = pos - startEip;
+        out.length = static_cast<std::uint8_t>(length > 255U ? 255U : length);
+        return true;
+    };
+
+    if (opcode == 0x0FU) {
+        std::uint8_t second = 0;
+        if (!fetchByteAt(pos, second)) {
+            return false;
+        }
+        out.opcode2 = second;
+        out.flags |= insn_flags::TwoByte;
+        if (second >= 0x80U && second <= 0x8FU) {  // Jcc rel16/rel32
+            if (!readSigned(opsize16 ? 2 : 4)) {
+                return false;
             }
-            const int width = opsize16 ? kWidthWord : kWidthDword;
-            std::uint32_t source = 0;
-            if (!readRm(m, width, source)) {
-                return ExitReason::None;
+            out.flags |= insn_flags::Terminator;
+            return finishDecode();
+        }
+        switch (second) {
+            case 0x1F:  // multi-byte NOP r/m
+            case 0xB6:
+            case 0xB7:
+            case 0xBE:
+            case 0xBF:  // MOVZX / MOVSX
+            case 0xAF:  // IMUL r, r/m
+                if (!markModRm()) {
+                    return false;
+                }
+                break;
+            default:
+                fail(ExitReason::UnimplementedOpcode,
+                     "unimplemented opcode 0x0F 0x" + hex8(second));
+                return false;
+        }
+        return finishDecode();
+    }
+
+    if (opcode >= 0x70U && opcode <= 0x7FU) {  // Jcc rel8
+        if (!readSigned(1)) {
+            return false;
+        }
+        out.flags |= insn_flags::Terminator;
+        return finishDecode();
+    }
+
+    if (opcode >= 0x40U && opcode <= 0x4FU) {  // INC/DEC r16/r32
+        return finishDecode();
+    }
+
+    if (opcode >= 0x50U && opcode <= 0x5FU) {  // PUSH/POP r16/r32
+        return finishDecode();
+    }
+
+    if (opcode <= 0x3DU && (opcode & 7U) <= 5U) {  // ALU group encodings
+        const std::uint8_t form = static_cast<std::uint8_t>(opcode & 7U);
+        if (form <= 3U) {
+            if (!markModRm()) {
+                return false;
             }
-            const std::int32_t a = signExtendValue(readRegField(m, width), width);
-            const std::int32_t b = signExtendValue(source, width);
-            const std::int64_t product = static_cast<std::int64_t>(a) * static_cast<std::int64_t>(b);
-            const std::uint32_t result = static_cast<std::uint32_t>(product) & maskForWidth(width);
-            const bool overflow = product != static_cast<std::int64_t>(signExtendValue(result, width));
-            state_.setFlag(cpu_flags::CF, overflow);
-            state_.setFlag(cpu_flags::OF, overflow);
-            writeRegField(m, width, result);
-            return ExitReason::None;
+        } else if (!readImm(form == 4U ? kWidthByte : opWidth)) {
+            return false;
+        }
+        return finishDecode();
+    }
+
+    if (opcode >= 0xB0U && opcode <= 0xB7U) {  // MOV r8, imm8
+        if (!readImm(kWidthByte)) {
+            return false;
+        }
+        return finishDecode();
+    }
+
+    if (opcode >= 0xB8U && opcode <= 0xBFU) {  // MOV r16/r32, imm
+        if (!readImm(opWidth)) {
+            return false;
+        }
+        return finishDecode();
+    }
+
+    switch (opcode) {
+        case 0x90:  // NOP
+        case 0xF8:  // CLC
+        case 0xF9:  // STC
+        case 0xF5:  // CMC
+        case 0xFC:  // CLD
+        case 0xFD:  // STD
+        case 0x98:  // CBW / CWDE
+        case 0x99:  // CWD / CDQ
+        case 0x60:  // PUSHAD
+        case 0x61:  // POPAD
+        case 0xC9:  // LEAVE
+            return finishDecode();
+        case 0xF4:  // HLT
+        case 0xCC:  // INT3
+            out.flags |= insn_flags::Terminator;
+            return finishDecode();
+        case 0xC3:  // RET
+            out.flags |= insn_flags::Terminator;
+            return finishDecode();
+        case 0xC2:  // RET imm16
+            if (!readImm(kWidthWord)) {
+                return false;
+            }
+            out.flags |= insn_flags::Terminator;
+            return finishDecode();
+        case 0xE8:  // CALL rel32
+        case 0xE9:  // JMP rel32
+            if (!readImm(kWidthDword)) {
+                return false;
+            }
+            out.flags |= insn_flags::Terminator;
+            return finishDecode();
+        case 0xEB:  // JMP rel8
+            if (!readSigned(1)) {
+                return false;
+            }
+            out.flags |= insn_flags::Terminator;
+            return finishDecode();
+        case 0x68:  // PUSH imm16/imm32
+            if (!readImm(opWidth)) {
+                return false;
+            }
+            return finishDecode();
+        case 0x6A:  // PUSH imm8 (sign extended at execution)
+            if (!readImm(kWidthByte)) {
+                return false;
+            }
+            return finishDecode();
+        case 0x69:  // IMUL r, r/m, imm
+            if (!markModRm() || !readImm(opWidth)) {
+                return false;
+            }
+            return finishDecode();
+        case 0x6B:  // IMUL r, r/m, imm8 (sign extended)
+            if (!markModRm() || !readSigned(1)) {
+                return false;
+            }
+            return finishDecode();
+        case 0x80:
+        case 0x81:
+        case 0x83:  // Group 1: ALU r/m, imm
+            if (!markModRm()) {
+                return false;
+            }
+            if (opcode == 0x80U) {
+                if (!readImm(kWidthByte)) {
+                    return false;
+                }
+            } else if (opcode == 0x81U) {
+                if (!readImm(opWidth)) {
+                    return false;
+                }
+            } else if (!readSigned(1)) {
+                return false;
+            }
+            return finishDecode();
+        case 0x84:
+        case 0x85:  // TEST r/m, r
+            if (!markModRm()) {
+                return false;
+            }
+            return finishDecode();
+        case 0xA8:
+        case 0xA9:  // TEST AL/eAX, imm
+            if (!readImm(opcode == 0xA8U ? kWidthByte : opWidth)) {
+                return false;
+            }
+            return finishDecode();
+        case 0x88:
+        case 0x89:
+        case 0x8A:
+        case 0x8B:  // MOV r/m, r and MOV r, r/m
+        case 0x8D:  // LEA
+        case 0x8F:  // POP r/m16/r32
+            if (!markModRm()) {
+                return false;
+            }
+            return finishDecode();
+        case 0xA4:
+        case 0xA5:
+        case 0xAA:
+        case 0xAB:  // MOVS/STOS: always end a block
+            out.flags |= insn_flags::Terminator;
+            return finishDecode();
+        case 0xC0:
+        case 0xC1:  // Shift group with imm8
+            if (!markModRm() || !readImm(kWidthByte)) {
+                return false;
+            }
+            return finishDecode();
+        case 0xD0:
+        case 0xD1:
+        case 0xD2:
+        case 0xD3:  // Shift group by 1 / CL
+            if (!markModRm()) {
+                return false;
+            }
+            return finishDecode();
+        case 0xC6:
+        case 0xC7: {  // MOV r/m, imm
+            if (!markModRm()) {
+                return false;
+            }
+            const std::uint8_t reg = static_cast<std::uint8_t>((out.modrm >> 3) & 7U);
+            if (reg != 0U) {
+                fail(ExitReason::InvalidInstruction,
+                     "unsupported opcode 0x" + hex8(opcode) + " /" + std::to_string(reg) +
+                         " at 0x" + hex32(startEip));
+                return false;
+            }
+            if (!readImm(opcode == 0xC6U ? kWidthByte : opWidth)) {
+                return false;
+            }
+            return finishDecode();
+        }
+        case 0xF6:
+        case 0xF7: {  // Group 3: only /0 (TEST) carries an immediate
+            if (!markModRm()) {
+                return false;
+            }
+            const std::uint8_t reg = static_cast<std::uint8_t>((out.modrm >> 3) & 7U);
+            if (reg == 0U && !readImm(opcode == 0xF6U ? kWidthByte : opWidth)) {
+                return false;
+            }
+            return finishDecode();
+        }
+        case 0xFE:  // INC/DEC r/m8
+        case 0xFF: {  // Group 5: INC/DEC/CALL/JMP/PUSH r/m
+            if (!markModRm()) {
+                return false;
+            }
+            const std::uint8_t reg = static_cast<std::uint8_t>((out.modrm >> 3) & 7U);
+            if (opcode == 0xFFU && (reg == 2U || reg == 4U)) {
+                out.flags |= insn_flags::Terminator;  // CALL r/m32 / JMP r/m32
+            }
+            return finishDecode();
         }
         default:
             fail(ExitReason::UnimplementedOpcode,
-                 "unimplemented opcode 0x0F 0x" + hex8(second));
-            return ExitReason::None;
+                 "unimplemented opcode 0x" + hex8(opcode) + " at 0x" + hex32(startEip));
+            return false;
     }
 }
 
-void X86Interpreter::executeGroup3(std::uint8_t opcode, bool opsize16) {
+// Builds the ModRm operand for a pre-decoded instruction, computing the
+// effective address from the current register values. Mirrors the historical
+// decodeModRm() addressing rules exactly: SIB base=5 mod=0 and r/m=5 mod=0 are
+// absolute displacements; disp8 is sign-extended at decode time.
+X86Interpreter::ModRm X86Interpreter::makeModRm(const DecodedInsn& insn) const noexcept {
     ModRm m{};
-    if (!decodeModRm(m)) {
-        return;
+    if ((insn.flags & insn_flags::HasModRm) == 0) {
+        return m;
     }
-    const int width = (opcode == 0xF6U) ? kWidthByte : (opsize16 ? kWidthWord : kWidthDword);
-    std::uint32_t value = 0;
-    if (!readRm(m, width, value)) {
-        return;
+    m.reg = static_cast<std::uint8_t>((insn.modrm >> 3) & 7U);
+    m.rm = static_cast<std::uint8_t>(insn.modrm & 7U);
+    if ((insn.flags & insn_flags::RegOperand) != 0) {
+        m.isMemory = false;
+        m.address = 0;
+        return m;
     }
-    switch (m.reg) {
-        case 0: {  // TEST r/m, imm
-            std::uint32_t immediate = 0;
-            if (width == kWidthByte) {
-                std::uint8_t v = 0;
-                if (!fetch8(v)) {
-                    return;
-                }
-                immediate = v;
-            } else if (width == kWidthWord) {
-                std::uint16_t v = 0;
-                if (!fetch16(v)) {
-                    return;
-                }
-                immediate = v;
-            } else if (!fetch32(immediate)) {
-                return;
-            }
-            setLogicalFlags(value & immediate, width);
-            return;
+    m.isMemory = true;
+    const std::uint8_t mod = static_cast<std::uint8_t>(insn.modrm >> 6);
+    const std::uint8_t rm = static_cast<std::uint8_t>(insn.modrm & 7U);
+    std::uint32_t address = static_cast<std::uint32_t>(insn.disp);
+    if (rm == 4U) {
+        const std::uint8_t scale = static_cast<std::uint8_t>((insn.sib >> 6) & 3U);
+        const std::uint8_t index = static_cast<std::uint8_t>((insn.sib >> 3) & 7U);
+        const std::uint8_t base = static_cast<std::uint8_t>(insn.sib & 7U);
+        if (!(base == 5U && mod == 0U)) {
+            address += state_.reg(base);
         }
-        case 2: {  // NOT
-            writeRm(m, width, (~value) & maskForWidth(width));
-            return;
+        if (index != 4U) {
+            address += state_.reg(index) << scale;
         }
-        case 3: {  // NEG
-            const std::uint32_t result = applyAlu(AluOp::Sub, 0, value, width);
-            writeRm(m, width, result);
-            return;
-        }
-        case 4: {  // MUL (unsigned)
-            if (width == kWidthByte) {
-                const std::uint16_t product =
-                    static_cast<std::uint16_t>(static_cast<std::uint8_t>(state_.eax & 0xFFU)) *
-                    static_cast<std::uint16_t>(value & 0xFFU);
-                state_.eax = (state_.eax & 0xFFFF0000U) | static_cast<std::uint32_t>(product);
-                const bool overflow = (product >> 8) != 0;
-                state_.setFlag(cpu_flags::CF, overflow);
-                state_.setFlag(cpu_flags::OF, overflow);
-            } else if (width == kWidthWord) {
-                const std::uint32_t product =
-                    static_cast<std::uint32_t>(state_.eax & 0xFFFFU) *
-                    static_cast<std::uint32_t>(value & 0xFFFFU);
-                state_.eax = (state_.eax & 0xFFFF0000U) | (product & 0xFFFFU);
-                state_.edx = (state_.edx & 0xFFFF0000U) | ((product >> 16) & 0xFFFFU);
-                const bool overflow = (product >> 16) != 0;
-                state_.setFlag(cpu_flags::CF, overflow);
-                state_.setFlag(cpu_flags::OF, overflow);
-            } else {
-                const std::uint64_t product =
-                    static_cast<std::uint64_t>(state_.eax) * static_cast<std::uint64_t>(value);
-                state_.eax = static_cast<std::uint32_t>(product);
-                state_.edx = static_cast<std::uint32_t>(product >> 32);
-                const bool overflow = state_.edx != 0;
-                state_.setFlag(cpu_flags::CF, overflow);
-                state_.setFlag(cpu_flags::OF, overflow);
-            }
-            return;
-        }
-        case 5: {  // IMUL r/m (one operand)
-            if (width == kWidthByte) {
-                const std::int16_t product =
-                    static_cast<std::int16_t>(static_cast<std::int8_t>(state_.eax & 0xFFU)) *
-                    static_cast<std::int16_t>(static_cast<std::int8_t>(value & 0xFFU));
-                state_.eax = (state_.eax & 0xFFFF0000U) |
-                             static_cast<std::uint32_t>(static_cast<std::uint16_t>(product));
-                const bool overflow = static_cast<std::int32_t>(product) !=
-                                      signExtendValue(static_cast<std::uint32_t>(product) & 0xFFU, kWidthByte);
-                state_.setFlag(cpu_flags::CF, overflow);
-                state_.setFlag(cpu_flags::OF, overflow);
-            } else if (width == kWidthWord) {
-                const std::int32_t product =
-                    static_cast<std::int32_t>(static_cast<std::int16_t>(state_.eax & 0xFFFFU)) *
-                    static_cast<std::int32_t>(static_cast<std::int16_t>(value & 0xFFFFU));
-                state_.eax = (state_.eax & 0xFFFF0000U) |
-                             static_cast<std::uint32_t>(static_cast<std::uint16_t>(product & 0xFFFF));
-                state_.edx = (state_.edx & 0xFFFF0000U) |
-                             static_cast<std::uint32_t>(
-                                 static_cast<std::uint16_t>((static_cast<std::uint32_t>(product) >> 16) & 0xFFFFU));
-                const bool overflow = product !=
-                                      signExtendValue(static_cast<std::uint32_t>(product) & 0xFFFFU, kWidthWord);
-                state_.setFlag(cpu_flags::CF, overflow);
-                state_.setFlag(cpu_flags::OF, overflow);
-            } else {
-                const std::int64_t product =
-                    static_cast<std::int64_t>(static_cast<std::int32_t>(state_.eax)) *
-                    static_cast<std::int64_t>(static_cast<std::int32_t>(value));
-                state_.eax = static_cast<std::uint32_t>(product);
-                state_.edx = static_cast<std::uint32_t>(static_cast<std::uint64_t>(product) >> 32);
-                const bool overflow = product != static_cast<std::int64_t>(static_cast<std::int32_t>(product));
-                state_.setFlag(cpu_flags::CF, overflow);
-                state_.setFlag(cpu_flags::OF, overflow);
-            }
-            return;
-        }
-        default:
-            fail(ExitReason::UnimplementedOpcode,
-                 "unimplemented opcode 0x" + hex8(opcode) + " /" + std::to_string(m.reg));
-            return;
+    } else if (!(rm == 5U && mod == 0U)) {
+        address += state_.reg(rm);
     }
-}
-
-void X86Interpreter::executeShiftGroup(std::uint8_t opcode, bool opsize16) {
-    ModRm m{};
-    if (!decodeModRm(m)) {
-        return;
-    }
-    const int width = (opcode == 0xC0U || opcode == 0xD0U || opcode == 0xD2U)
-                          ? kWidthByte
-                          : (opsize16 ? kWidthWord : kWidthDword);
-    std::uint32_t count = 0;
-    if (opcode == 0xC0U || opcode == 0xC1U) {
-        std::uint8_t immediate = 0;
-        if (!fetch8(immediate)) {
-            return;
-        }
-        count = immediate;
-    } else if (opcode == 0xD0U || opcode == 0xD1U) {
-        count = 1;
-    } else {
-        count = state_.ecx & 0xFFU;
-    }
-    if (m.reg != 4U && m.reg != 5U && m.reg != 7U) {
-        fail(ExitReason::UnimplementedOpcode,
-             "unimplemented shift opcode 0x" + hex8(opcode) + " /" + std::to_string(m.reg));
-        return;
-    }
-    std::uint32_t value = 0;
-    if (!readRm(m, width, value)) {
-        return;
-    }
-    const std::uint32_t result = shiftValue(m.reg, value, count, width);
-    writeRm(m, width, result);
+    m.address = address;
+    return m;
 }
 
 void X86Interpreter::executeStringOp(std::uint8_t opcode, bool opsize16, bool rep) {
@@ -916,42 +987,18 @@ void X86Interpreter::executeStringOp(std::uint8_t opcode, bool opsize16, bool re
     }
 }
 
-ExitReason X86Interpreter::step(std::string& error) {
-    failed_ = false;
-    failReason_ = ExitReason::None;
-    error_.clear();
+ExitReason X86Interpreter::executeDecoded(const DecodedInsn& insn,
+                                          std::uint32_t startEip,
+                                          std::string& error) {
+    const bool opsize16 = (insn.flags & insn_flags::Opsize16) != 0;
+    const bool rep = (insn.flags & insn_flags::Rep) != 0;
+    const std::uint8_t opcode = insn.opcode;
+    const int opWidth = opsize16 ? kWidthWord : kWidthDword;
 
-    const std::uint32_t startEip = state_.eip;
-    bool opsize16 = false;
-    bool rep = false;
-    int prefixCount = 0;
-    std::uint8_t opcode = 0;
-
-    while (true) {
-        if (!fetch8(opcode)) {
-            break;
-        }
-        if (opcode == 0x66U) {
-            opsize16 = true;
-        } else if (opcode == 0xF3U || opcode == 0xF2U) {
-            rep = true;
-        } else if (opcode == 0xF0U || opcode == 0x26U || opcode == 0x2EU || opcode == 0x36U ||
-                   opcode == 0x3EU || opcode == 0x64U || opcode == 0x65U) {
-            // Lock and segment-override prefixes are accepted and ignored.
-        } else if (opcode == 0x67U) {
-            fail(ExitReason::UnimplementedOpcode,
-                 "address-size prefix 0x67 is not supported at 0x" + hex32(startEip));
-            break;
-        } else {
-            break;
-        }
-        ++prefixCount;
-        if (prefixCount > 8) {
-            fail(ExitReason::InvalidInstruction,
-                 "instruction has too many prefixes at 0x" + hex32(startEip));
-            break;
-        }
-    }
+    // Like the historical fetch-based step(), EIP already points at the next
+    // instruction while the current one executes; finish() restores it to
+    // startEip on a fault.
+    state_.eip = startEip + insn.length;
 
     auto finish = [this, startEip, &error]() -> ExitReason {
         if (failed_) {
@@ -962,27 +1009,61 @@ ExitReason X86Interpreter::step(std::string& error) {
         return ExitReason::None;
     };
 
-    if (failed_) {
-        return finish();
-    }
-
-    const int opWidth = opsize16 ? kWidthWord : kWidthDword;
-
-    if (opcode == 0x0FU) {
-        const ExitReason reason = executeTwoByteOpcode(opsize16);
-        if (failed_) {
+    if ((insn.flags & insn_flags::TwoByte) != 0) {  // 0x0F opcode2
+        const std::uint8_t second = insn.opcode2;
+        if (second >= 0x80U && second <= 0x8FU) {  // Jcc rel16/rel32
+            if (evalCondition(static_cast<std::uint8_t>(second & 0x0FU))) {
+                state_.eip += insn.imm;
+            }
             return finish();
         }
-        return reason;
+        switch (second) {
+            case 0x1F:  // multi-byte NOP r/m
+                return finish();
+            case 0xB6:
+            case 0xB7:
+            case 0xBE:
+            case 0xBF: {  // MOVZX / MOVSX
+                const ModRm m = makeModRm(insn);
+                const bool sourceWord = (second == 0xB7U || second == 0xBFU);
+                const bool signExtend = (second == 0xBEU || second == 0xBFU);
+                const int sourceWidth = sourceWord ? kWidthWord : kWidthByte;
+                std::uint32_t value = 0;
+                if (!readRm(m, sourceWidth, value)) {
+                    return finish();
+                }
+                if (signExtend) {
+                    value = static_cast<std::uint32_t>(signExtendValue(value, sourceWidth));
+                }
+                writeRegField(m, opsize16 ? kWidthWord : kWidthDword, value);
+                return finish();
+            }
+            case 0xAF: {  // IMUL r, r/m
+                const ModRm m = makeModRm(insn);
+                const int width = opWidth;
+                std::uint32_t source = 0;
+                if (!readRm(m, width, source)) {
+                    return finish();
+                }
+                const std::int32_t a = signExtendValue(readRegField(m, width), width);
+                const std::int32_t b = signExtendValue(source, width);
+                const std::int64_t product = static_cast<std::int64_t>(a) * static_cast<std::int64_t>(b);
+                const std::uint32_t result = static_cast<std::uint32_t>(product) & maskForWidth(width);
+                const bool overflow = product != static_cast<std::int64_t>(signExtendValue(result, width));
+                state_.setFlag(cpu_flags::CF, overflow);
+                state_.setFlag(cpu_flags::OF, overflow);
+                writeRegField(m, width, result);
+                return finish();
+            }
+            default:
+                fail(ExitReason::UnimplementedOpcode, "unimplemented opcode 0x0F 0x" + hex8(second));
+                return finish();
+        }
     }
 
     if (opcode >= 0x70U && opcode <= 0x7FU) {  // Jcc rel8
-        std::uint8_t rel8 = 0;
-        if (!fetch8(rel8)) {
-            return finish();
-        }
         if (evalCondition(static_cast<std::uint8_t>(opcode & 0x0FU))) {
-            state_.eip += static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(rel8)));
+            state_.eip += insn.imm;
         }
         return finish();
     }
@@ -1021,33 +1102,64 @@ ExitReason X86Interpreter::step(std::string& error) {
     }
 
     if (opcode <= 0x3DU && (opcode & 7U) <= 5U) {  // ALU group encodings
-        executeAluOpcode(opcode, opsize16);
+        const AluOp op = static_cast<AluOp>((opcode >> 3) & 7U);
+        const std::uint8_t form = static_cast<std::uint8_t>(opcode & 7U);
+        if (form <= 3U) {
+            const ModRm m = makeModRm(insn);
+            const int width = (form == 0U || form == 2U) ? kWidthByte : opWidth;
+            std::uint32_t a = 0;
+            std::uint32_t b = 0;
+            if (form == 0U || form == 1U) {
+                if (!readRm(m, width, a)) {
+                    return finish();
+                }
+                b = readRegField(m, width);
+            } else {
+                a = readRegField(m, width);
+                if (!readRm(m, width, b)) {
+                    return finish();
+                }
+            }
+            const std::uint32_t result = applyAlu(op, a, b, width);
+            if (op != AluOp::Cmp) {
+                if (form == 0U || form == 1U) {
+                    writeRm(m, width, result);
+                } else {
+                    writeRegField(m, width, result);
+                }
+            }
+            return finish();
+        }
+        const int width = form == 4U ? kWidthByte : opWidth;
+        const std::uint32_t a = (width == kWidthByte)
+                                    ? (state_.eax & 0xFFU)
+                                    : (width == kWidthWord ? (state_.eax & 0xFFFFU) : state_.eax);
+        const std::uint32_t b = insn.imm;
+        const std::uint32_t result = applyAlu(op, a, b, width);
+        if (op == AluOp::Cmp) {
+            return finish();
+        }
+        if (width == kWidthByte) {
+            state_.setReg8(0, static_cast<std::uint8_t>(result));
+        } else if (width == kWidthWord) {
+            state_.setReg16(0, static_cast<std::uint16_t>(result));
+        } else {
+            state_.eax = result;
+        }
         return finish();
     }
 
     if (opcode >= 0xB0U && opcode <= 0xB7U) {  // MOV r8, imm8
-        std::uint8_t immediate = 0;
-        if (!fetch8(immediate)) {
-            return finish();
-        }
-        state_.setReg8(static_cast<std::uint32_t>(opcode - 0xB0U), immediate);
+        state_.setReg8(static_cast<std::uint32_t>(opcode - 0xB0U), static_cast<std::uint8_t>(insn.imm));
         return finish();
     }
 
     if (opcode >= 0xB8U && opcode <= 0xBFU) {  // MOV r16/r32, imm
         const std::uint32_t index = static_cast<std::uint32_t>(opcode - 0xB8U);
         if (opsize16) {
-            std::uint16_t immediate = 0;
-            if (!fetch16(immediate)) {
-                return finish();
-            }
-            state_.setReg16(index, immediate);
+            state_.setReg16(index, static_cast<std::uint16_t>(insn.imm));
         } else {
-            std::uint32_t immediate = 0;
-            if (!fetch32(immediate)) {
-                return finish();
-            }
-            state_.reg(index) = immediate;
+            state_.reg(index) = insn.imm;
         }
         return finish();
     }
@@ -1143,98 +1255,50 @@ ExitReason X86Interpreter::step(std::string& error) {
             return finish();
         }
         case 0xC2: {  // RET imm16
-            std::uint16_t extra = 0;
-            if (!fetch16(extra)) {
-                return finish();
-            }
+            const std::uint32_t extra = insn.imm & 0xFFFFU;
             std::uint32_t address = 0;
             if (popValue(kWidthDword, address)) {
                 state_.eip = address;
-                state_.esp += static_cast<std::uint32_t>(extra);
+                state_.esp += extra;
             }
             return finish();
         }
         case 0xE8: {  // CALL rel32
-            std::uint32_t relative = 0;
-            if (!fetch32(relative)) {
-                return finish();
-            }
+            const std::uint32_t relative = insn.imm;
             const std::uint32_t next = state_.eip;
             if (pushValue(kWidthDword, next)) {
                 state_.eip = next + relative;
             }
             return finish();
         }
-        case 0xE9: {  // JMP rel32
-            std::uint32_t relative = 0;
-            if (!fetch32(relative)) {
-                return finish();
-            }
-            state_.eip += relative;
+        case 0xE9:  // JMP rel32
+            state_.eip += insn.imm;
             return finish();
-        }
-        case 0xEB: {  // JMP rel8
-            std::uint8_t rel8 = 0;
-            if (!fetch8(rel8)) {
-                return finish();
-            }
-            state_.eip += static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(rel8)));
+        case 0xEB:  // JMP rel8
+            state_.eip += insn.imm;
             return finish();
-        }
         case 0x68: {  // PUSH imm16/imm32
-            std::uint32_t value = 0;
-            if (opWidth == kWidthWord) {
-                std::uint16_t v16 = 0;
-                if (!fetch16(v16)) {
-                    return finish();
-                }
-                value = v16;
-            } else if (!fetch32(value)) {
-                return finish();
-            }
+            const std::uint32_t value = (opWidth == kWidthWord) ? (insn.imm & 0xFFFFU) : insn.imm;
             pushValue(opWidth, value);
             return finish();
         }
         case 0x6A: {  // PUSH imm8 (sign extended to operand size)
-            std::uint8_t imm8 = 0;
-            if (!fetch8(imm8)) {
-                return finish();
-            }
             const std::uint32_t value =
-                static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(imm8))) &
+                static_cast<std::uint32_t>(static_cast<std::int32_t>(
+                    static_cast<std::int8_t>(insn.imm & 0xFFU))) &
                 maskForWidth(opWidth);
             pushValue(opWidth, value);
             return finish();
         }
         case 0x69:
         case 0x6B: {  // IMUL r, r/m, imm
-            ModRm m{};
-            if (!decodeModRm(m)) {
-                return finish();
-            }
+            const ModRm m = makeModRm(insn);
             const int width = opWidth;
             std::uint32_t source = 0;
             if (!readRm(m, width, source)) {
                 return finish();
             }
-            std::uint32_t immediate = 0;
-            if (opcode == 0x69U) {
-                if (width == kWidthWord) {
-                    std::uint16_t v16 = 0;
-                    if (!fetch16(v16)) {
-                        return finish();
-                    }
-                    immediate = v16;
-                } else if (!fetch32(immediate)) {
-                    return finish();
-                }
-            } else {
-                std::uint8_t imm8 = 0;
-                if (!fetch8(imm8)) {
-                    return finish();
-                }
-                immediate = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(imm8)));
-            }
+            const std::uint32_t immediate = insn.imm;
             const std::int32_t a = signExtendValue(source, width);
             const std::int32_t b = signExtendValue(immediate, width);
             const std::int64_t product = static_cast<std::int64_t>(a) * static_cast<std::int64_t>(b);
@@ -1248,36 +1312,10 @@ ExitReason X86Interpreter::step(std::string& error) {
         case 0x80:
         case 0x81:
         case 0x83: {  // Group 1: ALU r/m, imm
-            ModRm m{};
-            if (!decodeModRm(m)) {
-                return finish();
-            }
+            const ModRm m = makeModRm(insn);
             const AluOp alu = static_cast<AluOp>(m.reg);
             const int width = (opcode == 0x80U) ? kWidthByte : opWidth;
-            std::uint32_t immediate = 0;
-            if (opcode == 0x80U) {
-                std::uint8_t v = 0;
-                if (!fetch8(v)) {
-                    return finish();
-                }
-                immediate = v;
-            } else if (opcode == 0x81U) {
-                if (width == kWidthWord) {
-                    std::uint16_t v16 = 0;
-                    if (!fetch16(v16)) {
-                        return finish();
-                    }
-                    immediate = v16;
-                } else if (!fetch32(immediate)) {
-                    return finish();
-                }
-            } else {
-                std::uint8_t v = 0;
-                if (!fetch8(v)) {
-                    return finish();
-                }
-                immediate = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(v)));
-            }
+            const std::uint32_t immediate = insn.imm;
             std::uint32_t a = 0;
             if (!readRm(m, width, a)) {
                 return finish();
@@ -1290,10 +1328,7 @@ ExitReason X86Interpreter::step(std::string& error) {
         }
         case 0x84:
         case 0x85: {  // TEST r/m, r
-            ModRm m{};
-            if (!decodeModRm(m)) {
-                return finish();
-            }
+            const ModRm m = makeModRm(insn);
             const int width = (opcode == 0x84U) ? kWidthByte : opWidth;
             std::uint32_t a = 0;
             if (!readRm(m, width, a)) {
@@ -1306,36 +1341,17 @@ ExitReason X86Interpreter::step(std::string& error) {
         case 0xA8:
         case 0xA9: {  // TEST AL/eAX, imm
             const int width = (opcode == 0xA8U) ? kWidthByte : opWidth;
-            std::uint32_t immediate = 0;
-            if (width == kWidthByte) {
-                std::uint8_t v = 0;
-                if (!fetch8(v)) {
-                    return finish();
-                }
-                immediate = v;
-            } else if (width == kWidthWord) {
-                std::uint16_t v16 = 0;
-                if (!fetch16(v16)) {
-                    return finish();
-                }
-                immediate = v16;
-            } else if (!fetch32(immediate)) {
-                return finish();
-            }
             const std::uint32_t a =
                 (width == kWidthByte) ? (state_.eax & 0xFFU)
                                       : (width == kWidthWord ? (state_.eax & 0xFFFFU) : state_.eax);
-            setLogicalFlags(a & immediate, width);
+            setLogicalFlags(a & insn.imm, width);
             return finish();
         }
         case 0x88:
         case 0x89:
         case 0x8A:
         case 0x8B: {  // MOV r/m, r and MOV r, r/m
-            ModRm m{};
-            if (!decodeModRm(m)) {
-                return finish();
-            }
+            const ModRm m = makeModRm(insn);
             const int width = (opcode == 0x88U || opcode == 0x8AU) ? kWidthByte : opWidth;
             if (opcode == 0x88U || opcode == 0x89U) {
                 const std::uint32_t value = readRegField(m, width);
@@ -1350,10 +1366,7 @@ ExitReason X86Interpreter::step(std::string& error) {
             return finish();
         }
         case 0x8D: {  // LEA
-            ModRm m{};
-            if (!decodeModRm(m)) {
-                return finish();
-            }
+            const ModRm m = makeModRm(insn);
             if (!m.isMemory) {
                 fail(ExitReason::InvalidInstruction, "LEA with a register operand at 0x" + hex32(startEip));
                 return finish();
@@ -1362,10 +1375,7 @@ ExitReason X86Interpreter::step(std::string& error) {
             return finish();
         }
         case 0x8F: {  // POP r/m16/r32
-            ModRm m{};
-            if (!decodeModRm(m)) {
-                return finish();
-            }
+            const ModRm m = makeModRm(insn);
             if (m.reg != 0U) {
                 fail(ExitReason::InvalidInstruction,
                      "unsupported opcode 0x8F /" + std::to_string(m.reg) + " at 0x" + hex32(startEip));
@@ -1390,15 +1400,34 @@ ExitReason X86Interpreter::step(std::string& error) {
         case 0xD1:
         case 0xD2:
         case 0xD3: {  // Shift group
-            executeShiftGroup(opcode, opsize16);
+            const ModRm m = makeModRm(insn);
+            const int width = (opcode == 0xC0U || opcode == 0xD0U || opcode == 0xD2U)
+                                  ? kWidthByte
+                                  : opWidth;
+            std::uint32_t count = 0;
+            if (opcode == 0xC0U || opcode == 0xC1U) {
+                count = insn.imm & 0xFFU;
+            } else if (opcode == 0xD0U || opcode == 0xD1U) {
+                count = 1;
+            } else {
+                count = state_.ecx & 0xFFU;
+            }
+            if (m.reg != 4U && m.reg != 5U && m.reg != 7U) {
+                fail(ExitReason::UnimplementedOpcode,
+                     "unimplemented shift opcode 0x" + hex8(opcode) + " /" + std::to_string(m.reg));
+                return finish();
+            }
+            std::uint32_t value = 0;
+            if (!readRm(m, width, value)) {
+                return finish();
+            }
+            const std::uint32_t result = shiftValue(m.reg, value, count, width);
+            writeRm(m, width, result);
             return finish();
         }
         case 0xC6:
         case 0xC7: {  // MOV r/m, imm
-            ModRm m{};
-            if (!decodeModRm(m)) {
-                return finish();
-            }
+            const ModRm m = makeModRm(insn);
             if (m.reg != 0U) {
                 fail(ExitReason::InvalidInstruction,
                      "unsupported opcode 0x" + hex8(opcode) + " /" + std::to_string(m.reg) +
@@ -1406,35 +1435,102 @@ ExitReason X86Interpreter::step(std::string& error) {
                 return finish();
             }
             const int width = (opcode == 0xC6U) ? kWidthByte : opWidth;
-            std::uint32_t immediate = 0;
-            if (width == kWidthByte) {
-                std::uint8_t v = 0;
-                if (!fetch8(v)) {
-                    return finish();
-                }
-                immediate = v;
-            } else if (width == kWidthWord) {
-                std::uint16_t v16 = 0;
-                if (!fetch16(v16)) {
-                    return finish();
-                }
-                immediate = v16;
-            } else if (!fetch32(immediate)) {
-                return finish();
-            }
-            writeRm(m, width, immediate);
+            writeRm(m, width, insn.imm);
             return finish();
         }
         case 0xF6:
         case 0xF7: {  // Group 3
-            executeGroup3(opcode, opsize16);
-            return finish();
-        }
-        case 0xFE: {  // INC/DEC r/m8
-            ModRm m{};
-            if (!decodeModRm(m)) {
+            const ModRm m = makeModRm(insn);
+            const int width = (opcode == 0xF6U) ? kWidthByte : opWidth;
+            std::uint32_t value = 0;
+            if (!readRm(m, width, value)) {
                 return finish();
             }
+            switch (m.reg) {
+                case 0:  // TEST r/m, imm
+                    setLogicalFlags(value & insn.imm, width);
+                    return finish();
+                case 2:  // NOT
+                    writeRm(m, width, (~value) & maskForWidth(width));
+                    return finish();
+                case 3: {  // NEG
+                    const std::uint32_t result = applyAlu(AluOp::Sub, 0, value, width);
+                    writeRm(m, width, result);
+                    return finish();
+                }
+                case 4: {  // MUL (unsigned)
+                    if (width == kWidthByte) {
+                        const std::uint16_t product =
+                            static_cast<std::uint16_t>(static_cast<std::uint8_t>(state_.eax & 0xFFU)) *
+                            static_cast<std::uint16_t>(value & 0xFFU);
+                        state_.eax = (state_.eax & 0xFFFF0000U) | static_cast<std::uint32_t>(product);
+                        const bool overflow = (product >> 8) != 0;
+                        state_.setFlag(cpu_flags::CF, overflow);
+                        state_.setFlag(cpu_flags::OF, overflow);
+                    } else if (width == kWidthWord) {
+                        const std::uint32_t product =
+                            static_cast<std::uint32_t>(state_.eax & 0xFFFFU) *
+                            static_cast<std::uint32_t>(value & 0xFFFFU);
+                        state_.eax = (state_.eax & 0xFFFF0000U) | (product & 0xFFFFU);
+                        state_.edx = (state_.edx & 0xFFFF0000U) | ((product >> 16) & 0xFFFFU);
+                        const bool overflow = (product >> 16) != 0;
+                        state_.setFlag(cpu_flags::CF, overflow);
+                        state_.setFlag(cpu_flags::OF, overflow);
+                    } else {
+                        const std::uint64_t product =
+                            static_cast<std::uint64_t>(state_.eax) * static_cast<std::uint64_t>(value);
+                        state_.eax = static_cast<std::uint32_t>(product);
+                        state_.edx = static_cast<std::uint32_t>(product >> 32);
+                        const bool overflow = state_.edx != 0;
+                        state_.setFlag(cpu_flags::CF, overflow);
+                        state_.setFlag(cpu_flags::OF, overflow);
+                    }
+                    return finish();
+                }
+                case 5: {  // IMUL r/m (one operand)
+                    if (width == kWidthByte) {
+                        const std::int16_t product =
+                            static_cast<std::int16_t>(static_cast<std::int8_t>(state_.eax & 0xFFU)) *
+                            static_cast<std::int16_t>(static_cast<std::int8_t>(value & 0xFFU));
+                        state_.eax = (state_.eax & 0xFFFF0000U) |
+                                     static_cast<std::uint32_t>(static_cast<std::uint16_t>(product));
+                        const bool overflow = static_cast<std::int32_t>(product) !=
+                                              signExtendValue(static_cast<std::uint32_t>(product) & 0xFFU, kWidthByte);
+                        state_.setFlag(cpu_flags::CF, overflow);
+                        state_.setFlag(cpu_flags::OF, overflow);
+                    } else if (width == kWidthWord) {
+                        const std::int32_t product =
+                            static_cast<std::int32_t>(static_cast<std::int16_t>(state_.eax & 0xFFFFU)) *
+                            static_cast<std::int32_t>(static_cast<std::int16_t>(value & 0xFFFFU));
+                        state_.eax = (state_.eax & 0xFFFF0000U) |
+                                     static_cast<std::uint32_t>(static_cast<std::uint16_t>(product & 0xFFFF));
+                        state_.edx = (state_.edx & 0xFFFF0000U) |
+                                     static_cast<std::uint32_t>(
+                                         static_cast<std::uint16_t>((static_cast<std::uint32_t>(product) >> 16) & 0xFFFFU));
+                        const bool overflow = product !=
+                                              signExtendValue(static_cast<std::uint32_t>(product) & 0xFFFFU, kWidthWord);
+                        state_.setFlag(cpu_flags::CF, overflow);
+                        state_.setFlag(cpu_flags::OF, overflow);
+                    } else {
+                        const std::int64_t product =
+                            static_cast<std::int64_t>(static_cast<std::int32_t>(state_.eax)) *
+                            static_cast<std::int64_t>(static_cast<std::int32_t>(value));
+                        state_.eax = static_cast<std::uint32_t>(product);
+                        state_.edx = static_cast<std::uint32_t>(static_cast<std::uint64_t>(product) >> 32);
+                        const bool overflow = product != static_cast<std::int64_t>(static_cast<std::int32_t>(product));
+                        state_.setFlag(cpu_flags::CF, overflow);
+                        state_.setFlag(cpu_flags::OF, overflow);
+                    }
+                    return finish();
+                }
+                default:
+                    fail(ExitReason::UnimplementedOpcode,
+                         "unimplemented opcode 0x" + hex8(opcode) + " /" + std::to_string(m.reg));
+                    return finish();
+            }
+        }
+        case 0xFE: {  // INC/DEC r/m8
+            const ModRm m = makeModRm(insn);
             if (m.reg != 0U && m.reg != 1U) {
                 fail(ExitReason::InvalidInstruction,
                      "unsupported opcode 0xFE /" + std::to_string(m.reg) + " at 0x" + hex32(startEip));
@@ -1452,10 +1548,7 @@ ExitReason X86Interpreter::step(std::string& error) {
             return finish();
         }
         case 0xFF: {  // Group 5: INC/DEC/CALL/JMP/PUSH r/m
-            ModRm m{};
-            if (!decodeModRm(m)) {
-                return finish();
-            }
+            const ModRm m = makeModRm(insn);
             switch (m.reg) {
                 case 0:
                 case 1: {  // INC/DEC r/m
@@ -1508,6 +1601,127 @@ ExitReason X86Interpreter::step(std::string& error) {
                  "unimplemented opcode 0x" + hex8(opcode) + " at 0x" + hex32(startEip));
             return finish();
     }
+}
+
+ExitReason X86Interpreter::executeAndUpdateCursor(const DecodedInsn& insn,
+                                                  std::uint32_t startEip,
+                                                  std::string& error) {
+    const ExitReason reason = executeDecoded(insn, startEip, error);
+    if (reason != ExitReason::None || failed_) {
+        // Stop reading from the cached block after any fault/stop; the next
+        // step() performs a fresh lookup at the new EIP.
+        cursorSlot_ = kNoSlot;
+    }
+    return reason;
+}
+
+ExitReason X86Interpreter::stepUncached(std::string& error) {
+    const std::uint32_t startEip = state_.eip;
+    DecodedInsn insn{};
+    if (!decodeInstruction(startEip, insn)) {
+        // Decoding never modified CpuState::eip, so it still points at the
+        // faulting instruction exactly like the historical finish() did.
+        error = error_;
+        return failReason_;
+    }
+    if (blockCache_ != nullptr) {
+        blockCache_->recordMiss();
+    }
+    return executeDecoded(insn, startEip, error);
+}
+
+ExitReason X86Interpreter::step(std::string& error) {
+    failed_ = false;
+    failReason_ = ExitReason::None;
+    error_.clear();
+
+    if (blockCache_ == nullptr || !blockCacheEnabled_ || !blockCache_->enabled()) {
+        cursorSlot_ = kNoSlot;
+        return stepUncached(error);
+    }
+
+    const std::uint32_t startEip = state_.eip;
+
+    // 1) Continue inside the block that served the previous step (the common
+    //    case: sequential instructions of a straight-line block or loop body).
+    if (cursorSlot_ != kNoSlot) {
+        BasicBlockCache::Slot& s = blockCache_->slot(cursorSlot_);
+        if (s.header.valid && s.header.epoch == cursorEpoch_ &&
+            state_.eip == cursorNextEip_ && cursorIndex_ < s.header.count) {
+            const DecodedInsn insn = s.insns[cursorIndex_];
+            const std::uint8_t nextIndex = static_cast<std::uint8_t>(cursorIndex_ + 1U);
+            cursorNextEip_ = startEip + insn.length;
+            cursorIndex_ = nextIndex;
+            if ((insn.flags & insn_flags::Terminator) != 0 || nextIndex >= s.header.count) {
+                cursorSlot_ = kNoSlot;
+            }
+            blockCache_->recordHit();
+            return executeAndUpdateCursor(insn, startEip, error);
+        }
+        cursorSlot_ = kNoSlot;
+    }
+
+    // 2) Look up a block that starts exactly at EIP.
+    const std::uint32_t slotIndex = BasicBlockCache::slotIndexFor(startEip);
+    BasicBlockCache::Slot& s = blockCache_->slot(slotIndex);
+    if (s.header.valid && s.header.startEip == startEip) {
+        const DecodedInsn insn = s.insns[0];
+        cursorEpoch_ = s.header.epoch;
+        cursorNextEip_ = startEip + insn.length;
+        cursorIndex_ = 1;
+        cursorSlot_ = ((insn.flags & insn_flags::Terminator) != 0 || s.header.count <= 1U)
+                          ? kNoSlot
+                          : slotIndex;
+        blockCache_->recordHit();
+        return executeAndUpdateCursor(insn, startEip, error);
+    }
+
+    // 3) Miss: pre-decode a new basic block starting at EIP and cache it.
+    //    Decoding stops before anything that cannot be decoded (so faulty
+    //    instructions are always reported by the uncached path), before any
+    //    control-flow terminator, and before the kernel trampoline region.
+    std::uint16_t count = 0;
+    std::uint32_t addr = startEip;
+    std::uint32_t endEip = startEip;
+    DecodedInsn* built = s.insns;
+    while (count < BasicBlockCache::kMaxBlockInstructions) {
+        if (addr >= kTrampolineBase) {
+            break;
+        }
+        if (!decodeInstruction(addr, built[count])) {
+            break;
+        }
+        endEip = addr + built[count].length;
+        ++count;
+        if ((built[count - 1U].flags & insn_flags::Terminator) != 0) {
+            break;
+        }
+        addr = endEip;
+    }
+    if (count == 0) {
+        // The instruction at EIP itself failed to decode: failed_/error_ hold
+        // the decoder's report, and CpuState::eip is still the faulting EIP.
+        if (blockCache_ != nullptr) {
+            blockCache_->recordMiss();
+        }
+        error = error_;
+        return failReason_;
+    }
+    if (failed_) {
+        // A later instruction in the block could not be decoded: discard the
+        // speculative error and keep the valid prefix of the block.
+        failed_ = false;
+        failReason_ = ExitReason::None;
+        error_.clear();
+    }
+    blockCache_->commitBlock(slotIndex, startEip, endEip, count);
+    blockCache_->recordMiss();
+    const DecodedInsn insn = s.insns[0];
+    cursorEpoch_ = s.header.epoch;
+    cursorNextEip_ = startEip + insn.length;
+    cursorIndex_ = 1;
+    cursorSlot_ = ((insn.flags & insn_flags::Terminator) != 0 || count <= 1U) ? kNoSlot : slotIndex;
+    return executeAndUpdateCursor(insn, startEip, error);
 }
 
 }  // namespace cairn

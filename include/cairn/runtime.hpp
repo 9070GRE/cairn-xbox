@@ -6,10 +6,12 @@
 #include <string>
 #include <vector>
 
+#include "cairn/block_cache.hpp"
 #include "cairn/kernel_hle.hpp"
 #include "cairn/loader.hpp"
 #include "cairn/nv2a.hpp"
 #include "cairn/nv2a_pgraph.hpp"
+#include "cairn/perf.hpp"
 #include "cairn/reader.hpp"
 #include "cairn/x86.hpp"
 
@@ -140,6 +142,17 @@ public:
     // software rasteriser) attached to the session's Nv2a2D MMIO device.
     [[nodiscard]] Nv2aPgraph& pgraph();
     [[nodiscard]] const Nv2aPgraph& pgraph() const;
+
+    // Phase-9 x86 basic-block decode cache: on/off toggle (persisted by the
+    // quick-menu setting and used by the OFF-vs-ON benchmark), the cache
+    // itself (hit/miss/invalidation counters) and a lightweight perf snapshot
+    // (steps/s, cache hit rate, last render time, audio underruns).
+    // The switch can be flipped while the session is running.
+    void setBlockCacheEnabled(bool enabled);
+    [[nodiscard]] bool blockCacheEnabled() const;
+    [[nodiscard]] BasicBlockCache& blockCache();
+    [[nodiscard]] const BasicBlockCache& blockCache() const;
+    [[nodiscard]] PerfStats perfStats() const;
 
     // Advances up to maxSteps guest steps (kernel trampolines count as one
     // step, exactly like runFromReader). Returns true while still running.

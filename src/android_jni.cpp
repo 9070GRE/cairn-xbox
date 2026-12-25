@@ -1,5 +1,6 @@
 #include <jni.h>
 
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -146,6 +147,46 @@ cairn::VideoSettings g_videoSettings;
 // thread, render thread and Android audio thread can all touch it safely.
 cairn::AudioBuffer g_audioBuffer;
 
+// Phase-9 performance snapshot + x86 block cache preference. The stepping
+// thread publishes the latest PerfStats into these atomics after every
+// nativeStepSession() batch so the render thread's HUD poll can read them via
+// nativeGetPerfStats() without blocking on the session lock (lock-free, no
+// Java allocations). g_blockCacheEnabled is the quick-menu x86 block cache
+// switch (persisted by PlayerActivity in SharedPreferences) and is applied to
+// every session when it starts.
+std::atomic<jlong> g_perfStepsPerSec{0};
+std::atomic<jlong> g_perfCacheHits{0};
+std::atomic<jlong> g_perfCacheMisses{0};
+std::atomic<jlong> g_perfHitRatePermille{0};
+std::atomic<jlong> g_perfInvalidations{0};
+std::atomic<jlong> g_perfAudioUnderruns{0};
+std::atomic<bool> g_blockCacheEnabled{true};
+
+void clearPerfSnapshot() {
+    g_perfStepsPerSec.store(0);
+    g_perfCacheHits.store(0);
+    g_perfCacheMisses.store(0);
+    g_perfHitRatePermille.store(0);
+    g_perfInvalidations.store(0);
+    g_perfAudioUnderruns.store(0);
+}
+
+// Must be called with g_sessionMutex held (g_session->perfStats() takes the
+// session's own step mutex last, matching the nativeStepSession lock order).
+void publishPerfStatsLocked() {
+    if (!g_session) {
+        clearPerfSnapshot();
+        return;
+    }
+    const cairn::PerfStats stats = g_session->perfStats();
+    g_perfStepsPerSec.store(static_cast<jlong>(stats.stepsPerSecond));
+    g_perfCacheHits.store(static_cast<jlong>(stats.cacheHits));
+    g_perfCacheMisses.store(static_cast<jlong>(stats.cacheMisses));
+    g_perfHitRatePermille.store(static_cast<jlong>(stats.hitRatePermille()));
+    g_perfInvalidations.store(static_cast<jlong>(stats.cacheInvalidations));
+    g_perfAudioUnderruns.store(static_cast<jlong>(stats.audioUnderruns));
+}
+
 void appendNewSessionLogsLocked() {
     if (!g_session) {
         return;
@@ -177,7 +218,7 @@ Java_org_cairn_xbox_NativeBridge_nativeStatus(JNIEnv* env, jclass /* clazz */) {
     try {
         const std::string status =
             "Cairn native core " CAIRN_VERSION
-            " loaded; phase 8 audio output pipeline (48 kHz stereo AudioBuffer, CairnAudioSubmit/CairnAudioTone HLE hooks), phase 7 NV2A PGRAPH pushbuffer decoder, NV097 3D state, software 3D rasteriser, live session, D:/T:/U: VFS, XID input, guest framebuffer, and video settings ready.";
+            " loaded; phase 9 x86 basic-block decode cache (BasicBlockCache, SMC-safe page invalidation, hit/miss/invalidation stats), PerfStats profiler, device-RAM auto profile, phase 8 audio output pipeline (48 kHz stereo AudioBuffer, CairnAudioSubmit/CairnAudioTone HLE hooks), phase 7 NV2A PGRAPH pushbuffer decoder, NV097 3D state, software 3D rasteriser, live session, D:/T:/U: VFS, XID input, guest framebuffer, and video settings ready.";
         return env->NewStringUTF(status.c_str());
     } catch (...) {
         return env->NewStringUTF("Cairn native core " CAIRN_VERSION " loaded");
@@ -445,6 +486,9 @@ Java_org_cairn_xbox_NativeBridge_nativeStartSessionFd(JNIEnv* env,
         // Phase 8: fresh audio ring for every session (mute/volume prefs kept).
         g_audioBuffer.reset();
         session->attachAudio(&g_audioBuffer);
+        // Phase 9: apply the persisted x86 block cache preference (default ON).
+        session->setBlockCacheEnabled(g_blockCacheEnabled.load());
+        clearPerfSnapshot();
         std::string error;
         if (!session->startOwned(std::move(reader), name, &error)) {
             g_sessionLogText = "[SESSION] load_error: " +
@@ -469,6 +513,7 @@ Java_org_cairn_xbox_NativeBridge_nativeStartSessionFd(JNIEnv* env,
         g_runProgress.eip.store(session->progress().eip.load());
         g_runProgress.eax.store(0);
         g_session = std::move(session);
+        clearPerfSnapshot();
         return JNI_TRUE;
     } catch (const std::exception& ex) {
         g_runProgress.running.store(false);
@@ -517,6 +562,7 @@ Java_org_cairn_xbox_NativeBridge_nativeStepSession(JNIEnv* env,
                 const cairn::RunResult& r = g_session->result();
                 kernelCalls = r.kernelCalls;
                 storeSessionProgressLocked(running);
+                publishPerfStatsLocked();
                 if (wasRunning && !running) {
                     std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
                     g_lastExitReason = r.exitReason;
@@ -595,6 +641,7 @@ Java_org_cairn_xbox_NativeBridge_nativeStopSession(JNIEnv* /* env */,
         const bool wasRunning = g_session->isRunning();
         g_session->stop();
         appendNewSessionLogsLocked();
+        publishPerfStatsLocked();
         const cairn::RunResult& r = g_session->result();
         g_runProgress.running.store(false);
         g_runProgress.steps.store(r.steps);
@@ -776,6 +823,52 @@ Java_org_cairn_xbox_NativeBridge_nativeResetAudio(JNIEnv* /* env */,
                                                   jclass /* clazz */) {
     try {
         g_audioBuffer.reset();
+    } catch (...) {
+    }
+}
+
+// --- Phase 9: performance profile + x86 basic-block decode cache -----------
+
+// Copies {stepsPerSec, cacheHits, cacheMisses, hitRatePermille, invalidations,
+// audioUnderruns} into a caller-reused preallocated long[6]. Lock-free and
+// allocation-free: it only reads the atomics published by the stepping thread
+// (no session lock), so the 30 fps render loop can poll it for the HUD.
+extern "C" JNIEXPORT void JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeGetPerfStats(JNIEnv* env,
+                                                    jclass /* clazz */,
+                                                    jlongArray out) {
+    try {
+        if (out == nullptr || env->GetArrayLength(out) < 6) {
+            return;
+        }
+        jlong values[6] = {
+            g_perfStepsPerSec.load(),
+            g_perfCacheHits.load(),
+            g_perfCacheMisses.load(),
+            g_perfHitRatePermille.load(),
+            g_perfInvalidations.load(),
+            g_perfAudioUnderruns.load(),
+        };
+        env->SetLongArrayRegion(out, 0, 6, values);
+    } catch (...) {
+    }
+}
+
+// Turns the x86 basic-block decode cache ON/OFF for the running session (and
+// remembers the choice for the next nativeStartSessionFd). Fully reversible:
+// with OFF every instruction is decoded on the fly and results are identical.
+extern "C" JNIEXPORT void JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeSetBlockCacheEnabled(JNIEnv* /* env */,
+                                                            jclass /* clazz */,
+                                                            jboolean enabled) {
+    try {
+        const bool on = enabled != JNI_FALSE;
+        g_blockCacheEnabled.store(on);
+        std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+        if (g_session) {
+            g_session->setBlockCacheEnabled(on);
+            publishPerfStatsLocked();
+        }
     } catch (...) {
     }
 }

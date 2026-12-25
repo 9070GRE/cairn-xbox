@@ -11,6 +11,7 @@ add_library(cairn_core STATIC
     src/inspect.cpp
     src/loader.cpp
     src/x86.cpp
+    src/block_cache.cpp
     src/kernel_hle.cpp
     src/runtime.cpp
     src/audio.cpp

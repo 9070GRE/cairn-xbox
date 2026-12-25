@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 
+#include "cairn/block_cache.hpp"
 #include "cairn/guest_memory.hpp"
 
 namespace cairn {
@@ -71,6 +72,14 @@ struct CpuLimits {
 // Minimal correctness-first 32-bit x86 interpreter. Each call to step()
 // executes exactly one instruction and leaves CpuState::eip at the next
 // instruction (or at the faulting instruction on error).
+//
+// Phase 9: when a BasicBlockCache is attached (and enabled), step() serves
+// pre-decoded instructions from cached basic blocks instead of re-fetching
+// and re-decoding bytes on every step. There is a single decoder and a single
+// executor, so cache ON and cache OFF produce bit-identical guest state.
+// Blocks end at control-flow instructions and never cross the kernel
+// trampoline region; guest RAM writes invalidate overlapping blocks through
+// GuestMemory (self-modifying-code safety).
 class X86Interpreter final {
 public:
     X86Interpreter(GuestMemory& memory, CpuState& state, CpuLimits limits = {}) noexcept;
@@ -78,6 +87,13 @@ public:
     // Executes one instruction. Returns ExitReason::None when the instruction
     // completed normally. On error fills error with a readable description.
     [[nodiscard]] ExitReason step(std::string& error);
+
+    // Phase-9 block cache attachment (not owned) and on/off toggle used by the
+    // benchmark comparison and the quick-menu x86 block cache switch.
+    void attachBlockCache(BasicBlockCache* cache) noexcept;
+    void setBlockCacheEnabled(bool enabled) noexcept;
+    [[nodiscard]] bool blockCacheEnabled() const noexcept { return blockCacheEnabled_; }
+    [[nodiscard]] BasicBlockCache* blockCache() const noexcept { return blockCache_; }
 
 private:
     struct ModRm {
@@ -100,10 +116,30 @@ private:
 
     void fail(ExitReason reason, const std::string& message);
 
-    bool fetch8(std::uint8_t& out);
-    bool fetch16(std::uint16_t& out);
-    bool fetch32(std::uint32_t& out);
-    bool decodeModRm(ModRm& out);
+    // Instruction fetch helpers used by the decoder. They work on a local
+    // cursor so a decode failure leaves CpuState::eip untouched.
+    bool fetchByteAt(std::uint32_t& pos, std::uint8_t& out);
+    bool fetchImmAt(std::uint32_t& pos, int width, std::uint32_t& out);
+    bool decodeModRmFields(std::uint32_t& pos, DecodedInsn& out);
+
+    // Phase-9 decoder: decodes the instruction at startEip into a DecodedInsn
+    // (pre-computing ModR/M, SIB, displacement and immediate fields). On an
+    // error it fills failed_/failReason_/error_ exactly like the historical
+    // inline decoder and returns false.
+    bool decodeInstruction(std::uint32_t startEip, DecodedInsn& out);
+
+    // Phase-9 executor: runs a pre-decoded instruction with the same
+    // semantics and error reporting as the historical decode-and-execute step().
+    ExitReason executeDecoded(const DecodedInsn& insn, std::uint32_t startEip, std::string& error);
+
+    // Uncached path (decode + execute one instruction at CpuState::eip).
+    ExitReason stepUncached(std::string& error);
+
+    // Builds the ModRm operand (reg/rm fields + effective address from the
+    // current register values) out of a pre-decoded instruction.
+    [[nodiscard]] ModRm makeModRm(const DecodedInsn& insn) const noexcept;
+
+    ExitReason executeAndUpdateCursor(const DecodedInsn& insn, std::uint32_t startEip, std::string& error);
 
     bool read8(std::uint32_t address, std::uint8_t& out);
     bool read16(std::uint32_t address, std::uint16_t& out);
@@ -130,10 +166,6 @@ private:
     std::uint32_t shiftValue(std::uint8_t subop, std::uint32_t value, std::uint32_t count, int width);
     [[nodiscard]] bool evalCondition(std::uint8_t condition) const;
 
-    void executeAluOpcode(std::uint8_t opcode, bool opsize16);
-    ExitReason executeTwoByteOpcode(bool opsize16);
-    void executeGroup3(std::uint8_t opcode, bool opsize16);
-    void executeShiftGroup(std::uint8_t opcode, bool opsize16);
     void executeStringOp(std::uint8_t opcode, bool opsize16, bool rep);
 
     GuestMemory& memory_;
@@ -143,6 +175,17 @@ private:
     bool failed_ = false;
     ExitReason failReason_ = ExitReason::None;
     std::string error_;
+
+    // Phase-9 basic-block cache state. cursorSlot_ is the slot whose block is
+    // being executed instruction by instruction (kNoSlot when the next step
+    // must look up a block at the current EIP).
+    BasicBlockCache* blockCache_ = nullptr;
+    bool blockCacheEnabled_ = true;
+    static constexpr std::uint32_t kNoSlot = 0xFFFFFFFFU;
+    std::uint32_t cursorSlot_ = kNoSlot;
+    std::uint32_t cursorEpoch_ = 0;
+    std::uint32_t cursorNextEip_ = 0;
+    std::uint8_t cursorIndex_ = 0;
 };
 
 }  // namespace cairn

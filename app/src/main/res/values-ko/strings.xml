@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   게임 파일 추가"</string>
     <string name="supported_types">"XBE 실행 파일   •   XISO 디스크 이미지   •   ISO 디스크 덤프"</string>
     <string name="library_heading">"게임 라이브러리  ·  %1$d"</string>
-    <string name="native_status">"Cairn 네이티브 코어 %1$s 로드됨; 8단계 오디오 출력 파이프라인(48 kHz 스테레오 AudioBuffer, CairnAudioSubmit/CairnAudioTone HLE 훅)·7단계 NV2A PGRAPH 푸시버퍼 디코더·NV097 3D 상태·소프트웨어 3D 래스터라이저·실시간 세션·D:/T:/U: 가상 파일시스템·XID 입력·게스트 프레임버퍼·비디오 설정 준비 완료."</string>
+    <string name="native_status">"Cairn 네이티브 코어 %1$s 로드됨; 9단계 x86 베이직 블록 디코드 캐시(BasicBlockCache, SMC 안전 페이지 무효화, 히트/미스/무효화 통계)·PerfStats 프로파일러·기기 RAM 자동 프로필·8단계 오디오 출력 파이프라인(48 kHz 스테레오 AudioBuffer, CairnAudioSubmit/CairnAudioTone HLE 훅)·7단계 NV2A PGRAPH 푸시버퍼 디코더·NV097 3D 상태·소프트웨어 3D 래스터라이저·실시간 세션·D:/T:/U: 가상 파일시스템·XID 입력·게스트 프레임버퍼·비디오 설정 준비 완료."</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"아직 게임이 없습니다"</string>
@@ -73,7 +73,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: 없음\n"</string>
     <string name="dialog_status_parsed">"파싱됨"</string>
     <string name="dialog_status_failed">"실패"</string>
-    <string name="dialog_phase2_notice">"\n8단계 안내: 실행을 누르면 실시간 RuntimeSession 플레이어가 열리며 가상 터치 컨트롤러, 물리 USB/블루투스 패드 지원, 퀵 메뉴, 비디오/화질 설정(0.5x~1080p, 16:9 와이드, 프레임 스킵·보간, Nearest/Bilinear/Sharpen 필터), 오디오 설정(음소거 ON/OFF, 볼륨 0~100%, 테스트 톤)과 48 kHz 스테레오 16-bit AudioTrack 출력 파이프라인, 7단계 NV2A 3D 경로(PFIFO 푸시버퍼 디코더, CLEAR_SURFACE·깊이 테스트·인라인 정점·2D 텍스처 0 등 기본 NV097 상태, 640×480 소프트웨어 래스터라이저), 6단계 .xiso D:/T:/U: 가상 파일시스템을 사용할 수 있습니다. 현재 오디오는 CAIRNX 자체 링버퍼와 테스트 훅(CairnAudioSubmit 403 / CairnAudioTone 404)만 구현된 상태이며, 실제 Xbox MCPX APU DSP·AC'97 코덱·DirectSound 전체와 NV2A 버텍스 셰이더(VP)·레지스터 컴바이너(RC)·하드웨어 드로우콜·상용 게임 부팅은 아직 미구현입니다."</string>
+    <string name="dialog_phase2_notice">"\n9단계 안내: 실행을 누르면 실시간 RuntimeSession 플레이어가 열리며 가상 터치 컨트롤러, 물리 USB/블루투스 패드 지원, 퀵 메뉴, 비디오/화질 설정(0.5x~1080p, 16:9 와이드, 프레임 스킵·보간, Nearest/Bilinear/Sharpen 필터, x86 블록 캐시 ON/OFF), 오디오 설정(음소거 ON/OFF, 볼륨 0~100%, 테스트 톤)과 48 kHz 스테레오 16-bit AudioTrack 출력 파이프라인, x86 BasicBlock 디코드 캐시와 경량 PerfStats HUD 줄(스텝/초 · 캐시 히트율), 최초 1회 기기 RAM 자동 프로필(4.5 GB 이하 → 0.5x 240p + 프레임 스킵 Auto, 7 GB 이하 → 1x 480p + Auto, 7 GB 초과 → 1.5x 720p + Off), 7단계 NV2A 3D 경로(PFIFO 푸시버퍼 디코더, CLEAR_SURFACE·깊이 테스트·인라인 정점·2D 텍스처 0 등 기본 NV097 상태, 640×480 소프트웨어 래스터라이저), 6단계 .xiso D:/T:/U: 가상 파일시스템과 8단계 오디오 훅을 사용할 수 있습니다. 현재 오디오는 CAIRNX 자체 링버퍼와 테스트 훅(CairnAudioSubmit 403 / CairnAudioTone 404)만 구현된 상태이며, 실제 Xbox MCPX APU DSP·AC'97 코덱·DirectSound 전체와 NV2A 버텍스 셰이더(VP)·레지스터 컴바이너(RC)·하드웨어 드로우콜·ARM64 기계어 동적 리컴파일(JIT) 백엔드·상용 게임 부팅은 아직 미구현입니다."</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"선택한 게임 파일"</string>
@@ -177,4 +177,8 @@
     <string name="audio_volume_label">"볼륨: %1$d%%"</string>
     <string name="audio_test_tone">"▶ 테스트 톤 재생 (440 Hz, 0.5초)"</string>
     <string name="audio_notice">"※ 8단계: CAIRNX 자체 48 kHz 스테레오 16-bit AudioBuffer(AudioTrack MODE_STREAM)와 CairnAudioSubmit/CairnAudioTone 테스트 훅만 구현되었습니다. 실제 Xbox MCPX APU DSP·AC'97 코덱·DirectSound 전체 에뮬레이션은 아직 다음 단계입니다."</string>
+
+    <!-- Phase 9 low-end optimization: x86 block cache, PerfStats HUD, device profile -->
+    <string name="hud_line_perf">"%1$s · 캐시 %2$d%%"</string>
+    <string name="video_blockcache_label">"x86 블록 캐시: %1$s"</string>
 </resources>

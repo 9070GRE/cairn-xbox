@@ -11,6 +11,10 @@ HUD/logo sizing, then checks on 2340x1080 (Galaxy A15, 20:9, 420 dpi) and
     (x 22%..78%, y 12%..82%);
   * every hit area stays inside the screen.
 
+The phase-9 HUD has a 4th perf line (steps/s · cache hit rate); PlayerActivity
+caps its font size by both width (left 21%) and height (top 11.8%) so the HUD
+still clears the central key zone on every screen size checked here.
+
 Exit code 0 means all checks passed.
 """
 
@@ -23,6 +27,9 @@ FACE_HIT_SCALE = 1.44
 HUD_WIDEST_LINE_CHARS = 29
 HUD_MAX_WIDTH_FRACTION = 0.21
 HUD_MARGIN_DP = 4
+HUD_LINE_COUNT = 4          # phase 9: stats / regs / video+input / perf line
+HUD_MAX_HEIGHT_FRACTION = 0.118  # keep the 4-line HUD above the key zone (y 12%)
+HUD_LINE_HEIGHT_EM = 1.20
 LOGO_SIZE_DP = 44
 LOGO_TOP_MARGIN_DP = 4
 KEY_ZONE = (0.22, 0.12, 0.78, 0.82)  # x0, y0, x1, y1 (fractions of screen)
@@ -128,15 +135,17 @@ def build_shapes(width, height, density, font_scale=1.0):
     shapes.append(("START", Rect("START", w * 0.5 + gap * 0.5, menu_top,
                                  w * 0.5 + gap * 0.5 + menu_w, menu_top + menu_h)))
 
-    # --- PlayerActivity HUD (compact 3-line, 10sp capped to 20% width) -----
+    # --- PlayerActivity HUD (compact 4-line, 10sp capped to 21% width and
+    #     to the top 11.8% height band) ---------------------------------------
     ten_sp_px = 10.0 * density * font_scale
     width_capped_px = (w * HUD_MAX_WIDTH_FRACTION - 3 * dp(HUD_MARGIN_DP)) / (HUD_WIDEST_LINE_CHARS * 0.60)
-    text_px = max(1.0, min(ten_sp_px, width_capped_px))
+    height_capped_px = (h * HUD_MAX_HEIGHT_FRACTION - dp(HUD_MARGIN_DP) - 2 * dp(3)) / (HUD_LINE_COUNT * HUD_LINE_HEIGHT_EM)
+    text_px = max(1.0, min(ten_sp_px, width_capped_px, height_capped_px))
     # Monospace glyph advance = 0.6 em; TextView line height ~1.2 em here.
     hud_x0 = dp(HUD_MARGIN_DP)
     hud_y0 = dp(HUD_MARGIN_DP)
     hud_x1 = hud_x0 + HUD_WIDEST_LINE_CHARS * 0.60 * text_px + 2 * dp(HUD_MARGIN_DP)
-    hud_y1 = hud_y0 + 3 * (1.20 * text_px) + 2 * dp(3)
+    hud_y1 = hud_y0 + HUD_LINE_COUNT * (HUD_LINE_HEIGHT_EM * text_px) + 2 * dp(3)
     shapes.append(("HUD", Rect("HUD", hud_x0, hud_y0, hud_x1, hud_y1)))
 
     # --- PlayerActivity CAIRNX quick-menu logo (top centre, green ring) ----
