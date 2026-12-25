@@ -1493,8 +1493,12 @@ void testKernelHleStubs() {
     result = hle.dispatch(kOrdinalMmAllocateContiguousMemoryEx);
     CHECK(result.exit == ExitReason::None);
     const std::uint32_t contigAddr = cpu.eax;
-    CHECK(contigAddr >= 0x20000U);
-    CHECK(contigAddr + 4096U <= 0x30000U);
+    // Phase 14: MmAllocateContiguousMemoryEx returns the Xbox kernel virtual
+    // alias (0x80000000 | physical) that pbkit compares against DMA_GET.
+    CHECK(contigAddr >= 0x80020000U);
+    const std::uint32_t contigPhys = contigAddr - 0x80000000U;
+    CHECK(contigPhys >= 0x20000U);
+    CHECK(contigPhys + 4096U <= 0x30000U);
     CHECK((contigAddr % 0x1000U) == 0U);
     CHECK(cpu.esp == kFrameBase + 24U);
     setArgs({contigAddr});
@@ -10395,6 +10399,410 @@ void testPhase13CompiledCDemo() {
     CHECK(snapshotLogContains(on, "[HLE] HalReturnToFirmware(routine=0)"));
 }
 
+
+// ---------------------------------------------------------------------------
+// Phase 14: real nxdk/pbkit triangle — VP interpreter, NV097 array draws,
+// PFIFO DMA pusher, FIRE_INTERRUPT trap and new kernel ordinals.
+// ---------------------------------------------------------------------------
+
+void testPhase14VertexProgramAndDrawArrays() {
+    // Compiled nxdk triangle vertex shader (8 instructions, 4 dwords each):
+    //   R0 = v0.y*c97 + v0.x*c96 + v0.z*c98 + v0 + c99 ; R1.x = 1/R0.w
+    //   o0.yzw = R0 * R1.xxxx ; o3 = v3 ; o0.w = 1
+    static constexpr std::array<std::array<std::uint32_t, 4>, 8> kProgram = {{
+        {0x00000000U, 0x004C2055U, 0x0836186CU, 0x2F0007F8U},
+        {0x00000000U, 0x008C0000U, 0x0836186CU, 0x1F0007F8U},
+        {0x00000000U, 0x008C40AAU, 0x0836186CU, 0x1F0007F8U},
+        {0x00000000U, 0x006C601BU, 0x0436106CU, 0x3F0007F8U},
+        {0x00000000U, 0x0400001BU, 0x08361300U, 0x101807F8U},
+        {0x00000000U, 0x0040001BU, 0x0400286CU, 0x2070E800U},
+        {0x00000000U, 0x0020061BU, 0x0836106CU, 0x2070F818U},
+        {0x00000000U, 0x0020001BU, 0x0436106CU, 0x20701801U},
+    }};
+    auto fbits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+
+    GuestMemory memory(kGuestRamSize);
+    Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+
+    // Program upload: execution mode PROGRAM, cursor 0, 4 dwords per instruction.
+    pgraph.processMethod(kNv097SetTransformExecutionMode, kNv097TransformExecModeProgram, memory);
+    pgraph.processMethod(kNv097SetTransformProgramCxtWriteEn, 0U, memory);
+    pgraph.processMethod(kNv097SetTransformProgramStart, 0U, memory);
+    pgraph.processMethod(kNv097SetTransformProgramLoad, 0U, memory);
+    for (const auto& insn : kProgram) {
+        for (std::uint32_t w = 0; w < 4U; ++w) {
+            pgraph.processMethod(kNv097SetTransformProgram + w * 4U, insn[w], memory);
+        }
+    }
+    CHECK(pgraph.transformProgramLength() == 8U);
+    CHECK(pgraph.transformExecutionMode() == kNv097TransformExecModeProgram);
+
+    // Viewport matrix at C96..C99 (16 consecutive method words).
+    const float matrix[4][4] = {{320.0F, 0.0F, 0.0F, 0.0F},
+                                {0.0F, -240.0F, 0.0F, 0.0F},
+                                {0.0F, 0.0F, 65536.0F, 0.0F},
+                                {320.0F, 240.0F, 0.0F, 1.0F}};
+    pgraph.processMethod(kNv097SetTransformConstantLoad, 96U, memory);
+    for (std::uint32_t i = 0; i < 4U; ++i) {
+        for (std::uint32_t c = 0; c < 4U; ++c) {
+            pgraph.processMethod(kNv097SetTransformConstant + (i * 4U + c) * 4U,
+                                 fbits(matrix[i][c]), memory);
+        }
+    }
+    CHECK(pgraph.transformConstants()[96][0] == fbits(320.0F));
+    CHECK(pgraph.transformConstants()[97][1] == fbits(-240.0F));
+    CHECK(pgraph.transformConstants()[98][2] == fbits(65536.0F));
+    CHECK(pgraph.transformConstants()[99][0] == fbits(320.0F));
+    CHECK(pgraph.transformConstants()[99][3] == fbits(1.0F));
+
+    // Nine ColoredVertex entries {pos[3], color[3]} packed in 24 bytes.
+    struct ColoredVertex {
+        float pos[3];
+        float color[3];
+    };
+    static constexpr ColoredVertex kVerts[9] = {
+        {{-1.0F, -1.0F, 1.0F}, {0.1F, 0.1F, 0.6F}}, {{-1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F}},
+        {{1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F}},   {{-1.0F, -1.0F, 1.0F}, {0.1F, 0.1F, 0.6F}},
+        {{1.0F, 1.0F, 1.0F}, {0.0F, 0.0F, 0.0F}},   {{1.0F, -1.0F, 1.0F}, {0.1F, 0.1F, 0.6F}},
+        {{-1.0F, -1.0F, 1.0F}, {1.0F, 0.0F, 0.0F}}, {{0.0F, 1.0F, 1.0F}, {0.0F, 1.0F, 0.0F}},
+        {{1.0F, -1.0F, 1.0F}, {0.0F, 0.0F, 1.0F}},
+    };
+    const std::uint32_t kVertexBase = 0x000D7000U;
+    for (std::size_t i = 0; i < 9U; ++i) {
+        std::array<std::uint32_t, 6> words{};
+        for (int k = 0; k < 3; ++k) words[k] = fbits(kVerts[i].pos[k]);
+        for (int k = 0; k < 3; ++k) words[3 + k] = fbits(kVerts[i].color[k]);
+        for (std::size_t k = 0; k < words.size(); ++k) {
+            CHECK(putGuest32(memory, kVertexBase + static_cast<std::uint32_t>(i * 24U + k * 4U),
+                             words[k]));
+        }
+    }
+    // Attribute 0 = position (F, 3, stride 24), attribute 3 = diffuse (F, 3, 24).
+    const std::uint32_t kFormatF3Stride24 = kNv097VertexArrayFormatTypeF |
+                                            (3U << kNv097VertexArrayFormatSizeShift) |
+                                            (24U << kNv097VertexArrayFormatStrideShift);
+    pgraph.processMethod(kNv097SetVertexDataArrayFormat + 0U * 4U, kFormatF3Stride24, memory);
+    pgraph.processMethod(kNv097SetVertexDataArrayOffset + 0U * 4U, kVertexBase, memory);
+    pgraph.processMethod(kNv097SetVertexDataArrayFormat + 3U * 4U, kFormatF3Stride24, memory);
+    pgraph.processMethod(kNv097SetVertexDataArrayOffset + 3U * 4U, kVertexBase + 12U, memory);
+
+    // Direct fetch + VP execution matches the reference nv2a_vsh_cpu output.
+    float in[16][4];
+    float out[13][4];
+    CHECK(pgraph.fetchVertexArray(6U, memory, in));
+    CHECK(in[0][0] == -1.0F && in[0][1] == -1.0F && in[0][2] == 1.0F && in[0][3] == 1.0F);
+    CHECK(in[3][0] == 1.0F && in[3][1] == 0.0F && in[3][2] == 0.0F && in[3][3] == 1.0F);
+    CHECK(pgraph.runTransformProgram(in, out));
+    CHECK(std::fabs(out[0][0] - 0.0F) < 1e-3F);
+    CHECK(std::fabs(out[0][1] - 480.0F) < 1e-2F);
+    CHECK(std::fabs(out[0][2] - 65536.0F) < 1e-1F);
+    CHECK(out[0][3] == 1.0F);
+    CHECK(out[3][0] == 1.0F && out[3][1] == 0.0F && out[3][2] == 0.0F && out[3][3] == 1.0F);
+    CHECK(pgraph.fetchVertexArray(7U, memory, in));
+    CHECK(pgraph.runTransformProgram(in, out));
+    CHECK(std::fabs(out[0][0] - 320.0F) < 1e-2F);
+    CHECK(std::fabs(out[0][1] - 0.0F) < 1e-3F);
+    CHECK(out[3][1] == 1.0F);
+    CHECK(pgraph.fetchVertexArray(2U, memory, in));
+    CHECK(pgraph.runTransformProgram(in, out));
+    CHECK(std::fabs(out[0][0] - 640.0F) < 1e-2F);
+    CHECK(std::fabs(out[0][1] - 0.0F) < 1e-3F);
+
+    // Guest render target via the DMA color context base (base | 3 low flags).
+    pgraph.processMethod(kNv097SetSurfaceFormat, 0x00000128U, memory);
+    pgraph.processMethod(kNv097SetSurfacePitch, 0x00000A00U | (0x00000A00U << 16), memory);
+    pgraph.setColorDmaContext(0x000110D0U, 0x00204003U);
+    CHECK(pgraph.colorDmaBase() == 0x00204000U);
+    CHECK(pgraph.guestColorSurfaceOffset() == 0x00204000U);
+    pgraph.processMethod(kNv097SetColorClearValue, 0x00000000U, memory);
+    pgraph.processMethod(kNv097SetZStencilClearValue, 0xFFFFFF00U, memory);
+    pgraph.processMethod(kNv097SetClearRectHorizontal, 0U | (639U << 16), memory);
+    pgraph.processMethod(kNv097SetClearRectVertical, 0U | (479U << 16), memory);
+    pgraph.processMethod(kNv097ClearSurface, kNv097ClearSurfaceR | kNv097ClearSurfaceG |
+                                                 kNv097ClearSurfaceB | kNv097ClearSurfaceZ, memory);
+    CHECK(pgraph.guestSurfaceActive());
+    CHECK(pgraph.stats().guestClears == 1U);
+    CHECK(guestRead32(memory, 0x00204000U) == 0xFF000000U);
+    CHECK(guestRead32(memory, 0x00204000U + 479U * 2560U + 639U * 4U) == 0xFF000000U);
+
+    // Sample state: depth test LEQUAL + depth write, back-face culling (CW front).
+    pgraph.processMethod(kNv097SetDepthTestEnable, 1U, memory);
+    pgraph.processMethod(kNv097SetDepthFunc, 0x0203U, memory);
+    pgraph.processMethod(kNv097SetDepthMask, 1U, memory);
+    pgraph.processMethod(kNv097SetCullFaceEnable, 1U, memory);
+    pgraph.processMethod(kNv097SetCullFace, 0x0405U, memory);   // GL_BACK
+    pgraph.processMethod(kNv097SetFrontFace, 0x0900U, memory);  // GL_CW
+    const std::uint64_t vshBefore = pgraph.stats().vshExecutions;
+    const std::uint64_t fetchBefore = pgraph.stats().vertexFetches;
+    pgraph.processMethod(kNv097SetBeginEnd, 5U, memory);        // TRIANGLES
+    pgraph.processMethod(kNv097DrawArrays, (8U << 24) | 0U, memory);  // count-1=8, start=0
+    pgraph.processMethod(kNv097SetBeginEnd, 0U, memory);
+    CHECK(pgraph.stats().drawArraysCalls == 1U);
+    CHECK(pgraph.stats().vshExecutions - vshBefore == 9U);
+    CHECK(pgraph.stats().vertexFetches - fetchBefore == 9U);
+    CHECK(pgraph.stats().triangles == 3U);
+    CHECK(pgraph.stats().guestPixelsWritten > 100000U);
+
+    auto guestPixel = [&memory](std::uint32_t x, std::uint32_t y) {
+        return guestRead32(memory, 0x00204000U + y * 2560U + x * 4U);
+    };
+    // Foreground triangle corners: red bottom-left, green top, blue bottom-right.
+    const std::uint32_t bl = guestPixel(20U, 470U);
+    CHECK((bl >> 24) == 0xFFU);
+    CHECK(((bl >> 16) & 0xFFU) >= 235U && ((bl >> 8) & 0xFFU) <= 16U && (bl & 0xFFU) <= 16U);
+    const std::uint32_t top = guestPixel(320U, 20U);
+    CHECK(((top >> 8) & 0xFFU) >= 225U && ((top >> 16) & 0xFFU) <= 20U && (top & 0xFFU) <= 20U);
+    const std::uint32_t br = guestPixel(620U, 470U);
+    CHECK((br & 0xFFU) >= 225U && ((br >> 16) & 0xFFU) <= 20U && ((br >> 8) & 0xFFU) <= 20U);
+    // Background triangle gradient: dark blue near (60,300).
+    const std::uint32_t bg = guestPixel(60U, 300U);
+    CHECK(((bg >> 16) & 0xFFU) <= 40U && ((bg >> 8) & 0xFFU) <= 40U && (bg & 0xFFU) >= 60U);
+    // Centre is a mix of all three vertex colours.
+    const std::uint32_t mid = guestPixel(320U, 380U);
+    CHECK(((mid >> 16) & 0xFFU) >= 60U && ((mid >> 8) & 0xFFU) >= 30U && (mid & 0xFFU) >= 60U);
+
+    // Back-face cull: reversing the front face turns the same triangles away.
+    pgraph.setColorDmaContext(0x000110D0U, 0x00206003U);
+    pgraph.processMethod(kNv097SetFrontFace, 0x0901U, memory);  // GL_CCW -> now back-facing
+    const std::uint64_t before = pgraph.stats().triangles;
+    pgraph.processMethod(kNv097SetBeginEnd, 5U, memory);
+    pgraph.processMethod(kNv097DrawArrays, (8U << 24) | 0U, memory);
+    pgraph.processMethod(kNv097SetBeginEnd, 0U, memory);
+    CHECK(pgraph.stats().triangles == before);
+
+    // A transform program without a FINAL instruction reports failure.
+    Nv2aPgraph emptyPgraph(static_cast<std::size_t>(kGuestRamSize));
+    CHECK(!emptyPgraph.runTransformProgram(in, out));
+    CHECK(out[0][0] == 0.0F && out[0][3] == 1.0F);
+}
+
+void testPhase14PfifoPusherAndFireInterrupt() {
+    GuestMemory memory(kGuestRamSize);
+    Nv2a2D nv2a(static_cast<std::size_t>(kGuestRamSize));
+    Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+    memory.attachNv2a(&nv2a);
+    nv2a.attachPgraph(&pgraph);
+    nv2a.reset();
+    pgraph.reset();
+
+    // RAMHT at PRAMIN 0x10000: handle 0x14 -> PGRAPH context instance 0x1100.
+    nv2a.praminWrite32(0x10000U, 0x00000014U);
+    nv2a.praminWrite32(0x10004U, 0x80000000U | (1U << 16) | 0x0110U);
+    CHECK(putGuest32(memory, 0xFD000000U + kNv2aOffPfifoRamht, 0x100U));
+    // Channel 0 DMA context at PRAMIN 0x2000: full 64 MiB linear buffer.
+    nv2a.praminWrite32(0x2000U, 0x00030000U);
+    nv2a.praminWrite32(0x2004U, 0x03FFAFFFU);
+    nv2a.praminWrite32(0x2008U, 0x00000000U);
+    CHECK(putGuest32(memory, 0xFD000000U + kNv2aOffPfifoC1DmaInstance, 0x200U));
+    CHECK(putGuest32(memory, 0xFD000000U + kNv2aOffPfifoC1Push0, 1U));
+    CHECK(putGuest32(memory, 0xFD000000U + kNv2aOffPfifoC1DmaPush, 1U));
+    CHECK(putGuest32(memory, 0xFD000000U + kNv2aOffPfifoMode, 1U));
+    CHECK(putGuest32(memory, 0xFD400720U, 1U));  // PGRAPH FIFO access enable
+
+    // Pushbuffer: SET_ZSTENCIL_CLEAR_VALUE 0x11111111, FIRE_INTERRUPT 0xBAA,
+    // SET_ZSTENCIL_CLEAR_VALUE 0x22222222.
+    CHECK(putGuest32(memory, 0x00U, (1U << 18) | kNv097SetZStencilClearValue));
+    CHECK(putGuest32(memory, 0x04U, 0x11111111U));
+    CHECK(putGuest32(memory, 0x08U, (1U << 18) | kNv097NoOperation));
+    CHECK(putGuest32(memory, 0x0CU, 0x00000BAAU));
+    CHECK(putGuest32(memory, 0x10U, (1U << 18) | kNv097SetZStencilClearValue));
+    CHECK(putGuest32(memory, 0x14U, 0x22222222U));
+
+    // Writing USER channel-0 DMA_PUT runs the pusher until FIRE_INTERRUPT traps.
+    CHECK(putGuest32(memory, 0xFD000000U + kNv2aOffUser + kNv2aUserDmaPut, 0x18U));
+    CHECK(nv2a.pfifoDmaGet() == 0x10U);  // stopped right after the trapping parameter
+    CHECK(pgraph.parameterA() == 0x11111111U);
+    CHECK(pgraph.stats().fireInterrupts == 1U);
+    CHECK(pgraph.waitingForNop());
+    CHECK(pgraph.dmaBlocked());
+    CHECK(nv2a.dmaStalled());
+    CHECK(pgraph.trappedAddress() == 0x0100U);
+    CHECK(pgraph.trappedDataLow() == 0x00000BAAU);
+    CHECK((pgraph.pgraphIntr() & kNv2aPgraphIntrError) != 0U);
+    CHECK(nv2a.pmcIntr0() == 0U);  // not enabled yet
+    // PGRAPH register window reads/writes via the emulated MMIO bus.
+    CHECK(guestRead32(memory, 0xFD400704U) == 0x0100U);   // TRAPPED_ADDR
+    CHECK(guestRead32(memory, 0xFD400708U) == 0x00000BAAU);  // TRAPPED_DATA_LOW
+    CHECK(guestRead32(memory, 0xFD400720U) == 1U);        // FIFO access bit
+    CHECK(putGuest32(memory, 0xFD400140U, 0xFFFFFFFFU));  // INTR_EN
+    CHECK((nv2a.pmcIntr0() & 0x00001000U) != 0U);         // NV_PMC_INTR_0_PGRAPH
+    CHECK(pgraph.pmcInterruptPending());
+    // FIFO access disable also blocks the DMA pusher.
+    CHECK(putGuest32(memory, 0xFD400720U, 0U));
+    CHECK(pgraph.dmaBlocked());
+    CHECK(putGuest32(memory, 0xFD400720U, 1U));
+    // DPC clears the PGRAPH interrupt (ERROR bit) -> pusher resumes.
+    CHECK(putGuest32(memory, 0xFD400100U, kNv2aPgraphIntrError));
+    CHECK(!pgraph.waitingForNop());
+    CHECK(!pgraph.dmaBlocked());
+    CHECK(pgraph.pgraphIntr() == 0U);
+    CHECK(nv2a.pmcIntr0() == 0U);
+    CHECK(pgraph.parameterA() == 0x22222222U);
+    CHECK(nv2a.pfifoDmaGet() == 0x18U);
+    CHECK(nv2a.dmaPushBufferWords() == 6U);
+    CHECK(nv2a.dmaErrors() == 0U);
+
+    // NOP parameter 0 is not a trap: FIRE_INTERRUPT 0 does nothing.
+    CHECK(putGuest32(memory, 0x18U, (1U << 18) | kNv097NoOperation));
+    CHECK(putGuest32(memory, 0x1CU, 0U));
+    CHECK(putGuest32(memory, 0xFD000000U + kNv2aOffUser + kNv2aUserDmaPut, 0x20U));
+    CHECK(!pgraph.waitingForNop());
+    CHECK(pgraph.stats().fireInterrupts == 1U);
+    CHECK(nv2a.pfifoDmaGet() == 0x20U);
+}
+
+void testPhase14SseConversions() {
+    // CVTSI2SS xmm3, edx must read EDX (the r/m field), not EBX (the reg field):
+    // the nxdk triangle matrix computes width/2.0f this way.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        state.edx = 640U;
+        state.ecx = 0x00014008U;
+        state.ebx = 0x000000D8U;
+        CodeBuilder b;
+        b.emitBytes({0xF3, 0x0F, 0x2A, 0xDA});              // cvtsi2ss xmm3, edx
+        b.emitBytes({0xF3, 0x0F, 0x11, 0x1D}); b.emit32(0x3000U);  // movss [0x3000], xmm3
+        b.emitBytes({0xC7, 0x05}); b.emit32(0x4000U); b.emit32(0xFFFFFFF9U);  // mov dword [0x4000], -7
+        b.emitBytes({0xF3, 0x0F, 0x2A, 0x0D}); b.emit32(0x4000U);  // cvtsi2ss xmm1, [0x4000]
+        b.emitBytes({0xF3, 0x0F, 0x11, 0x0D}); b.emit32(0x3004U);  // movss [0x3004], xmm1
+        b.emitBytes({0xC7, 0x05}); b.emit32(0x4004U); b.emit32(0x4079999AU);  // 3.9f
+        b.emitBytes({0xF3, 0x0F, 0x10, 0x05}); b.emit32(0x4004U);  // movss xmm0, [3.9f]
+        b.emitBytes({0xF3, 0x0F, 0x2C, 0xC0});              // cvttss2si eax, xmm0 -> 3
+        emitStoreAbs(b, 0, 0x3008U);
+        b.emitBytes({0xF3, 0x0F, 0x2D, 0xC8});              // cvtss2si ecx, xmm0 -> 4
+        emitStoreAbs(b, 1, 0x300CU);
+        b.emitBytes({0xF4});
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(guestRead32(memory, 0x3000U) == 0x44200000U);  // 640.0f (read from EDX)
+        CHECK(guestRead32(memory, 0x3004U) == 0xC0E00000U);  // -7.0f
+        CHECK(guestRead32(memory, 0x3008U) == 3U);
+        CHECK(guestRead32(memory, 0x300CU) == 4U);
+    }
+    // UCOMISS flags, MINSS/MAXSS, SQRTSS, RCPSS, SHUFPS, UNPCKLPS.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        putGuest32(memory, 0x4000U, 0x40400000U);  // 3.0f
+        putGuest32(memory, 0x4004U, 0x40000000U);  // 2.0f
+        putGuest32(memory, 0x4008U, 0x40800000U);  // 4.0f
+        CodeBuilder b;
+        b.emitBytes({0x0F, 0x10, 0x05}); b.emit32(0x4000U);        // movups xmm0, [3, ...]
+        b.emitBytes({0x0F, 0x10, 0x0D}); b.emit32(0x4004U);        // movups xmm1, [2, ...]
+        b.emitBytes({0xF3, 0x0F, 0x5D, 0xC1});              // minss xmm0, xmm1 -> 2.0
+        b.emitBytes({0xF3, 0x0F, 0x11, 0x05}); b.emit32(0x3000U);
+        b.emitBytes({0xF3, 0x0F, 0x10, 0x05}); b.emit32(0x4008U);  // movss xmm0, [4.0]
+        b.emitBytes({0xF3, 0x0F, 0x51, 0xC0});              // sqrtss xmm0, xmm0 -> 2.0
+        b.emitBytes({0xF3, 0x0F, 0x11, 0x05}); b.emit32(0x3004U);
+        b.emitBytes({0xF3, 0x0F, 0x53, 0xC8});              // rcpss xmm1, xmm0 -> 0.5
+        b.emitBytes({0xF3, 0x0F, 0x11, 0x0D}); b.emit32(0x3008U);
+        b.emitBytes({0xF3, 0x0F, 0x5F, 0xC8});              // maxss xmm1, xmm0 -> 2.0
+        b.emitBytes({0xF3, 0x0F, 0x11, 0x0D}); b.emit32(0x300CU);
+        b.emitBytes({0x0F, 0x2E, 0xC1});                    // ucomiss xmm0, xmm1 (2.0 vs 2.0)
+        b.emitBytes({0xF4});
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(guestRead32(memory, 0x3000U) == 0x40000000U);  // 2.0f
+        CHECK(guestRead32(memory, 0x3004U) == 0x40000000U);  // 2.0f
+        CHECK(guestRead32(memory, 0x3008U) == 0x3F000000U);  // 0.5f
+        CHECK(guestRead32(memory, 0x300CU) == 0x40000000U);  // 2.0f
+        CHECK((state.eflags & 0x40U) != 0U);                // ZF set (equal)
+        CHECK((state.eflags & 0x01U) == 0U);                // CF clear
+    }
+    // SHUFPS imm8 lane selection and UNPCKLPS.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        putGuest32(memory, 0x4000U, std::bit_cast<std::uint32_t>(1.0F));
+        putGuest32(memory, 0x4004U, std::bit_cast<std::uint32_t>(2.0F));
+        putGuest32(memory, 0x4008U, std::bit_cast<std::uint32_t>(3.0F));
+        putGuest32(memory, 0x400CU, std::bit_cast<std::uint32_t>(4.0F));
+        putGuest32(memory, 0x4010U, std::bit_cast<std::uint32_t>(5.0F));
+        putGuest32(memory, 0x4014U, std::bit_cast<std::uint32_t>(6.0F));
+        putGuest32(memory, 0x4018U, std::bit_cast<std::uint32_t>(7.0F));
+        putGuest32(memory, 0x401CU, std::bit_cast<std::uint32_t>(8.0F));
+        CodeBuilder b;
+        b.emitBytes({0x0F, 0x10, 0x05}); b.emit32(0x4000U);        // movups xmm0, [1,2,3,4]
+        b.emitBytes({0x0F, 0x10, 0x0D}); b.emit32(0x4010U);        // movups xmm1, [5,6,7,8]
+        b.emitBytes({0x0F, 0xC6, 0xC1, 0xE4});              // shufps xmm0, xmm1, 0xE4
+        b.emitBytes({0x0F, 0x11, 0x05}); b.emit32(0x3000U);        // movups [0x3000], xmm0
+        b.emitBytes({0xF4});
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        // imm 0xE4 = 11 10 01 00: lanes 0,1 <- xmm0[0],xmm0[1]; 2,3 <- xmm1[2],xmm1[3].
+        CHECK(guestRead32(memory, 0x3000U) == std::bit_cast<std::uint32_t>(1.0F));
+        CHECK(guestRead32(memory, 0x3004U) == std::bit_cast<std::uint32_t>(2.0F));
+        CHECK(guestRead32(memory, 0x3008U) == std::bit_cast<std::uint32_t>(7.0F));
+        CHECK(guestRead32(memory, 0x300CU) == std::bit_cast<std::uint32_t>(8.0F));
+    }
+}
+
+void testPhase14KernelGpuOrdinals() {
+    GuestMemory memory;
+    CpuState cpu;
+    KernelHle hle(memory, cpu, 0x20000U, kTrampolineBase, 256);
+    constexpr std::uint32_t kFrameBase = 0x03FFFF00U;
+    auto setArgs = [&cpu, &memory](std::initializer_list<std::uint32_t> args) {
+        cpu.esp = kFrameBase;
+        putGuest32(memory, cpu.esp, 0x00001000U);
+        std::size_t index = 0;
+        for (std::uint32_t value : args) {
+            putGuest32(memory, cpu.esp + 4U + static_cast<std::uint32_t>(index) * 4U, value);
+            ++index;
+        }
+    };
+    // MmClaimGpuInstanceMemory: returns 0x83FF0000 and PRAMIN base 0x10000.
+    setArgs({0xFFFFFFFFU, 0x3800U});
+    KernelHle::DispatchResult result = hle.dispatch(kOrdinalMmClaimGpuInstanceMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0x83FF0000U);
+    CHECK(guestRead32(memory, 0x3800U) == 0x00010000U);
+    // HalReadWritePCISpace: CPU clock config 0x6C -> 0x0801 (733 MHz), writes ignored.
+    setArgs({0U, 0x60U, 0x6CU, 0x3804U, 4U, 0U});
+    result = hle.dispatch(kOrdinalHalReadWritePCISpace);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(guestRead32(memory, 0x3804U) == 0x00000801U);
+    setArgs({0U, 0x60U, 0x6CU, 0x3804U, 4U, 1U});
+    result = hle.dispatch(kOrdinalHalReadWritePCISpace);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(guestRead32(memory, 0x3804U) == 0x00000801U);
+    // HalRegisterShutdownNotification: success stub.
+    setArgs({0x3808U, 1U});
+    result = hle.dispatch(kOrdinalHalRegisterShutdownNotification);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    bool sawShutdown = false;
+    for (const auto& line : hle.logs()) {
+        if (line.find("HalRegisterShutdownNotification") != std::string::npos) sawShutdown = true;
+    }
+    CHECK(sawShutdown);
+    // MmAllocateContiguousMemoryEx now returns the 0x80000000 kernel VA alias.
+    setArgs({4096U, 0x80000U, 0x300000U, 0x1000U, 0U});
+    result = hle.dispatch(kOrdinalMmAllocateContiguousMemoryEx);
+    CHECK(result.exit == ExitReason::None);
+    const std::uint32_t va = cpu.eax;
+    CHECK((va & 0x80000000U) != 0U);
+    const std::uint32_t phys = va - 0x80000000U;
+    CHECK(phys >= 0x80000U && phys + 4096U <= 0x300000U);
+    CHECK((phys % 0x1000U) == 0U);
+    // Query/free accept the VA alias.
+    setArgs({va});
+    result = hle.dispatch(kOrdinalMmQueryAllocationSize);
+    CHECK(cpu.eax == 4096U);
+    setArgs({va});
+    result = hle.dispatch(kOrdinalMmFreeContiguousMemory);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(hle.activeAllocations() == 0U);
+}
+
 int main() {
     testReaderBasics();
     testXbeRetail();
@@ -10458,6 +10866,10 @@ int main() {
     testPhase13X86Instructions();
     testPhase13KernelAndFeatures();
     testPhase13CompiledCDemo();
+    testPhase14VertexProgramAndDrawArrays();
+    testPhase14PfifoPusherAndFireInterrupt();
+    testPhase14SseConversions();
+    testPhase14KernelGpuOrdinals();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

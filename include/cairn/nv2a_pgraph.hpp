@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -64,6 +65,46 @@ inline constexpr std::uint32_t kNv097SetColorClearValue = 0x1D90U;
 inline constexpr std::uint32_t kNv097ClearSurface = 0x1D94U;
 inline constexpr std::uint32_t kNv097SetClearRectHorizontal = 0x1D98U;  // XMIN | (XMAX << 16)
 inline constexpr std::uint32_t kNv097SetClearRectVertical = 0x1D9CU;    // YMIN | (YMAX << 16)
+
+// Phase-14 NV097 methods used by real nxdk / pbkit pushbuffers.
+inline constexpr std::uint32_t kNv097SetFlipRead = 0x0120U;
+inline constexpr std::uint32_t kNv097SetFlipWrite = 0x0124U;
+inline constexpr std::uint32_t kNv097SetFlipModulo = 0x0128U;
+inline constexpr std::uint32_t kNv097FlipIncrementWrite = 0x012CU;
+inline constexpr std::uint32_t kNv097FlipStall = 0x0130U;
+inline constexpr std::uint32_t kNv097SetCullFaceEnable = 0x0308U;
+inline constexpr std::uint32_t kNv097SetStencilEnable = 0x032CU;
+inline constexpr std::uint32_t kNv097SetDepthRangeNear = 0x0394U;
+inline constexpr std::uint32_t kNv097SetDepthRangeFar = 0x0398U;
+inline constexpr std::uint32_t kNv097SetCullFace = 0x039CU;
+inline constexpr std::uint32_t kNv097SetFrontFace = 0x03A0U;
+inline constexpr std::uint32_t kNv097SetTransformProgram = 0x0B00U;          // 4 words / instruction
+inline constexpr std::uint32_t kNv097SetTransformConstant = 0x0B80U;         // 4 words / constant
+inline constexpr std::uint32_t kNv097SetVertexDataArrayOffset = 0x1720U;     // 16 slots, stride 4
+inline constexpr std::uint32_t kNv097SetVertexDataArrayFormat = 0x1760U;     // 16 slots, stride 4
+inline constexpr std::uint32_t kNv097DrawArrays = 0x1810U;
+inline constexpr std::uint32_t kNv097InlineArray = 0x1818U;
+inline constexpr std::uint32_t kNv097LaunchTransformProgram = 0x1E90U;
+inline constexpr std::uint32_t kNv097SetTransformExecutionMode = 0x1E94U;
+inline constexpr std::uint32_t kNv097SetTransformProgramCxtWriteEn = 0x1E98U;
+inline constexpr std::uint32_t kNv097SetTransformProgramLoad = 0x1E9CU;
+inline constexpr std::uint32_t kNv097SetTransformProgramStart = 0x1EA0U;
+inline constexpr std::uint32_t kNv097SetTransformConstantLoad = 0x1EA4U;
+
+// PGRAPH interrupt enable mask (bits defined in nv2a.hpp).
+inline constexpr std::uint32_t kNv2aPgraphIntrMask = 0x011137D1U;
+
+inline constexpr std::uint32_t kNv097VertexArrayFormatTypeMask = 0x0000000FU;
+inline constexpr std::uint32_t kNv097VertexArrayFormatTypeF = 0x2U;
+inline constexpr std::uint32_t kNv097VertexArrayFormatTypeS32K = 0x5U;
+inline constexpr std::uint32_t kNv097VertexArrayFormatSizeShift = 4U;
+inline constexpr std::uint32_t kNv097VertexArrayFormatSizeMask = 0x000000F0U;
+inline constexpr std::uint32_t kNv097VertexArrayFormatStrideShift = 8U;
+inline constexpr std::uint32_t kNv097TransformExecModeProgram = 2U;  // MODE field value for VP programs
+inline constexpr std::uint32_t kNv2aMaxTransformProgramLength = 136U;
+inline constexpr std::uint32_t kNv2aVshConstantCount = 192U;
+inline constexpr std::uint32_t kNv2aVshInputCount = 16U;
+inline constexpr std::uint32_t kNv2aVshOutputCount = 13U;
 
 // Field masks / values for the methods above.
 inline constexpr std::uint32_t kNv097SurfaceFormatColorMask = 0x0000000FU;   // 8 = A8R8G8B8
@@ -203,6 +244,14 @@ struct PgraphStats {
     std::uint64_t points = 0;
     std::uint64_t shadedPixels = 0;
     std::uint64_t framesPresented = 0;
+    // Phase 14: real VP / array-draw / interrupt counters.
+    std::uint64_t drawArraysCalls = 0;
+    std::uint64_t vertexFetches = 0;
+    std::uint64_t vshExecutions = 0;
+    std::uint64_t vshInstructions = 0;
+    std::uint64_t fireInterrupts = 0;
+    std::uint64_t guestPixelsWritten = 0;
+    std::uint64_t guestClears = 0;
 };
 
 // Phase-7 NV2A PGRAPH device. It accepts guest-RAM pushbuffer submissions
@@ -308,6 +357,77 @@ public:
 
     [[nodiscard]] const PgraphStats& stats() const noexcept { return stats_; }
 
+    // --- Phase-14 PGRAPH MMIO / context / IRQ state ------------------------
+    // Returns true when `offset` (relative to 0xFD000000) is a PGRAPH-owned
+    // register (interrupt/trap/FIFO/parameter) whose value comes from here.
+    [[nodiscard]] bool mmioRead(std::uint32_t offset, std::uint32_t& value) const noexcept;
+    [[nodiscard]] bool mmioWrite(std::uint32_t offset, std::uint32_t value) noexcept;
+    void setContextInstance(std::uint32_t instance, std::uint32_t engine) noexcept {
+        contextInstance_ = instance;
+        contextEngine_ = engine;
+    }
+    // SET_CONTEXT_DMA_COLOR / SET_CONTEXT_DMA_ZETA resolve a RAMHT handle to a
+    // PRAMIN DMA context instance; the base address inside that instance is
+    // updated by the guest (PB_SETOUTER) and pushed in here by the NV2A.
+    // DMA context Address fields carry two low flag bits (pbkit writes
+    // buffer|3 for linear pitch surfaces); the GPU ignores bits 1:0.
+    void setColorDmaContext(std::uint32_t instance, std::uint32_t base) noexcept {
+        colorDmaInstance_ = instance;
+        colorDmaBase_ = base & 0x03FFFFFCU;
+    }
+    void setZetaDmaContext(std::uint32_t instance, std::uint32_t base) noexcept {
+        zetaDmaInstance_ = instance;
+        zetaDmaBase_ = base & 0x03FFFFFCU;
+    }
+    void setColorDmaBase(std::uint32_t base) noexcept { colorDmaBase_ = base & 0x03FFFFFCU; }
+    void setZetaDmaBase(std::uint32_t base) noexcept { zetaDmaBase_ = base & 0x03FFFFFCU; }
+    [[nodiscard]] std::uint32_t colorDmaBase() const noexcept { return colorDmaBase_; }
+    [[nodiscard]] std::uint32_t zetaDmaBase() const noexcept { return zetaDmaBase_; }
+    [[nodiscard]] std::uint32_t guestColorSurfaceOffset() const noexcept {
+        return (colorDmaBase_ + surfaceColorOffset_) & 0x03FFFFFCU;
+    }
+    [[nodiscard]] std::uint32_t contextInstance() const noexcept { return contextInstance_; }
+    // True while the pfifo pusher must stall: FIFO access disabled or the
+    // PGRAPH is waiting for the CPU/DPC to service a FIRE_INTERRUPT trap.
+    [[nodiscard]] bool dmaBlocked() const noexcept;
+    [[nodiscard]] bool waitingForNop() const noexcept { return waitingForNop_; }
+    // PGRAPH interrupt pending bits that are enabled for the PMC line.
+    [[nodiscard]] bool pmcInterruptPending() const noexcept {
+        return (pgraphIntr_ & pgraphIntrEn_ & kNv2aPgraphIntrMask) != 0U;
+    }
+    [[nodiscard]] std::uint32_t pgraphIntr() const noexcept { return pgraphIntr_; }
+    [[nodiscard]] std::uint32_t pgraphIntrEn() const noexcept { return pgraphIntrEn_; }
+    [[nodiscard]] std::uint32_t trappedAddress() const noexcept { return trappedAddress_; }
+    [[nodiscard]] std::uint32_t trappedDataLow() const noexcept { return trappedDataLow_; }
+    [[nodiscard]] std::uint32_t parameterA() const noexcept { return parameterA_; }
+    [[nodiscard]] std::uint32_t parameterB() const noexcept { return parameterB_; }
+    [[nodiscard]] std::uint32_t pgraphFifo() const noexcept { return pgraphFifo_; }
+    // True once a triangle/clear has been written into the guest surface
+    // selected by SET_SURFACE_COLOR_OFFSET / SET_SURFACE_PITCH.
+    [[nodiscard]] bool guestSurfaceActive() const noexcept { return guestSurfaceActive_; }
+    [[nodiscard]] std::uint32_t colorPitch() const noexcept { return colorPitch_; }
+    [[nodiscard]] std::uint32_t zetaPitch() const noexcept { return zetaPitch_; }
+    [[nodiscard]] std::uint32_t programStart() const noexcept { return programStart_; }
+    [[nodiscard]] std::uint32_t transformExecutionMode() const noexcept { return transformExecMode_; }
+    [[nodiscard]] std::uint32_t transformProgramLength() const noexcept { return programLength_; }
+
+    // Direct VP execution entry point (public for tests): executes the
+    // uploaded transform program on one vertex input and returns outputs.
+    [[nodiscard]] bool runTransformProgram(const float input[16][4], float output[13][4]) noexcept;
+    [[nodiscard]] const std::array<std::array<std::uint32_t, 4>, kNv2aMaxTransformProgramLength>&
+    transformProgram() const noexcept { return program_; }
+    [[nodiscard]] const std::array<std::array<std::uint32_t, 4>, kNv2aVshConstantCount>&
+    transformConstants() const noexcept { return constants_; }
+    [[nodiscard]] std::uint32_t vertexArrayFormat(std::uint32_t slot) const noexcept {
+        return slot < kNv2aVshInputCount ? vertexArrays_[slot].format : 0U;
+    }
+    [[nodiscard]] std::uint32_t vertexArrayOffset(std::uint32_t slot) const noexcept {
+        return slot < kNv2aVshInputCount ? vertexArrays_[slot].offset : 0U;
+    }
+    // Fetches one vertex from the configured vertex data arrays.
+    bool fetchVertexArray(std::uint32_t vertexIndex, const GuestMemory& memory,
+                          float input[16][4]) const noexcept;
+
     // Restores power-on defaults and clears the render target.
     void reset() noexcept;
 
@@ -337,6 +457,11 @@ private:
     void finishInlineVertex(const GuestMemory* memory);
     void appendVertex(const PgraphVertex& vertex, const GuestMemory* memory);
     [[nodiscard]] PgraphVertex currentInlineVertex() const noexcept;
+    void drawArrays(std::uint32_t parameter, const GuestMemory& memory);
+    [[nodiscard]] bool guestSurfaceEnabled() const noexcept;
+    void writeGuestPixel(int x, int y, std::uint32_t argb) noexcept;
+    void clearGuestColor(std::uint32_t xmin, std::uint32_t xmax, std::uint32_t ymin,
+                         std::uint32_t ymax, std::uint32_t argb) noexcept;
 
     [[nodiscard]] bool sampleTexture(const GuestMemory& memory,
                                      float u,
@@ -395,6 +520,48 @@ private:
 
     PendingPushBuffer pending_[kNv2aMaxPendingPushBuffers] = {};
     std::size_t pendingCount_ = 0;
+
+    // --- Phase-14 state -----------------------------------------------------
+    struct VertexArrayFormat {
+        std::uint32_t format = 0;  // TYPE | SIZE<<4 | STRIDE<<8
+        std::uint32_t offset = 0;
+        bool dmaSelect = false;
+    };
+    std::array<VertexArrayFormat, kNv2aVshInputCount> vertexArrays_{};
+    std::array<std::array<std::uint32_t, 4>, kNv2aMaxTransformProgramLength> program_{};
+    std::array<std::array<std::uint32_t, 4>, kNv2aVshConstantCount> constants_{};
+    std::uint32_t programLoad_ = 0;
+    std::uint32_t programStart_ = 0;
+    std::uint32_t programLength_ = 0;
+    std::uint32_t constantLoad_ = 0;
+    std::uint32_t transformExecMode_ = 0;
+    std::uint32_t transformRangeMode_ = 0;
+    std::uint32_t programCxtWriteEn_ = 0;
+
+    std::uint32_t colorPitch_ = 0;
+    std::uint32_t zetaPitch_ = 0;
+    std::uint32_t colorDmaInstance_ = 0;
+    std::uint32_t zetaDmaInstance_ = 0;
+    std::uint32_t colorDmaBase_ = 0;
+    std::uint32_t zetaDmaBase_ = 0;
+    bool guestSurfaceActive_ = false;
+    bool cullFaceEnable_ = false;
+    std::uint32_t cullFace_ = 0x0405U;   // GL_BACK
+    std::uint32_t frontFace_ = 0x0900U;  // GL_CW
+    bool flipStall_ = false;
+
+    std::uint32_t contextInstance_ = 0;
+    std::uint32_t contextEngine_ = 0;
+    std::uint32_t pgraphIntr_ = 0;
+    std::uint32_t pgraphIntrEn_ = 0;
+    std::uint32_t nsource_ = 0;
+    std::uint32_t trappedAddress_ = 0;
+    std::uint32_t trappedDataLow_ = 0;
+    std::uint32_t parameterA_ = 0;
+    std::uint32_t parameterB_ = 0;
+    std::uint32_t pgraphFifo_ = 0;
+    bool waitingForNop_ = false;
+    GuestMemory* activeMemory_ = nullptr;
 
     PgraphStats stats_;
 };

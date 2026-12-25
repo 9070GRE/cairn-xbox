@@ -456,6 +456,7 @@ bool KernelHle::isImplementedOrdinal(std::uint32_t ordinal) noexcept {
         case kOrdinalKeTickCount:
         case kOrdinalKeWaitForSingleObject:
         case kOrdinalMmAllocateContiguousMemory:
+        case kOrdinalMmClaimGpuInstanceMemory:
         case kOrdinalMmAllocateContiguousMemoryEx:
         case kOrdinalMmFreeContiguousMemory:
         case kOrdinalNtAllocateVirtualMemory:
@@ -515,6 +516,8 @@ bool KernelHle::isImplementedOrdinal(std::uint32_t ordinal) noexcept {
         case kOrdinalInterlockedExchange:
         case kOrdinalExQueryNonVolatileSetting:
         case kOrdinalHalGetInterruptVector:
+        case kOrdinalHalReadWritePCISpace:
+        case kOrdinalHalRegisterShutdownNotification:
         case kOrdinalIoCreateSymbolicLink:
         case kOrdinalIoDeleteSymbolicLink:
         case kOrdinalKeInsertQueueDpc:
@@ -542,6 +545,8 @@ bool KernelHle::isImplementedOrdinal(std::uint32_t ordinal) noexcept {
         case kOrdinalCairnFramePattern:
         case kOrdinalCairnAudioSubmit:
         case kOrdinalCairnAudioTone:
+        case kOrdinalCairnInterruptReturn:
+        case kOrdinalCairnDpcReturn:
             return true;
         default:
             return false;
@@ -1486,6 +1491,28 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
     ++tickCount_;
     ensureThreadTable();
 
+    if (ordinal == kOrdinalCairnInterruptReturn || ordinal == kOrdinalCairnDpcReturn) {
+        // Phase-14: a guest interrupt service routine or DPC returned to the
+        // host trampoline. Restore the interrupted CPU context, then run the
+        // next queued DPC or re-deliver a still-pending level interrupt.
+        if (irqFrames_.empty()) {
+            return result;  // stray return: nothing saved
+        }
+        if (!irqFrames_.back().isDpc) {
+            cpu_ = irqFrames_.back().saved;
+            irqFrames_.pop_back();
+            if (!deliverNextDpc()) {
+                (void)deliverPendingInterrupt();
+            }
+        } else {
+            cpu_ = irqFrames_.back().saved;
+            irqFrames_.pop_back();
+            if (!deliverNextDpc()) {
+                (void)deliverPendingInterrupt();
+            }
+        }
+        return result;
+    }
     if (ordinal == kOrdinalCairnThreadExit) {
         // A created guest thread returned from its startup routine: mark it
         // terminated and resume the next runnable thread (usually the waiter).
@@ -1673,6 +1700,22 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             finishStdCall(esp, returnAddress, 4, address);
             return result;
         }
+        case kOrdinalMmClaimGpuInstanceMemory: {
+            std::uint32_t bytes = 0;
+            std::uint32_t paddingPtr = 0;
+            if (!readArg(0, bytes) || !readArg(1, paddingPtr)) {
+                return result;
+            }
+            // Xbox GPU instance memory lives in the PRAMIN area starting at
+            // offset 0x10000; the returned pointer is the kernel-VA alias of
+            // physical 0x03FF0000 (0x80000000 | 0x03FF0000).
+            if (paddingPtr != 0) {
+                (void)writeU32(paddingPtr, 0x00010000U);
+            }
+            addLog("[HLE] MmClaimGpuInstanceMemory(" + hex32(bytes) + ") -> 0x83FF0000 (PRAMIN base 0x10000)");
+            finishStdCall(esp, returnAddress, 8, 0x83FF0000U);
+            return result;
+        }
         case kOrdinalMmAllocateContiguousMemoryEx: {
             std::uint32_t bytes = 0;
             std::uint32_t lowest = 0;
@@ -1686,9 +1729,14 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             const std::uint32_t align = (alignment == 0) ? kPageSize : alignment;
             const std::uint32_t high = (highest == 0) ? heapLimit_ : highest;
             const std::uint32_t address = allocateHeap(bytes, align, lowest, high);
+            // Xbox MmAllocateContiguousMemoryEx returns a kernel virtual address
+            // (0x80000000 | physical); pbkit relies on this for pointer compares.
+            // The allocation table keys stay physical and the 0x80000000 alias is
+            // mapped to RAM by GuestMemory.
+            const std::uint32_t virtualAddress = (address != 0) ? (0x80000000U | address) : 0U;
             addLog("[HLE] MmAllocateContiguousMemoryEx(" + std::to_string(bytes) + ", align=" +
-                   hex32(alignment) + ") -> " + (address != 0 ? hex32(address) : std::string("NULL")));
-            finishStdCall(esp, returnAddress, 20, address);
+                   hex32(alignment) + ") -> " + (virtualAddress != 0 ? hex32(virtualAddress) : std::string("NULL")));
+            finishStdCall(esp, returnAddress, 20, virtualAddress);
             return result;
         }
         case kOrdinalMmFreeContiguousMemory: {
@@ -1696,7 +1744,11 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             if (!readArg(0, pointer)) {
                 return result;
             }
-            const bool freed = freeHeap(pointer);
+            const std::uint32_t physical =
+                (pointer >= 0x80000000U && pointer - 0x80000000U < memory_.size())
+                    ? (pointer - 0x80000000U)
+                    : pointer;
+            const bool freed = freeHeap(physical);
             memory_.invalidateCodeCacheAll();
             addLog(std::string("[HLE] MmFreeContiguousMemory(") + hex32(pointer) + ") -> " +
                    (freed ? "freed" : "ignored unknown pointer"));
@@ -2290,6 +2342,9 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             if (!readArg(0, address)) {
                 return result;
             }
+            if (address >= 0x80000000U && address - 0x80000000U < memory_.size()) {
+                address -= 0x80000000U;
+            }
             std::uint32_t size = 0;
             auto it = allocated_.upper_bound(address);
             if (it != allocated_.begin()) {
@@ -2586,6 +2641,7 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 result.error = "KeInitializeDpc: DPC object out of bounds at " + hex32(dpc);
                 return result;
             }
+            dpcs_[dpc] = GuestDpcState{routine, context};
             addLog("[HLE] KeInitializeDpc(" + hex32(dpc) + ", routine=" + hex32(routine) +
                    ", ctx=" + hex32(context) + ")");
             finishStdCall(esp, returnAddress, 12, 0);
@@ -3480,6 +3536,7 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             if (prevStatePtr != 0) {
                 (void)writeU32(prevStatePtr, previous ? 1U : 0U);
             }
+            wakeThreadsWaitingOn(handle);
             addLog("[HLE] NtSetEvent(" + hex32(handle) + ") -> " + (previous ? "1" : "0"));
             finishStdCall(esp, returnAddress, 8, kStatusSuccess);
             return result;
@@ -3504,6 +3561,7 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             if (prevStatePtr != 0) {
                 (void)writeU32(prevStatePtr, previous ? 1U : 0U);
             }
+            wakeThreadsWaitingOn(handle);
             addLog("[HLE] NtPulseEvent(" + hex32(handle) + ") -> " + (previous ? "1" : "0"));
             finishStdCall(esp, returnAddress, 8, kStatusSuccess);
             return result;
@@ -3560,8 +3618,25 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             (void)timeoutPtr;
             const std::size_t target = findThreadIndexByHandle(handle);
             if (target == static_cast<std::size_t>(-1)) {
-                // Files, events and unknown stub handles are already signaled
-                // in this synchronous HLE.
+                // Phase 14: a real event object (NtCreateEvent) blocks the
+                // calling thread until it is pulsed/set (pbkit's VBlank event).
+                if (events_.find(handle) != events_.end() && !events_[handle]) {
+                    finishStdCall(esp, returnAddress, 12, kStatusSuccess);
+                    if (currentThread_ < threads_.size()) {
+                        threads_[currentThread_].blocked = true;
+                        threads_[currentThread_].waitHandle = handle;
+                        threads_[currentThread_].cpu = cpu_;
+                    }
+                    if (switchToRunnableThread(currentThread_)) {
+                        return result;
+                    }
+                    // No runnable thread: the runtime advances device time and
+                    // delivers the GPU interrupt that eventually pulses us.
+                    result.idle = true;
+                    addLog("[HLE] NtWaitForSingleObject(" + hex32(handle) + ") -> blocked on event (idle)");
+                    return result;
+                }
+                // Files and unknown stub handles are already signaled.
                 addLog("[HLE] NtWaitForSingleObject(" + hex32(handle) + ") -> success (non-thread)");
                 finishStdCall(esp, returnAddress, 12, kStatusSuccess);
                 return result;
@@ -3732,11 +3807,23 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             return result;
         }
         case kOrdinalKeInitializeInterrupt: {
-            std::uint32_t interrupt = 0;
-            if (!readArg(0, interrupt)) {
+            std::uint32_t interrupt = 0, isr = 0, context = 0, vector = 0, irql = 0;
+            if (!readArg(0, interrupt) || !readArg(1, isr) || !readArg(2, context) ||
+                !readArg(3, vector) || !readArg(4, irql)) {
                 return result;
             }
-            addLog("[HLE] KeInitializeInterrupt(" + hex32(interrupt) + ") -> no-op");
+            GuestInterruptState state;
+            state.isr = isr;
+            state.context = context;
+            state.vector = vector;
+            state.irql = irql & 0xFFU;
+            state.connected = false;
+            interrupts_[interrupt] = state;
+            // Write the KINTERRUPT object fields smart enough for guest code
+            // that inspects ServiceRoutine / Vector / Irql.
+            (void)writeU32(interrupt + 0x0CU, isr);
+            addLog("[HLE] KeInitializeInterrupt(" + hex32(interrupt) + ", isr=" + hex32(isr) +
+                   ", vector=" + std::to_string(vector) + ", irql=" + std::to_string(irql) + ")");
             finishStdCall(esp, returnAddress, 28, 0);
             return result;
         }
@@ -3745,7 +3832,16 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             if (!readArg(0, interrupt)) {
                 return result;
             }
-            finishStdCall(esp, returnAddress, 4, 0);
+            auto it = interrupts_.find(interrupt);
+            if (it == interrupts_.end()) {
+                // KeConnectInterrupt is called after KeInitializeInterrupt; if
+                // the object was never initialized, still report success so
+                // drivers do not bail out (pbkit returns -4 when FALSE).
+                interrupts_[interrupt] = GuestInterruptState{};
+            }
+            interrupts_[interrupt].connected = true;
+            addLog("[HLE] KeConnectInterrupt(" + hex32(interrupt) + ") -> TRUE");
+            finishStdCall(esp, returnAddress, 4, 1);
             return result;
         }
         case kOrdinalKeInsertQueueDpc: {
@@ -3753,8 +3849,39 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             if (!readArg(0, dpc) || !readArg(1, arg1) || !readArg(2, arg2)) {
                 return result;
             }
-            addLog("[HLE] KeInsertQueueDpc(" + hex32(dpc) + ") -> FALSE (DPCs not dispatched)");
-            finishStdCall(esp, returnAddress, 12, 0);
+            dpcQueue_.push_back(QueuedDpc{dpc, arg1, arg2});
+            addLog("[HLE] KeInsertQueueDpc(" + hex32(dpc) + ") -> TRUE");
+            finishStdCall(esp, returnAddress, 12, 1);
+            return result;
+        }
+        case kOrdinalHalReadWritePCISpace: {
+            std::uint32_t bus = 0, slot = 0, reg = 0, buffer = 0, length = 0, writeFlag = 0;
+            if (!readArg(0, bus) || !readArg(1, slot) || !readArg(2, reg) || !readArg(3, buffer) ||
+                !readArg(4, length) || !readArg(5, writeFlag)) {
+                return result;
+            }
+            (void)bus; (void)slot;
+            if (writeFlag == 0 && buffer != 0 && length == 4U) {
+                // pbkit reads PCI config 0x6C for the CPU clock multiplier:
+                // value 0x0801 gives 5.5 * 8 * 16.667 / 1 = 733.33 MHz.
+                const std::uint32_t value = (reg == 0x6CU) ? 0x00000801U : 0U;
+                (void)writeU32(buffer, value);
+            }
+            addLog("[HLE] HalReadWritePCISpace(bus=" + std::to_string(bus) + ", slot=" +
+                   hex32(slot) + ", reg=" + hex32(reg) + ", len=" + std::to_string(length) +
+                   (writeFlag ? ", write" : ", read") + ")");
+            finishStdCall(esp, returnAddress, 24, 0);
+            return result;
+        }
+        case kOrdinalHalRegisterShutdownNotification: {
+            std::uint32_t registration = 0, priority = 0;
+            if (!readArg(0, registration) || !readArg(1, priority)) {
+                return result;
+            }
+            (void)registration;
+            (void)priority;
+            addLog("[HLE] HalRegisterShutdownNotification(" + hex32(registration) + ") -> success (stub)");
+            finishStdCall(esp, returnAddress, 8, 0);
             return result;
         }
         case kOrdinalHalGetInterruptVector: {
@@ -3894,6 +4021,96 @@ KernelHle::HeapState KernelHle::saveHeapState() const {
     state.apuSampleRate = apu_.readRegister(ApuState::kRegSampleRate);
     state.currentIrql = currentIrql_;
     return state;
+}
+
+void KernelHle::wakeThreadsWaitingOn(std::uint32_t handle) {
+    for (ThreadState& thread : threads_) {
+        if (!thread.terminated && thread.blocked && thread.waitHandle == handle) {
+            thread.blocked = false;
+            thread.waitHandle = 0;
+        }
+    }
+}
+
+bool KernelHle::hasPendingInterrupt() const noexcept {
+    if (!irqFrames_.empty()) {
+        return false;
+    }
+    const Nv2a2D* nv2a = memory_.nv2a();
+    if (nv2a == nullptr || !nv2a->irqAsserted()) {
+        return false;
+    }
+    for (const auto& entry : interrupts_) {
+        if (entry.second.connected && entry.second.isr != 0U) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool KernelHle::deliverPendingInterrupt() noexcept {
+    if (!irqFrames_.empty()) {
+        return false;
+    }
+    Nv2a2D* nv2a = memory_.nv2a();
+    if (nv2a == nullptr || !nv2a->irqAsserted()) {
+        return false;
+    }
+    std::uint32_t interruptObject = 0;
+    GuestInterruptState state{};
+    bool found = false;
+    for (const auto& entry : interrupts_) {
+        if (entry.second.connected && entry.second.isr != 0U) {
+            interruptObject = entry.first;
+            state = entry.second;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    const std::uint32_t newEsp = cpu_.esp - 12U;
+    if (!writeU32(newEsp, kernelTrampolineAddress(kOrdinalCairnInterruptReturn)) ||
+        !writeU32(newEsp + 4U, interruptObject) || !writeU32(newEsp + 8U, state.context)) {
+        return false;
+    }
+    InterruptCallFrame frame;
+    frame.saved = cpu_;
+    frame.isDpc = false;
+    irqFrames_.push_back(frame);
+    cpu_.esp = newEsp;
+    cpu_.eip = state.isr;
+    ++interruptsDelivered_;
+    addLog("[HLE] GPU IRQ -> ISR " + hex32(state.isr) + " (vector " + std::to_string(state.vector) + ")");
+    return true;
+}
+
+bool KernelHle::deliverNextDpc() noexcept {
+    if (dpcQueue_.empty() || !irqFrames_.empty()) {
+        return false;
+    }
+    const QueuedDpc queued = dpcQueue_.front();
+    dpcQueue_.erase(dpcQueue_.begin());
+    const auto it = dpcs_.find(queued.dpc);
+    if (it == dpcs_.end() || it->second.routine == 0U) {
+        return false;
+    }
+    const std::uint32_t newEsp = cpu_.esp - 20U;
+    if (!writeU32(newEsp, kernelTrampolineAddress(kOrdinalCairnDpcReturn)) ||
+        !writeU32(newEsp + 4U, queued.dpc) || !writeU32(newEsp + 8U, it->second.context) ||
+        !writeU32(newEsp + 12U, queued.arg1) || !writeU32(newEsp + 16U, queued.arg2)) {
+        return false;
+    }
+    InterruptCallFrame frame;
+    frame.saved = cpu_;
+    frame.isDpc = true;
+    irqFrames_.push_back(frame);
+    cpu_.esp = newEsp;
+    cpu_.eip = it->second.routine;
+    ++dpcsDelivered_;
+    addLog("[HLE] GPU IRQ -> DPC " + hex32(it->second.routine));
+    return true;
 }
 
 bool KernelHle::isValidHeapState(const HeapState& state) const noexcept {

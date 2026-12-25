@@ -22,6 +22,10 @@ public:
     // Retail Xbox memory map: Shadow RAM (linear/AGP alias of main memory).
     static constexpr std::uint32_t kShadowRamBase = 0xF0000000U;
     static constexpr std::uint32_t kShadowRamSize = 64U * 1024U * 1024U;
+    // Kernel-mode linear RAM alias (Xbox maps physical RAM at 0x80000000 too;
+    // pbkit writes its pushbuffer jump trigger through 0x80000000).
+    static constexpr std::uint32_t kKernelRamBase = 0x80000000U;
+    static constexpr std::uint32_t kKernelRamSize = 64U * 1024U * 1024U;
 
     explicit GuestMemory(std::size_t size = kDefaultRamSize);
 

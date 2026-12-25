@@ -19,6 +19,9 @@ namespace {
 
 constexpr std::size_t kMaxLogLines = 256;
 constexpr std::size_t kSessionMaxLogLines = 2048;
+// Phase-14 virtual vblank period in guest instruction steps (one simulated
+// 60 Hz frame every 500k interpreted instructions).
+constexpr std::uint64_t kVblankStepPeriod = 500000ULL;
 
 std::string hex32(std::uint32_t value) {
     char buffer[16] = {};
@@ -153,11 +156,24 @@ RunResult runFromReader(const ByteReader& reader,
         ExitReason reason = ExitReason::None;
         std::string error;
         std::uint64_t steps = 0;
+        std::uint64_t nextVblankStep = kVblankStepPeriod;
         while (true) {
             if (progress != nullptr && (steps & 511ULL) == 0ULL) {
                 progress->steps.store(steps);
                 progress->eip.store(cpu.eip);
                 progress->eax.store(cpu.eax);
+            }
+            // Phase-14: periodic vblank + GPU interrupt delivery.
+            if (steps >= nextVblankStep) {
+                nextVblankStep += kVblankStepPeriod;
+                nv2a.triggerVblank();
+            }
+            if (hle.hasPendingInterrupt() && hle.deliverPendingInterrupt()) {
+                ++steps;
+                if (progress != nullptr) {
+                    progress->steps.store(steps);
+                }
+                continue;
             }
             if (cpu.eip == kHostExitAddress) {
                 // Phase 13: the entry thread may have returned while a created
@@ -180,6 +196,15 @@ RunResult runFromReader(const ByteReader& reader,
                 if (dispatch.exit != ExitReason::None) {
                     reason = dispatch.exit;
                     error = dispatch.error;
+                    break;
+                }
+                if (dispatch.idle) {
+                    nv2a.triggerVblank();
+                    if (hle.hasPendingInterrupt() && hle.deliverPendingInterrupt()) {
+                        continue;
+                    }
+                    reason = ExitReason::Halted;
+                    error = "all guest threads blocked";
                     break;
                 }
                 continue;
@@ -365,6 +390,7 @@ struct RuntimeSession::Impl {
     std::atomic<bool> stopRequested{false};
     std::mutex stepMutex;
     std::uint64_t steps = 0;
+    std::uint64_t nextVblankStep = kVblankStepPeriod;
     std::uint64_t busyNs = 0;       // time spent inside step() calls (perf stats)
     std::uint64_t lastRenderUs = 0;  // last syncFramebuffer() duration
     std::size_t drainedLogs = 0;
@@ -460,6 +486,7 @@ bool RuntimeSession::startFromReader(const ByteReader& reader,
     impl_->progress.eip.store(0);
     impl_->progress.eax.store(0);
     impl_->steps = 0;
+    impl_->nextVblankStep = kVblankStepPeriod;
     impl_->busyNs = 0;
     impl_->lastRenderUs = 0;
     impl_->drainedLogs = 0;
@@ -623,6 +650,12 @@ bool RuntimeSession::syncFramebuffer() {
     // attached Framebuffer (presentGuestBuffer -> guestActive, so the existing
     // VideoSettings filter / scale / interpolation chain applies to it too).
     (void)impl_->pgraph.executePending(*impl_->memory);
+    // Phase 14: when the PGRAPH rendered into a real guest surface (pbkit /
+    // nxdk path), the displayed picture is whatever PCRTC_START scans out.
+    if (impl_->pgraph.guestSurfaceActive() && impl_->nv2a.enabled() &&
+        impl_->nv2a.flushToFramebuffer(*impl_->memory, *impl_->framebuffer)) {
+        return true;
+    }
     if (impl_->pgraph.hasFrame() && impl_->pgraph.presentToFramebuffer(*impl_->framebuffer)) {
         return true;
     }
@@ -712,6 +745,15 @@ bool RuntimeSession::step(std::uint32_t maxSteps) {
             error.clear();
             break;
         }
+        if (impl_->steps >= impl_->nextVblankStep) {
+            impl_->nextVblankStep += kVblankStepPeriod;
+            impl_->nv2a.triggerVblank();
+        }
+        if (impl_->hle->hasPendingInterrupt() && impl_->hle->deliverPendingInterrupt()) {
+            ++impl_->steps;
+            ++executed;
+            continue;
+        }
         if (impl_->cpu.eip == kHostExitAddress) {
             if (impl_->hle->handleThreadReturnAtSentinel()) {
                 continue;
@@ -727,6 +769,15 @@ bool RuntimeSession::step(std::uint32_t maxSteps) {
             if (dispatch.exit != ExitReason::None) {
                 reason = dispatch.exit;
                 error = dispatch.error;
+                break;
+            }
+            if (dispatch.idle) {
+                impl_->nv2a.triggerVblank();
+                if (impl_->hle->hasPendingInterrupt() && impl_->hle->deliverPendingInterrupt()) {
+                    continue;
+                }
+                reason = ExitReason::Halted;
+                error = "all guest threads blocked";
                 break;
             }
             continue;

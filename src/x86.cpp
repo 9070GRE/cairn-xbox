@@ -790,11 +790,13 @@ bool X86Interpreter::decodeInstruction(std::uint32_t startEip, DecodedInsn& out)
             case 0xBA:  // BT/BTS/BTR/BTC r/m, imm8
             case 0xA4:
             case 0xAC:  // SHLD / SHRD r/m, r, imm8
+            case 0xC6:  // SHUFPS xmm, xmm/m128, imm8
                 if (!markModRm() || !readImm(kWidthByte)) {
                     return false;
                 }
                 break;
             // Phase 12: CPUID, RDTSC, PUSH/POP FS/GS (no ModR/M).
+            case 0x09:  // WBINVD / INVD (cache flush: no-op, writes are coherent)
             case 0x31:  // RDTSC
             case 0xA2:  // CPUID
             case 0xA0:
@@ -812,6 +814,18 @@ bool X86Interpreter::decodeInstruction(std::uint32_t startEip, DecodedInsn& out)
             case 0x59:  // MULPS / MULSS
             case 0x5C:  // SUBPS / SUBSS
             case 0x5E:  // DIVPS / DIVSS
+            case 0x2A:  // CVTSI2SS (F3) / CVTPI2PS
+            case 0x2C:  // CVTTSS2SI (F3)
+            case 0x2D:  // CVTSS2SI (F3)
+            case 0x2E:  // UCOMISS
+            case 0x2F:  // COMISS
+            case 0x51:  // SQRTPS / SQRTSS
+            case 0x52:  // RSQRTPS / RSQRTSS
+            case 0x53:  // RCPPS / RCPSS
+            case 0x5D:  // MINPS / MINSS
+            case 0x5F:  // MAXPS / MAXSS
+            case 0x14:  // UNPCKLPS
+            case 0x15:  // UNPCKHPS
             case 0xAE:  // LDMXCSR / STMXCSR / LFENCE / MFENCE / SFENCE
                 if (!markModRm()) {
                     return false;
@@ -1837,6 +1851,142 @@ bool X86Interpreter::executeSse(const DecodedInsn& insn, const ModRm& m, std::ui
         }
         return true;
     }
+    if (second == 0x2AU) {  // CVTSI2SS (F3) — SSE1 MMX source form not supported
+        if (!rep) {
+            return unsupported("CVTPI2PS needs MMX (SSE2 not implemented)");
+        }
+        std::uint32_t raw = 0;
+        if (!readRm(m, opsize16 ? kWidthWord : kWidthDword, raw)) {
+            return false;
+        }
+        const std::int32_t value = opsize16 ? static_cast<std::int32_t>(static_cast<std::int16_t>(raw))
+                                            : static_cast<std::int32_t>(raw);
+        const float result = static_cast<float>(value);
+        // Legacy CVTSI2SS preserves bits 127:32 of the destination register.
+        std::memcpy(state_.xmm.regs[reg], &result, 4);
+        return true;
+    }
+    if (second == 0x2CU || second == 0x2DU) {  // CVTTSS2SI / CVTSS2SI
+        if (!rep || opsize16 || repne) {
+            return unsupported("CVTTSD2SI/CVTSS2SI with 66/F2");
+        }
+        float source = 0.0F;
+        if (m.isMemory) {
+            if (!readMem(m.address, reinterpret_cast<std::uint8_t*>(&source), 4)) return false;
+            // readMem copies bytes into the float object via a local buffer
+        } else {
+            std::memcpy(&source, state_.xmm.regs[m.rm], 4);
+        }
+        float rounded = (second == 0x2CU) ? std::trunc(source) : std::nearbyint(source);
+        std::uint32_t bits = 0;
+        if (!(rounded == rounded) || rounded >= 2147483648.0F || rounded < -2147483648.0F) {
+            bits = 0x80000000U;
+        } else {
+            bits = static_cast<std::uint32_t>(static_cast<std::int32_t>(rounded));
+        }
+        writeRegField(m, kWidthDword, bits);
+        return true;
+    }
+    if (second == 0x2EU || second == 0x2FU) {  // UCOMISS / COMISS
+        if (opsize16 || rep || repne) {
+            return unsupported("UCOMISD/COMISD is SSE2");
+        }
+        float a = 0.0F, b = 0.0F;
+        std::memcpy(&a, state_.xmm.regs[reg], 4);
+        if (m.isMemory) {
+            if (!readMem(m.address, reinterpret_cast<std::uint8_t*>(&b), 4)) return false;
+        } else {
+            std::memcpy(&b, state_.xmm.regs[m.rm], 4);
+        }
+        std::uint32_t flags = state_.eflags & ~(0x1U | 0x4U | 0x40U | 0x800U);  // CF PF ZF OF
+        if (a != a || b != b) {
+            flags |= 0x1U | 0x4U | 0x40U;  // unordered: ZF=PF=CF=1
+        } else if (a < b) {
+            flags |= 0x1U;  // CF
+        } else if (a == b) {
+            flags |= 0x40U;  // ZF
+        }
+        state_.eflags = flags;
+        return true;
+    }
+    if (second == 0x51U || second == 0x52U || second == 0x53U) {  // SQRT/RSQRT/RCP (SS with F3)
+        if (opsize16 || repne) {
+            return unsupported("packed double precision sqrt/rcp is SSE2");
+        }
+        if (second == 0x52U && !rep) {
+            return unsupported("RSQRTPS packed form");
+        }
+        if (second == 0x53U && !rep) {
+            return unsupported("RCPPS packed form");
+        }
+        const int lanes = rep ? 1 : 4;
+        std::uint8_t source[16] = {};
+        if (!loadSource(source, static_cast<std::size_t>(lanes) * 4U)) return false;
+        for (int lane = 0; lane < lanes; ++lane) {
+            float x = 0.0F;
+            std::memcpy(&x, source + lane * 4, 4);
+            float r = 0.0F;
+            if (second == 0x51U) r = std::sqrt(x);
+            else if (second == 0x52U) r = 1.0F / std::sqrt(x);
+            else r = 1.0F / x;
+            std::memcpy(state_.xmm.regs[reg] + lane * 4, &r, 4);
+        }
+        return true;
+    }
+    if (second == 0x5DU || second == 0x5FU) {  // MINPS/MAXPS, MINSS/MAXSS (F3)
+        if (opsize16 || repne) {
+            return unsupported("packed double precision min/max is SSE2");
+        }
+        const int lanes = rep ? 1 : 4;
+        std::uint8_t source[16] = {};
+        if (!loadSource(source, static_cast<std::size_t>(lanes) * 4U)) return false;
+        for (int lane = 0; lane < lanes; ++lane) {
+            float a = 0.0F, b = 0.0F;
+            std::memcpy(&a, state_.xmm.regs[reg] + lane * 4, 4);
+            std::memcpy(&b, source + lane * 4, 4);
+            const float r = (second == 0x5DU) ? std::min(a, b) : std::max(a, b);
+            std::memcpy(state_.xmm.regs[reg] + lane * 4, &r, 4);
+        }
+        return true;
+    }
+    if (second == 0x14U || second == 0x15U) {  // UNPCKLPS / UNPCKHPS
+        if (opsize16 || rep || repne) {
+            return unsupported("UNPCKLPD/UNPCKHPD is SSE2");
+        }
+        std::uint8_t source[16] = {};
+        if (!loadSource(source, 16)) return false;
+        std::uint8_t result[16] = {};
+        if (second == 0x14U) {
+            std::memcpy(result, state_.xmm.regs[reg], 4);
+            std::memcpy(result + 4, source, 4);
+            std::memcpy(result + 8, state_.xmm.regs[reg] + 4, 4);
+            std::memcpy(result + 12, source + 4, 4);
+        } else {
+            std::memcpy(result, state_.xmm.regs[reg] + 8, 4);
+            std::memcpy(result + 4, source + 8, 4);
+            std::memcpy(result + 8, state_.xmm.regs[reg] + 12, 4);
+            std::memcpy(result + 12, source + 12, 4);
+        }
+        std::memcpy(state_.xmm.regs[reg], result, 16);
+        return true;
+    }
+    if (second == 0xC6U) {  // SHUFPS xmm1, xmm2/m128, imm8
+        if (opsize16 || rep || repne) {
+            return unsupported("SHUFPD is SSE2");
+        }
+        std::uint8_t source[16] = {};
+        if (!loadSource(source, 16)) return false;
+        const std::uint8_t imm = static_cast<std::uint8_t>(insn.imm & 0xFFU);
+        float src[8] = {};
+        std::memcpy(src, state_.xmm.regs[reg], 16);
+        std::memcpy(src + 4, source, 16);
+        // Lanes 0,1 select from the destination (src[0..3]); lanes 2,3 from
+        // the source operand (src[4..7]).
+        float result[4] = {src[imm & 3U], src[(imm >> 2) & 3U],
+                           src[4 + ((imm >> 4) & 3U)], src[4 + ((imm >> 6) & 3U)]};
+        std::memcpy(state_.xmm.regs[reg], result, 16);
+        return true;
+    }
     if (second == 0xAEU) {
         if (m.reg == 2U) {  // LDMXCSR m32
             if (!m.isMemory) {
@@ -1977,6 +2127,8 @@ ExitReason X86Interpreter::executeDecoded(const DecodedInsn& insn,
             return true;
         };
         switch (second) {
+            case 0x09:  // WBINVD / INVD: host memory is already coherent
+                return finish();
             case 0x31: {  // Phase 12: RDTSC (deterministic synthetic counter)
                 const std::uint64_t value = state_.tsc;
                 state_.eax = static_cast<std::uint32_t>(value);
@@ -2038,7 +2190,20 @@ ExitReason X86Interpreter::executeDecoded(const DecodedInsn& insn,
             case 0x59:
             case 0x5C:
             case 0x5E:
-            case 0xAE: {  // Phase 12: minimal SSE
+            case 0x2A:
+            case 0x2C:
+            case 0x2D:
+            case 0x2E:
+            case 0x2F:
+            case 0x51:
+            case 0x52:
+            case 0x53:
+            case 0x5D:
+            case 0x5F:
+            case 0x14:
+            case 0x15:
+            case 0xC6:
+            case 0xAE: {  // Phase 12/14 SSE
                 const ModRm m = makeModRm(insn);
                 (void)executeSse(insn, m, startEip);
                 return finish();

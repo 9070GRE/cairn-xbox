@@ -39,6 +39,7 @@ inline constexpr std::uint32_t kOrdinalKeResetEvent = 138;              // LONG 
 inline constexpr std::uint32_t kOrdinalKeSetEvent = 145;                // LONG NTAPI KeSetEvent(PRKEVENT, KPRIORITY, BOOLEAN) @12
 inline constexpr std::uint32_t kOrdinalKeTickCount = 156;               // data export: ULONG KeTickCount (callable stub here)
 inline constexpr std::uint32_t kOrdinalKeWaitForSingleObject = 159;     // NTSTATUS NTAPI KeWaitForSingleObject(PVOID, KWAIT_REASON, KPROCESSOR_MODE, BOOLEAN, PLARGE_INTEGER) @20
+inline constexpr std::uint32_t kOrdinalMmClaimGpuInstanceMemory = 168;     // PVOID NTAPI MmClaimGpuInstanceMemory(SIZE_T, SIZE_T*) @8
 inline constexpr std::uint32_t kOrdinalMmAllocateContiguousMemory = 165;     // PVOID NTAPI MmAllocateContiguousMemory(SIZE_T)
 inline constexpr std::uint32_t kOrdinalMmAllocateContiguousMemoryEx = 166;   // PVOID NTAPI MmAllocateContiguousMemoryEx(SIZE_T, PHYSICAL_ADDRESS, PHYSICAL_ADDRESS, ULONG, ULONG)
 inline constexpr std::uint32_t kOrdinalMmFreeContiguousMemory = 171;         // VOID NTAPI MmFreeContiguousMemory(PVOID)
@@ -110,6 +111,8 @@ inline constexpr std::uint32_t kOrdinalKeGetCurrentThread = 104;           // PR
 inline constexpr std::uint32_t kOrdinalKeSetBasePriorityThread = 143;      // LONG NTAPI KeSetBasePriorityThread(PRKTHREAD, LONG) @8
 inline constexpr std::uint32_t kOrdinalInterlockedExchange = 54;           // LONG FASTCALL InterlockedExchange(PLONG, LONG) (ECX=ptr, EDX=value, 0 stack bytes)
 inline constexpr std::uint32_t kOrdinalExQueryNonVolatileSetting = 24;     // NTSTATUS NTAPI ExQueryNonVolatileSetting(ULONG, PULONG, PVOID, ULONG, PULONG) @20
+inline constexpr std::uint32_t kOrdinalHalReadWritePCISpace = 46;          // VOID NTAPI HalReadWritePCISpace(ULONG, ULONG, ULONG, PVOID, ULONG, BOOLEAN) @24
+inline constexpr std::uint32_t kOrdinalHalRegisterShutdownNotification = 47;  // VOID NTAPI HalRegisterShutdownNotification(PHAL_SHUTDOWN_REGISTRATION, BOOLEAN) @8
 inline constexpr std::uint32_t kOrdinalHalGetInterruptVector = 44;        // VOID NTAPI HalGetInterruptVector(ULONG, PKIRQL, PUCHAR, PUCHAR) @8 (nxdk: 2 args)
 inline constexpr std::uint32_t kOrdinalIoCreateSymbolicLink = 67;         // NTSTATUS NTAPI IoCreateSymbolicLink(PANSI_STRING, PANSI_STRING) @8
 inline constexpr std::uint32_t kOrdinalIoDeleteSymbolicLink = 69;         // NTSTATUS NTAPI IoDeleteSymbolicLink(PANSI_STRING) @4
@@ -159,6 +162,12 @@ inline constexpr std::uint32_t kOrdinalCairnAudioTone = 404;    // ULONG CairnAu
 // runnable thread. Not a real xboxkrnl export (unused ordinal range >= 398).
 inline constexpr std::uint32_t kOrdinalCairnThreadExit = 398;
 
+// Phase-14 internal ordinals: return trampolines for guest interrupt service
+// routines (ISR) and deferred procedure calls (DPC) invoked by the GPU IRQ
+// delivery path. Not real xboxkrnl exports (unused ordinal range).
+inline constexpr std::uint32_t kOrdinalCairnInterruptReturn = 399;
+inline constexpr std::uint32_t kOrdinalCairnDpcReturn = 405;
+
 // Minimal single-threaded Xbox kernel HLE. The XBE loader patches kernel thunk
 // slots to per-ordinal trampoline addresses; the runtime calls dispatch() when
 // guest EIP reaches one of those addresses. Calls are emulated with their real
@@ -190,6 +199,10 @@ public:
     struct DispatchResult {
         ExitReason exit = ExitReason::None;  // None = continue guest execution
         std::string error;
+        // Phase-14: the current thread blocked on an unsignaled event and no
+        // other thread can run. The runtime should advance device time (vblank)
+        // and deliver the pending GPU interrupt, never step the guest as-is.
+        bool idle = false;
     };
 
     KernelHle(GuestMemory& memory,
@@ -212,6 +225,18 @@ public:
     // runnable guest thread; returns false when no guest thread can run and
     // the session should end with ReturnedFromEntry.
     [[nodiscard]] bool handleThreadReturnAtSentinel();
+
+    // --- Phase-14 GPU interrupt delivery (ISR + DPC) ----------------------
+    // True when a connected guest interrupt routine should run now: the NV2A
+    // IRQ line is asserted and no ISR/DPC guest call is currently active.
+    [[nodiscard]] bool hasPendingInterrupt() const noexcept;
+    // Builds the guest call frame for the registered ISR (saves the current
+    // CPU context on an internal stack; the return trampoline restores it and
+    // runs any queued DPCs). Returns false when nothing is deliverable.
+    [[nodiscard]] bool deliverPendingInterrupt() noexcept;
+    [[nodiscard]] bool inInterruptCall() const noexcept { return !irqFrames_.empty(); }
+    [[nodiscard]] std::uint64_t interruptsDelivered() const noexcept { return interruptsDelivered_; }
+    [[nodiscard]] std::uint64_t dpcsDelivered() const noexcept { return dpcsDelivered_; }
     [[nodiscard]] std::uint64_t tickCount() const noexcept { return tickCount_; }
     [[nodiscard]] std::size_t activeAllocations() const noexcept { return allocated_.size(); }
 
@@ -379,6 +404,7 @@ private:
     bool switchToRunnableThread(std::size_t skipIndex) noexcept;
     void terminateCurrentThread(std::uint32_t exitStatus);
     void wakeThreadsWaitingOn(std::uint32_t handle);
+    bool deliverNextDpc() noexcept;
     [[nodiscard]] bool anyRunnableThread() const noexcept;
     [[nodiscard]] bool switchToThreadWaitingOn(std::uint32_t handle) noexcept;
     [[nodiscard]] std::uint32_t currentKthread() const noexcept;
@@ -387,6 +413,34 @@ private:
     std::size_t currentThread_ = 0;
     bool threadsInitialized_ = false;
     std::uint32_t nextThreadId_ = kTebThreadId + 4U;
+
+    // --- Phase-14 interrupt / DPC bookkeeping ------------------------------
+    struct GuestInterruptState {
+        std::uint32_t isr = 0;
+        std::uint32_t context = 0;
+        std::uint32_t vector = 0;
+        std::uint32_t irql = 0;
+        bool connected = false;
+    };
+    struct GuestDpcState {
+        std::uint32_t routine = 0;
+        std::uint32_t context = 0;
+    };
+    struct QueuedDpc {
+        std::uint32_t dpc = 0;
+        std::uint32_t arg1 = 0;
+        std::uint32_t arg2 = 0;
+    };
+    struct InterruptCallFrame {
+        CpuState saved{};
+        bool isDpc = false;
+    };
+    std::map<std::uint32_t, GuestInterruptState> interrupts_;
+    std::map<std::uint32_t, GuestDpcState> dpcs_;
+    std::vector<QueuedDpc> dpcQueue_;
+    std::vector<InterruptCallFrame> irqFrames_;
+    std::uint64_t interruptsDelivered_ = 0;
+    std::uint64_t dpcsDelivered_ = 0;
 };
 
 }  // namespace cairn

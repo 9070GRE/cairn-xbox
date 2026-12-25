@@ -27,17 +27,26 @@ namespace {
 
 // Maps the retail-Xbox Shadow RAM alias 0xF0000000.. onto main RAM. Returns
 // true and writes the RAM offset when address lies inside the alias window.
-inline bool shadowRamOffset(std::uint32_t address, std::size_t length, std::size_t ramSize,
-                            std::uint32_t& offset) noexcept {
-    if (address < GuestMemory::kShadowRamBase) {
+inline bool aliasWindowOffset(std::uint32_t address, std::size_t length, std::uint32_t base,
+                             std::uint32_t windowSize, std::size_t ramSize,
+                             std::uint32_t& offset) noexcept {
+    if (address < base) {
         return false;
     }
-    const std::uint64_t delta = static_cast<std::uint64_t>(address) - GuestMemory::kShadowRamBase;
-    if (delta + length > ramSize || delta + length > GuestMemory::kShadowRamSize) {
+    const std::uint64_t delta = static_cast<std::uint64_t>(address) - base;
+    if (delta + length > ramSize || delta + length > windowSize) {
         return false;
     }
     offset = static_cast<std::uint32_t>(delta);
     return true;
+}
+
+inline bool shadowRamOffset(std::uint32_t address, std::size_t length, std::size_t ramSize,
+                            std::uint32_t& offset) noexcept {
+    return aliasWindowOffset(address, length, GuestMemory::kShadowRamBase,
+                             GuestMemory::kShadowRamSize, ramSize, offset) ||
+           aliasWindowOffset(address, length, GuestMemory::kKernelRamBase,
+                             GuestMemory::kKernelRamSize, ramSize, offset);
 }
 
 }  // namespace
@@ -60,7 +69,7 @@ bool GuestMemory::read(std::uint32_t address, std::span<std::byte> destination) 
 
 bool GuestMemory::write(std::uint32_t address, std::span<const std::byte> source) noexcept {
     if (nv2a_ != nullptr && Nv2a2D::isMmioRange(address, source.size())) {
-        return nv2a_->mmioWrite(address, source);
+        return nv2a_->mmioWrite(address, source, this);
     }
     std::uint32_t offset = 0;
     const bool viaShadow = shadowRamOffset(address, source.size(), ram_.size(), offset);

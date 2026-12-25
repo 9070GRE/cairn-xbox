@@ -43,6 +43,353 @@ inline float byteToUnit(std::uint32_t value) noexcept {
     return static_cast<float>(value & 0xFFU) / 255.0F;
 }
 
+
+// ---------------------------------------------------------------------------
+// Phase-14 NV2A vertex program (transform program) interpreter.
+// Instruction encoding and opcode semantics follow the public NV2A transform
+// program format (nv2a_vsh_cpu / xemu, public domain + MIT Mesa-derived
+// layout). Only the 4-word token decoder and the scalar/vector ops needed by
+// real game/sample shaders are implemented here.
+// ---------------------------------------------------------------------------
+enum VshOpcode {
+    kVshNop = 0, kVshMov, kVshMul, kVshAdd, kVshMad, kVshDp3, kVshDph, kVshDp4, kVshDst,
+    kVshMin, kVshMax, kVshSlt, kVshSge, kVshArl, kVshRcp, kVshRcc, kVshRsq, kVshExp,
+    kVshLog, kVshLit
+};
+
+enum VshRegType { kVshRegNone = 0, kVshRegTemp, kVshRegInput, kVshRegOutput, kVshRegContext, kVshRegAddress };
+
+struct VshInput {
+    int type = kVshRegNone;
+    int index = 0;
+    std::uint8_t swizzle[4] = {0, 1, 2, 3};
+    bool negate = false;
+    bool relative = false;
+};
+
+struct VshOutput {
+    int type = kVshRegNone;
+    int index = 0;
+    std::uint32_t writemask = 0;
+};
+
+struct VshOperation {
+    int opcode = kVshNop;
+    VshOutput outputs[2];
+    VshInput inputs[3];
+};
+
+inline std::uint32_t vshField(const std::uint32_t* t, int word, int start, int size) noexcept {
+    return (t[word] >> start) & ((size >= 32) ? 0xFFFFFFFFU : ((1U << size) - 1U));
+}
+
+void vshParseStep(const std::uint32_t* t, VshOperation& mac, VshOperation& ilu, bool& isFinal) noexcept {
+    static const int kMacMap[16] = {kVshNop, kVshMov, kVshMul, kVshAdd, kVshMad, kVshDp3, kVshDph,
+                                    kVshDp4, kVshDst, kVshMin, kVshMax, kVshSlt, kVshSge, kVshArl,
+                                    kVshNop, kVshNop};
+    static const int kIluMap[8] = {kVshNop, kVshMov, kVshRcp, kVshRcc, kVshRsq, kVshExp, kVshLog,
+                                   kVshLit};
+    mac = VshOperation{};
+    ilu = VshOperation{};
+    mac.opcode = kMacMap[vshField(t, 1, 21, 4)];
+    ilu.opcode = kIluMap[vshField(t, 1, 25, 3)];
+    isFinal = (t[3] & 1U) != 0U;
+    if (mac.opcode == kVshNop && ilu.opcode == kVshNop) {
+        return;
+    }
+    const std::uint32_t outTemp = vshField(t, 3, 20, 4);
+    const std::uint32_t iluMask = vshField(t, 3, 16, 4);
+    const std::uint32_t macMask = vshField(t, 3, 24, 4);
+    const std::uint32_t outMask = vshField(t, 3, 12, 4);
+    if (macMask != 0U) {
+        mac.outputs[0] = VshOutput{kVshRegTemp, static_cast<int>(outTemp), macMask};
+    }
+    if (iluMask != 0U) {
+        ilu.outputs[0] = VshOutput{kVshRegTemp, (mac.opcode != kVshNop) ? 1 : static_cast<int>(outTemp),
+                                   iluMask};
+    }
+    if (outMask != 0U) {
+        const bool isIlu = vshField(t, 3, 2, 1) != 0U;
+        VshOperation& op = isIlu ? ilu : mac;
+        int slot = (op.outputs[0].type != kVshRegNone) ? 1 : 0;
+        op.outputs[slot].type = (vshField(t, 3, 11, 1) != 0U) ? kVshRegOutput : kVshRegContext;
+        op.outputs[slot].index = static_cast<int>(vshField(t, 3, 3, 8));
+        op.outputs[slot].writemask = outMask;
+    }
+    if (mac.opcode == kVshArl) {
+        if (mac.outputs[0].type == kVshRegNone) {
+            mac.outputs[0] = VshOutput{kVshRegAddress, 0, 0};
+        }
+    }
+    // Inputs: A (token 1/2), B (token 2), C (token 3/2).
+    const int types[3] = {static_cast<int>(vshField(t, 2, 26, 2)),
+                          static_cast<int>(vshField(t, 2, 11, 2)),
+                          static_cast<int>(vshField(t, 3, 28, 2))};
+    const std::uint32_t tempRegs[3] = {vshField(t, 2, 28, 4), vshField(t, 2, 13, 4),
+                                       ((vshField(t, 2, 0, 2) << 2) | vshField(t, 3, 30, 2))};
+    const std::uint32_t negates[3] = {vshField(t, 1, 8, 1), vshField(t, 2, 25, 1),
+                                      vshField(t, 2, 10, 1)};
+    const std::uint8_t swz[3][4] = {
+        {static_cast<std::uint8_t>(vshField(t, 1, 6, 2)), static_cast<std::uint8_t>(vshField(t, 1, 4, 2)),
+         static_cast<std::uint8_t>(vshField(t, 1, 2, 2)), static_cast<std::uint8_t>(vshField(t, 1, 0, 2))},
+        {static_cast<std::uint8_t>(vshField(t, 2, 23, 2)), static_cast<std::uint8_t>(vshField(t, 2, 21, 2)),
+         static_cast<std::uint8_t>(vshField(t, 2, 19, 2)), static_cast<std::uint8_t>(vshField(t, 2, 17, 2))},
+        {static_cast<std::uint8_t>(vshField(t, 2, 8, 2)), static_cast<std::uint8_t>(vshField(t, 2, 6, 2)),
+         static_cast<std::uint8_t>(vshField(t, 2, 4, 2)), static_cast<std::uint8_t>(vshField(t, 2, 2, 2))}};
+    VshInput inputs[3];
+    for (int i = 0; i < 3; ++i) {
+        VshInput in;
+        switch (types[i]) {
+            case 1: in.type = kVshRegTemp; in.index = static_cast<int>(tempRegs[i]); break;
+            case 2: in.type = kVshRegInput; in.index = static_cast<int>(vshField(t, 1, 9, 4)); break;
+            case 3:
+                in.type = kVshRegContext;
+                in.index = static_cast<int>(vshField(t, 1, 13, 8));
+                in.relative = (t[3] & 2U) != 0U;
+                break;
+            default: in.type = kVshRegNone; break;
+        }
+        in.negate = negates[i] != 0U;
+        for (int c = 0; c < 4; ++c) {
+            in.swizzle[c] = swz[i][c];
+        }
+        inputs[i] = in;
+    }
+    // Operand routing (NV2A transform program): MOV/ARL use A, MUL/DP3/DPH/
+    // DP4/DST/MIN/MAX/SLT/SGE use A+B, MAD uses A+B+C, ADD uses A+C and the
+    // ILU (RCP/RCC/RSQ/EXP/LOG/LIT/MOV paired) reads C.
+    mac.inputs[0] = inputs[0];
+    switch (mac.opcode) {
+        case kVshMov:
+        case kVshArl:
+        case kVshNop:
+            break;
+        case kVshMul:
+        case kVshDp3:
+        case kVshDph:
+        case kVshDp4:
+        case kVshDst:
+        case kVshMin:
+        case kVshMax:
+        case kVshSlt:
+        case kVshSge:
+            mac.inputs[1] = inputs[1];
+            break;
+        case kVshMad:
+            mac.inputs[1] = inputs[1];
+            mac.inputs[2] = inputs[2];
+            break;
+        case kVshAdd:
+            mac.inputs[1] = inputs[2];
+            break;
+        default:
+            break;
+    }
+    ilu.inputs[0] = inputs[2];
+    // Scalar ILU ops replicate the C swizzle's x component to all lanes.
+    if (ilu.opcode >= kVshRcp && ilu.opcode <= kVshLog) {
+        ilu.inputs[0].swizzle[1] = ilu.inputs[0].swizzle[0];
+        ilu.inputs[0].swizzle[2] = ilu.inputs[0].swizzle[0];
+        ilu.inputs[0].swizzle[3] = ilu.inputs[0].swizzle[0];
+    }
+    if (ilu.opcode == kVshNop) {
+        ilu.inputs[0].type = kVshRegNone;
+    }
+}
+
+inline float vshFixInf(float value) noexcept {
+    if (!std::isinf(value)) {
+        return value;
+    }
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, 4);
+    bits = (bits & 0xFF000000U) + 0x7FFFFFU;
+    std::memcpy(&value, &bits, 4);
+    return value;
+}
+
+void vshMacOp(int op, const float in[3][4], float out[4], float* address) noexcept {
+    auto fixMul = [](float a, float b) noexcept { return vshFixInf(a * b); };
+    switch (op) {
+        case kVshMov:
+            for (int c = 0; c < 4; ++c) out[c] = in[0][c];
+            return;
+        case kVshMul:
+            for (int c = 0; c < 4; ++c) out[c] = fixMul(in[0][c], in[1][c]);
+            return;
+        case kVshAdd:
+            for (int c = 0; c < 4; ++c) out[c] = in[0][c] + in[1][c];
+            return;
+        case kVshMad:
+            for (int c = 0; c < 4; ++c) out[c] = fixMul(in[0][c], in[1][c]) + in[2][c];
+            return;
+        case kVshDp3:
+        case kVshDph:
+        case kVshDp4: {
+            float r = fixMul(in[0][0], in[1][0]) + fixMul(in[0][1], in[1][1]) +
+                      fixMul(in[0][2], in[1][2]);
+            if (op == kVshDp4) r += fixMul(in[0][3], in[1][3]);
+            if (op == kVshDph) r += in[1][3];
+            r = vshFixInf(r);
+            for (int c = 0; c < 4; ++c) out[c] = r;
+            return;
+        }
+        case kVshDst:
+            out[0] = 1.0F;
+            out[1] = fixMul(in[0][1], in[1][1]);
+            out[2] = in[0][2];
+            out[3] = in[1][3];
+            return;
+        case kVshMin:
+            for (int c = 0; c < 4; ++c) out[c] = std::min(in[0][c], in[1][c]);
+            return;
+        case kVshMax:
+            for (int c = 0; c < 4; ++c) out[c] = std::max(in[0][c], in[1][c]);
+            return;
+        case kVshSlt:
+            for (int c = 0; c < 4; ++c) out[c] = (in[0][c] < in[1][c]) ? 1.0F : 0.0F;
+            return;
+        case kVshSge:
+            for (int c = 0; c < 4; ++c) out[c] = (in[0][c] < in[1][c]) ? 0.0F : 1.0F;
+            return;
+        case kVshArl: {
+            const float v = std::floor(in[0][0] + 0.001F);
+            if (address != nullptr) {
+                address[0] = v;
+                address[1] = v;
+                address[2] = v;
+                address[3] = v;
+            }
+            out[0] = v; out[1] = v; out[2] = v; out[3] = v;
+            return;
+        }
+        default:
+            for (int c = 0; c < 4; ++c) out[c] = 0.0F;
+            return;
+    }
+}
+
+void vshIluOp(int op, const float in[4], float out[4]) noexcept {
+    const float x = in[0];
+    switch (op) {
+        case kVshMov:
+            for (int c = 0; c < 4; ++c) out[c] = in[c];
+            return;
+        case kVshRcp:
+            for (int c = 0; c < 4; ++c) out[c] = (x == 0.0F) ? std::copysign(INFINITY, x) : 1.0F / x;
+            return;
+        case kVshRcc: {
+            float r = (x == 1.0F) ? 1.0F : 1.0F / x;
+            if (r > 0.0F) {
+                r = std::max(r, 5.42101e-020F);
+                r = std::min(r, 1.884467e+019F);
+            } else if (r < 0.0F) {
+                r = std::min(r, -5.42101e-020F);
+                r = std::max(r, -1.884467e+019F);
+            }
+            for (int c = 0; c < 4; ++c) out[c] = r;
+            return;
+        }
+        case kVshRsq: {
+            const float a = std::fabs(x);
+            const float r = (a == 0.0F) ? INFINITY : 1.0F / std::sqrt(a);
+            for (int c = 0; c < 4; ++c) out[c] = r;
+            return;
+        }
+        case kVshExp: {
+            const float fl = std::floor(x);
+            out[0] = std::pow(2.0F, fl);
+            out[1] = x - fl;
+            out[2] = std::pow(2.0F, x);
+            out[3] = 1.0F;
+            return;
+        }
+        case kVshLog: {
+            const float a = std::fabs(x);
+            out[0] = std::floor(std::log2(a == 0.0F ? 1e-30F : a));
+            out[1] = a > 0.0F ? (a / std::pow(2.0F, std::floor(std::log2(a)))) : 0.0F;
+            out[2] = std::log2(a == 0.0F ? 1e-30F : a);
+            out[3] = 1.0F;
+            return;
+        }
+        case kVshLit: {
+            const float x2 = in[0];
+            const float y2 = in[1];
+            const float z2 = in[2];
+            const float w2 = in[3];
+            const float eps = 1e-5F;
+            out[0] = 1.0F;
+            out[1] = std::max(0.0F, x2);
+            out[2] = (x2 > 0.0F) ? std::pow(std::max(0.0F, y2), std::max(eps, w2)) : 0.0F;
+            out[3] = 1.0F;
+            (void)z2;
+            return;
+        }
+        default:
+            for (int c = 0; c < 4; ++c) out[c] = 0.0F;
+            return;
+    }
+}
+
+bool vshFetchInput(const VshInput& in, const float input[16][4], const float temp[12][4],
+                   const float output[13][4], const float context[192][4],
+                   const float* address, float out[4]) noexcept {
+    const float* src = nullptr;
+    switch (in.type) {
+        case kVshRegTemp:
+            if (in.index == 12) {
+                src = output[0];
+            } else if (in.index >= 0 && in.index < 12) {
+                src = temp[in.index];
+            }
+            break;
+        case kVshRegInput:
+            if (in.index >= 0 && in.index < 16) src = input[in.index];
+            break;
+        case kVshRegContext: {
+            int offset = in.index;
+            if (in.relative && address != nullptr) {
+                offset += static_cast<int>(address[0]);
+            }
+            if (offset >= 0 && offset < 192) src = context[offset];
+            break;
+        }
+        default:
+            break;
+    }
+    if (src == nullptr) {
+        for (int c = 0; c < 4; ++c) out[c] = 0.0F;
+        out[3] = 1.0F;
+        return false;
+    }
+    for (int c = 0; c < 4; ++c) {
+        const float v = src[in.swizzle[c] & 3];
+        out[c] = in.negate ? -v : v;
+    }
+    return true;
+}
+
+void vshWriteOutputs(const VshOutput outRegs[2], const float result[4], float temp[12][4],
+                     float output[13][4], float context[192][4], float* address) noexcept {
+    for (int i = 0; i < 2; ++i) {
+        const VshOutput& o = outRegs[i];
+        if (o.type == kVshRegNone) continue;
+        float* dst = nullptr;
+        switch (o.type) {
+            case kVshRegOutput: if (o.index >= 0 && o.index < 13) dst = output[o.index]; break;
+            case kVshRegTemp: if (o.index >= 0 && o.index < 12) dst = temp[o.index]; break;
+            case kVshRegContext: if (o.index >= 0 && o.index < 192) dst = context[o.index]; break;
+            case kVshRegAddress: dst = address; break;
+            default: break;
+        }
+        if (dst == nullptr) continue;
+        if ((o.writemask & 8U) != 0U) dst[0] = result[0];
+        if ((o.writemask & 4U) != 0U) dst[1] = result[1];
+        if ((o.writemask & 2U) != 0U) dst[2] = result[2];
+        if ((o.writemask & 1U) != 0U) dst[3] = result[3];
+    }
+}
+
 }  // namespace
 
 Nv2aPgraph::Nv2aPgraph(std::size_t guestRamSize) noexcept : ramSize_(guestRamSize) {
@@ -99,6 +446,46 @@ void Nv2aPgraph::reset() noexcept {
     hasFrame_ = false;
     dirty_ = false;
     pendingCount_ = 0;
+
+    for (auto& array : vertexArrays_) {
+        array = VertexArrayFormat{};
+    }
+    for (auto& instruction : program_) {
+        instruction = {0U, 0U, 0U, 0U};
+    }
+    for (auto& constant : constants_) {
+        constant = {0U, 0U, 0U, 0U};
+    }
+    programLoad_ = 0;
+    programStart_ = 0;
+    programLength_ = 0;
+    constantLoad_ = 0;
+    transformExecMode_ = 0;
+    transformRangeMode_ = 0;
+    programCxtWriteEn_ = 0;
+    colorPitch_ = 0;
+    zetaPitch_ = 0;
+    colorDmaInstance_ = 0;
+    zetaDmaInstance_ = 0;
+    colorDmaBase_ = 0;
+    zetaDmaBase_ = 0;
+    guestSurfaceActive_ = false;
+    cullFaceEnable_ = false;
+    cullFace_ = 0x0405U;
+    frontFace_ = 0x0900U;
+    flipStall_ = false;
+    contextInstance_ = 0;
+    contextEngine_ = 0;
+    pgraphIntr_ = 0;
+    pgraphIntrEn_ = 0;
+    nsource_ = 0;
+    trappedAddress_ = 0;
+    trappedDataLow_ = 0;
+    parameterA_ = 0;
+    parameterB_ = 0;
+    pgraphFifo_ = 0;
+    waitingForNop_ = false;
+
     stats_ = PgraphStats{};
 }
 
@@ -264,12 +651,15 @@ void Nv2aPgraph::updateClip() noexcept {
 void Nv2aPgraph::processMethod(std::uint32_t method,
                                std::uint32_t parameter,
                                const GuestMemory& memory) {
+    activeMemory_ = const_cast<GuestMemory*>(&memory);
     switch (method) {
         case kNv097SetSurfaceFormat:
             surfaceFormat_ = parameter;
             return;
         case kNv097SetSurfacePitch:
             surfacePitch_ = parameter;
+            colorPitch_ = parameter & 0xFFFFU;
+            zetaPitch_ = (parameter >> 16) & 0xFFFFU;
             return;
         case kNv097SetSurfaceColorOffset:
             surfaceColorOffset_ = parameter & 0x0FFFFFFFU;
@@ -307,9 +697,11 @@ void Nv2aPgraph::processMethod(std::uint32_t method,
             return;
         case kNv097SetColorClearValue:
             colorClearValue_ = parameter;
+            parameterB_ = parameter;  // pbkit also uses 0x1D90 as PARAMETER_B
             return;
         case kNv097SetZStencilClearValue:
             zstencilClearValue_ = parameter;
+            parameterA_ = parameter;  // pbkit also uses 0x1D8C as PARAMETER_A
             return;
         case kNv097SetClearRectHorizontal:
             clearRectH_ = parameter;
@@ -324,8 +716,67 @@ void Nv2aPgraph::processMethod(std::uint32_t method,
             beginEnd(parameter);
             return;
         case kNv097SetObject:
-        case kNv097NoOperation:
         case kNv097WaitForIdle:
+            return;
+        case kNv097NoOperation:  // 0x0100 NO_OPERATION / FIRE_INTERRUPT
+            if (parameter != 0U) {
+                // A non-zero parameter is a software method call: trap the
+                // method so the guest's PGRAPH DPC (pb_gr_handler) runs the
+                // registered subprogram (PB_SETOUTER / PB_FINISHED / ...).
+                ++stats_.fireInterrupts;
+                trappedAddress_ = 0x0100U;
+                trappedDataLow_ = parameter;
+                nsource_ = kNv2aPgraphNsourceNotification;
+                pgraphIntr_ |= kNv2aPgraphIntrError;
+                waitingForNop_ = true;
+            }
+            return;
+        case kNv097SetFlipRead:
+        case kNv097SetFlipWrite:
+        case kNv097SetFlipModulo:
+        case kNv097FlipIncrementWrite:
+            return;
+        case kNv097FlipStall:
+            return;
+        case kNv097SetCullFaceEnable:
+            cullFaceEnable_ = parameter != 0U;
+            return;
+        case kNv097SetCullFace:
+            cullFace_ = parameter;
+            return;
+        case kNv097SetFrontFace:
+            frontFace_ = parameter;
+            return;
+        case kNv097SetTransformExecutionMode:
+            transformExecMode_ = parameter & 0x3U;
+            transformRangeMode_ = parameter & 0xFFFFFFFCU;
+            return;
+        case kNv097SetTransformProgramCxtWriteEn:
+            programCxtWriteEn_ = parameter;
+            return;
+        case kNv097SetTransformProgramLoad:
+            if (parameter < kNv2aMaxTransformProgramLength) {
+                programLoad_ = parameter;
+            }
+            return;
+        case kNv097SetTransformProgramStart:
+            if (parameter < kNv2aMaxTransformProgramLength) {
+                programStart_ = parameter;
+                programLength_ = 0;
+            }
+            return;
+        case kNv097SetTransformConstantLoad:
+            if (parameter < kNv2aVshConstantCount) {
+                constantLoad_ = parameter;
+            }
+            return;
+        case kNv097LaunchTransformProgram:
+            ++stats_.vshExecutions;  // vertex state shader launch: counted, not executed
+            return;
+        case kNv097DrawArrays:
+            drawArrays(parameter, memory);
+            return;
+        case kNv097InlineArray:
             return;
 
         // Texture slot 0 (slots 1..3 at +0x40.. are parsed and ignored).
@@ -398,7 +849,55 @@ void Nv2aPgraph::processMethod(std::uint32_t method,
         inlineAttributes_[kNv2aVertexAttrTexture0][part] = bitsToFloat(parameter);
         return;
     }
-    // Every other NV097 method is accepted and ignored (not implemented in phase 7).
+    // Phase 14: vertex data array format/offset slots (16 each, 4-byte stride).
+    if (method >= kNv097SetVertexDataArrayFormat &&
+        method < kNv097SetVertexDataArrayFormat + kNv2aVshInputCount * 4U &&
+        ((method - kNv097SetVertexDataArrayFormat) % 4U) == 0U) {
+        const std::uint32_t slot = (method - kNv097SetVertexDataArrayFormat) / 4U;
+        if (slot < kNv2aVshInputCount) {
+            vertexArrays_[slot].format = parameter;
+        }
+        return;
+    }
+    if (method >= kNv097SetVertexDataArrayOffset &&
+        method < kNv097SetVertexDataArrayOffset + kNv2aVshInputCount * 4U &&
+        ((method - kNv097SetVertexDataArrayOffset) % 4U) == 0U) {
+        const std::uint32_t slot = (method - kNv097SetVertexDataArrayOffset) / 4U;
+        if (slot < kNv2aVshInputCount) {
+            vertexArrays_[slot].dmaSelect = (parameter & 0x80000000U) != 0U;
+            vertexArrays_[slot].offset = parameter & 0x7FFFFFFFU;
+        }
+        return;
+    }
+    // Transform program upload: four consecutive method words per instruction
+    // (0xB00..0xB7F: 32 instruction slots; constants start at 0xB80).
+    if (method >= kNv097SetTransformProgram && method < kNv097SetTransformConstant) {
+        const std::uint32_t slot = (method - kNv097SetTransformProgram) / 4U;
+        if (programLoad_ < kNv2aMaxTransformProgramLength) {
+            program_[programLoad_][slot % 4U] = parameter;
+            if (slot % 4U == 3U) {
+                programLoad_++;
+                if (programLoad_ - programStart_ > programLength_ && programLoad_ > programStart_) {
+                    programLength_ = programLoad_ - programStart_;
+                }
+            }
+        }
+        return;
+    }
+    // Transform constants: a constant is four consecutive method words and a
+    // single SET_TRANSFORM_CONSTANT packet may upload many constants at once
+    // (64 method slots = 16 constants; the sample uploads its 4x4 matrix).
+    if (method >= kNv097SetTransformConstant && method < kNv097SetTransformConstant + 0x80U) {
+        const std::uint32_t slot = (method - kNv097SetTransformConstant) / 4U;
+        if (constantLoad_ < kNv2aVshConstantCount) {
+            constants_[constantLoad_][slot % 4U] = parameter;
+            if (slot % 4U == 3U) {
+                constantLoad_++;
+            }
+        }
+        return;
+    }
+    // Every other NV097 method is accepted and ignored (unknown hardware methods).
 }
 
 // --- Primitive assembly -----------------------------------------------------
@@ -636,9 +1135,77 @@ void Nv2aPgraph::clear(std::uint32_t mask) {
             }
         }
     }
+    if (clearColor && guestSurfaceEnabled()) {
+        clearGuestColor(xmin, xmax, ymin, ymax, 0xFF000000U | (colorClearValue_ & 0x00FFFFFFU));
+    }
     hasFrame_ = true;
     dirty_ = true;
     ++stats_.clearCalls;
+}
+
+bool Nv2aPgraph::guestSurfaceEnabled() const noexcept {
+    const std::uint32_t base = guestColorSurfaceOffset();
+    if (base == 0U || colorPitch_ < 4U || colorPitch_ > 8192U) {
+        return false;
+    }
+    if ((surfaceFormat_ & kNv097SurfaceFormatTypeMask) != (0x1U << 8)) {
+        return false;  // only linear PITCH surfaces are rendered into guest RAM
+    }
+    const std::uint64_t end = static_cast<std::uint64_t>(base) +
+                              static_cast<std::uint64_t>(kNv2aPgraphHeight) * colorPitch_;
+    if (end > static_cast<std::uint64_t>(ramSize_)) {
+        return false;
+    }
+    if (activeMemory_ != nullptr && end > static_cast<std::uint64_t>(activeMemory_->size())) {
+        return false;
+    }
+    return true;
+}
+
+void Nv2aPgraph::writeGuestPixel(int x, int y, std::uint32_t argb) noexcept {
+    if (!guestSurfaceEnabled() || activeMemory_ == nullptr) {
+        return;
+    }
+    if (x < 0 || y < 0 || x >= static_cast<int>(kNv2aPgraphWidth) ||
+        y >= static_cast<int>(kNv2aPgraphHeight)) {
+        return;
+    }
+    const std::uint32_t address =
+        guestColorSurfaceOffset() + static_cast<std::uint32_t>(y) * colorPitch_ +
+        static_cast<std::uint32_t>(x) * 4U;
+    std::array<std::byte, 4> raw{};
+    raw[0] = static_cast<std::byte>(argb & 0xFFU);
+    raw[1] = static_cast<std::byte>((argb >> 8) & 0xFFU);
+    raw[2] = static_cast<std::byte>((argb >> 16) & 0xFFU);
+    raw[3] = static_cast<std::byte>((argb >> 24) & 0xFFU);
+    if (activeMemory_->write(address, std::span<const std::byte>(raw.data(), raw.size()))) {
+        guestSurfaceActive_ = true;
+        ++stats_.guestPixelsWritten;
+    }
+}
+
+void Nv2aPgraph::clearGuestColor(std::uint32_t xmin, std::uint32_t xmax, std::uint32_t ymin,
+                                 std::uint32_t ymax, std::uint32_t argb) noexcept {
+    if (!guestSurfaceEnabled() || activeMemory_ == nullptr) {
+        return;
+    }
+    for (std::uint32_t y = ymin; y <= ymax; ++y) {
+        const std::uint32_t row =
+            guestColorSurfaceOffset() + y * colorPitch_;
+        std::vector<std::byte> line(static_cast<std::size_t>(xmax - xmin + 1U) * 4U);
+        for (std::uint32_t x = xmin; x <= xmax; ++x) {
+            const std::size_t o = static_cast<std::size_t>(x - xmin) * 4U;
+            line[o] = static_cast<std::byte>(argb & 0xFFU);
+            line[o + 1U] = static_cast<std::byte>((argb >> 8) & 0xFFU);
+            line[o + 2U] = static_cast<std::byte>((argb >> 16) & 0xFFU);
+            line[o + 3U] = static_cast<std::byte>((argb >> 24) & 0xFFU);
+        }
+        if (activeMemory_->write(row + xmin * 4U, std::span<const std::byte>(line.data(), line.size()))) {
+            ++stats_.guestPixelsWritten;
+        }
+    }
+    guestSurfaceActive_ = true;
+    ++stats_.guestClears;
 }
 
 void Nv2aPgraph::writeShadedPixel(int x, int y, std::uint32_t argb, float z) noexcept {
@@ -671,6 +1238,9 @@ void Nv2aPgraph::writeShadedPixel(int x, int y, std::uint32_t argb, float z) noe
     }
     dst |= 0xFF000000U;
     ++stats_.shadedPixels;
+    if (guestSurfaceEnabled()) {
+        writeGuestPixel(x, y, color);
+    }
 }
 
 std::uint32_t Nv2aPgraph::colorPixel(std::uint32_t x, std::uint32_t y) const noexcept {
@@ -696,7 +1266,6 @@ void Nv2aPgraph::drawTriangle(const PgraphVertex& a,
     ensureSurface();
     hasFrame_ = true;
     dirty_ = true;
-    ++stats_.triangles;
 
     const double ax = static_cast<double>(a.x);
     const double ay = static_cast<double>(a.y);
@@ -708,6 +1277,19 @@ void Nv2aPgraph::drawTriangle(const PgraphVertex& a,
     if (std::fabs(area) < 1e-9) {
         return;  // degenerate
     }
+    if (cullFaceEnable_) {
+        // In y-down screen space a clockwise clip-space triangle has area > 0.
+        const bool ccw = area < 0.0;
+        const bool frontIsCw = frontFace_ == 0x0900U;
+        const bool frontFacing = (ccw != frontIsCw);
+        const std::uint32_t mode = cullFace_ & 0x0FFFU;
+        const bool cullFront = (mode == 0x404U) || (mode == 0x408U);  // GL_FRONT / FRONT_AND_BACK
+        const bool cullBack = (mode == 0x405U) || (mode == 0x408U);   // GL_BACK  / FRONT_AND_BACK
+        if ((!frontFacing && cullBack) || (frontFacing && cullFront)) {
+            return;
+        }
+    }
+    ++stats_.triangles;
 
     const double minXd = std::min(ax, std::min(bx, cx));
     const double maxXd = std::max(ax, std::max(bx, cx));
@@ -1048,6 +1630,221 @@ bool Nv2aPgraph::sampleTexture(const GuestMemory& memory,
     };
     outArgb = 0xFF000000U | (blendChannel(16) << 16) | (blendChannel(8) << 8) | blendChannel(0);
     return true;
+}
+
+// --- Phase 14: PGRAPH MMIO, array draws, vertex program ---------------------
+
+bool Nv2aPgraph::dmaBlocked() const noexcept {
+    return (pgraphFifo_ & kNv2aPgraphFifoAccess) == 0U || waitingForNop_;
+}
+
+bool Nv2aPgraph::mmioRead(std::uint32_t offset, std::uint32_t& value) const noexcept {
+    switch (offset) {
+        case kNv2aOffPgraphIntr: value = pgraphIntr_; return true;
+        case kNv2aOffPgraphIntrEn: value = pgraphIntrEn_; return true;
+        case kNv2aOffPgraphNsource: value = nsource_; return true;
+        case kNv2aOffPgraphStatus: value = 0U; return true;
+        case kNv2aOffPgraphTrappedAddr: value = trappedAddress_; return true;
+        case kNv2aOffPgraphTrappedDataLow: value = trappedDataLow_; return true;
+        case kNv2aOffPgraphFifo: value = pgraphFifo_; return true;
+        case kNv2aOffPgraphParameterA: value = parameterA_; return true;
+        case kNv2aOffPgraphParameterB: value = parameterB_; return true;
+        default: return false;
+    }
+}
+
+bool Nv2aPgraph::mmioWrite(std::uint32_t offset, std::uint32_t value) noexcept {
+    switch (offset) {
+        case kNv2aOffPgraphIntr:
+            pgraphIntr_ &= ~value;
+            if ((pgraphIntr_ & kNv2aPgraphIntrError) == 0U) {
+                waitingForNop_ = false;
+            }
+            return true;
+        case kNv2aOffPgraphIntrEn:
+            pgraphIntrEn_ = value;
+            return true;
+        case kNv2aOffPgraphFifo:
+            pgraphFifo_ = value;
+            return true;
+        case kNv2aOffPgraphParameterA:
+            parameterA_ = value;
+            return true;
+        case kNv2aOffPgraphParameterB:
+            parameterB_ = value;
+            return true;
+        case kNv2aOffPgraphStatus:
+        case kNv2aOffPgraphNsource:
+        case kNv2aOffPgraphTrappedAddr:
+        case kNv2aOffPgraphTrappedDataLow:
+            return true;  // read-only / read-mostly status registers
+        default:
+            return false;
+    }
+}
+
+bool Nv2aPgraph::fetchVertexArray(std::uint32_t vertexIndex,
+                                  const GuestMemory& memory,
+                                  float input[16][4]) const noexcept {
+    for (std::uint32_t attr = 0; attr < kNv2aVshInputCount; ++attr) {
+        input[attr][0] = 0.0F;
+        input[attr][1] = 0.0F;
+        input[attr][2] = 0.0F;
+        input[attr][3] = 1.0F;
+    }
+    ++const_cast<Nv2aPgraph*>(this)->stats_.vertexFetches;
+    for (std::uint32_t attr = 0; attr < kNv2aVshInputCount; ++attr) {
+        const VertexArrayFormat& array = vertexArrays_[attr];
+        const std::uint32_t type = array.format & kNv097VertexArrayFormatTypeMask;
+        const std::uint32_t size = (array.format & kNv097VertexArrayFormatSizeMask) >>
+                                   kNv097VertexArrayFormatSizeShift;
+        const std::uint32_t stride = array.format >> kNv097VertexArrayFormatStrideShift;
+        if (size == 0U) {
+            continue;  // attribute not supplied by an array
+        }
+        std::uint32_t elementSize = 4U;
+        if (type == kNv097VertexArrayFormatTypeS32K) {
+            elementSize = 2U;
+        } else if (type != kNv097VertexArrayFormatTypeF && type != 1U) {
+            continue;  // unsupported packed format: keep default value
+        }
+        const std::uint32_t address = array.offset + vertexIndex * stride;
+        for (std::uint32_t c = 0; c < size && c < 4U; ++c) {
+            const std::uint32_t componentAddress = address + c * elementSize;
+            if (elementSize == 4U) {
+                std::array<std::byte, 4> raw{};
+                if (!memory.read(componentAddress, std::span<std::byte>(raw.data(), raw.size()))) {
+                    return false;
+                }
+                const std::uint32_t bits =
+                    static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[0])) |
+                    (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[1])) << 8) |
+                    (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[2])) << 16) |
+                    (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[3])) << 24);
+                if (type == kNv097VertexArrayFormatTypeF) {
+                    input[attr][c] = bitsToFloat(bits);
+                } else if (type == 1U) {  // S1 (signed 16-bit fixed point <= 1, little pair)
+                    const std::int16_t low = static_cast<std::int16_t>(bits & 0xFFFFU);
+                    input[attr][c] = std::max(-1.0F, static_cast<float>(low) / 32767.0F);
+                }
+            } else {
+                std::array<std::byte, 2> raw{};
+                if (!memory.read(componentAddress, std::span<std::byte>(raw.data(), raw.size()))) {
+                    return false;
+                }
+                const std::int16_t value = static_cast<std::int16_t>(
+                    static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(raw[0])) |
+                    (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(raw[1])) << 8));
+                input[attr][c] = static_cast<float>(value);
+            }
+        }
+        // Missing components keep the NV2A default (0, 0, 0, 1); only the
+        // last supplied component is promoted to 1.0 when size < 4 and the
+        // attribute is colour/diffuse style? The hardware pads with the
+        // defaults above (w = 1).
+    }
+    return true;
+}
+
+bool Nv2aPgraph::runTransformProgram(const float input[16][4], float output[13][4]) noexcept {
+    if (programStart_ >= kNv2aMaxTransformProgramLength) {
+        return false;
+    }
+    float temp[12][4] = {};
+    float context[192][4] = {};
+    for (std::uint32_t i = 0; i < kNv2aVshConstantCount; ++i) {
+        for (int c = 0; c < 4; ++c) {
+            context[i][c] = bitsToFloat(constants_[i][static_cast<std::size_t>(c)]);
+        }
+    }
+    for (std::uint32_t i = 0; i < kNv2aVshOutputCount; ++i) {
+        output[i][0] = 0.0F;
+        output[i][1] = 0.0F;
+        output[i][2] = 0.0F;
+        output[i][3] = 1.0F;
+    }
+    float address[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+    bool finished = false;
+    std::uint32_t instructions = 0;
+    for (std::uint32_t slot = programStart_; slot < kNv2aMaxTransformProgramLength; ++slot) {
+        VshOperation mac, ilu;
+        bool isFinal = false;
+        vshParseStep(program_[slot].data(), mac, ilu, isFinal);
+        if (mac.opcode != kVshNop || ilu.opcode != kVshNop) {
+            float macInputs[3][4] = {};
+            float iluInput[4] = {};
+            for (int i = 0; i < 3; ++i) {
+                vshFetchInput(mac.inputs[i], input, temp, output, context, address, macInputs[i]);
+            }
+            vshFetchInput(ilu.inputs[0], input, temp, output, context, address, iluInput);
+            if (mac.opcode != kVshNop) {
+                float result[4] = {};
+                vshMacOp(mac.opcode, macInputs, result, address);
+                vshWriteOutputs(mac.outputs, result, temp, output, context, address);
+            }
+            if (ilu.opcode != kVshNop) {
+                float result[4] = {};
+                vshIluOp(ilu.opcode, iluInput, result);
+                vshWriteOutputs(ilu.outputs, result, temp, output, context, address);
+            }
+            ++instructions;
+        }
+        if (isFinal) {
+            finished = true;
+            break;
+        }
+    }
+    ++stats_.vshExecutions;
+    stats_.vshInstructions += instructions;
+    // Note: context writes to program constants are kept local to this vertex.
+    return finished;
+}
+
+void Nv2aPgraph::drawArrays(std::uint32_t parameter, const GuestMemory& memory) {
+    ++stats_.drawArraysCalls;
+    const std::uint32_t count = ((parameter >> 24) & 0xFFU) + 1U;
+    const std::uint32_t start = parameter & 0x00FFFFFFU;
+    if (primitive_ == PgraphPrimitive::End) {
+        return;
+    }
+    if (count > 256U) {
+        return;  // safety bound for malformed DRAW_ARRAYS
+    }
+    activeMemory_ = const_cast<GuestMemory*>(&memory);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        float input[16][4];
+        if (!fetchVertexArray(start + i, memory, input)) {
+            return;
+        }
+        PgraphVertex vertex;
+        float out[13][4];
+        if (transformExecMode_ == kNv097TransformExecModeProgram && runTransformProgram(input, out)) {
+            vertex.x = out[0][0];
+            vertex.y = out[0][1];
+            // NV2A vertex programs emit screen-space xy and depth scaled to the
+            // 24-bit zeta range (clipRange.y = 0xFFFFFF for Z24S8).
+            vertex.z = out[0][2] / 16777215.0F;
+            vertex.w = 1.0F;
+            vertex.r = clamp01(out[3][0]);
+            vertex.g = clamp01(out[3][1]);
+            vertex.b = clamp01(out[3][2]);
+            vertex.a = clamp01(out[3][3]);
+            vertex.u = out[9][0];
+            vertex.v = out[9][1];
+        } else {
+            vertex.x = input[0][0];
+            vertex.y = input[0][1];
+            vertex.z = input[0][2];
+            vertex.w = (input[0][3] > 0.0F) ? input[0][3] : 1.0F;
+            vertex.r = clamp01(input[3][0]);
+            vertex.g = clamp01(input[3][1]);
+            vertex.b = clamp01(input[3][2]);
+            vertex.a = clamp01(input[3][3]);
+            vertex.u = input[9][0];
+            vertex.v = input[9][1];
+        }
+        appendVertex(vertex, &memory);
+    }
 }
 
 // --- Presentation -----------------------------------------------------------
