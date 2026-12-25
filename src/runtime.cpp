@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "cairn/savestate.hpp"
 #include "cairn/xbe.hpp"
 
 namespace cairn {
@@ -381,6 +382,10 @@ struct RuntimeSession::Impl {
             result.logs = hle->logs();
             result.logsDropped = hle->droppedLogs();
         }
+        // Phase 10: flush persisted T:/U: saves when the session stops.
+        if (vfs) {
+            vfs->flushSaves();
+        }
         progress.steps.store(result.steps);
         progress.eip.store(result.eip);
         progress.eax.store(result.eax);
@@ -396,12 +401,18 @@ RuntimeSession::~RuntimeSession() {
     if (impl_) {
         impl_->stopRequested.store(true);
         impl_->running.store(false);
+        if (impl_->vfs) {
+            impl_->vfs->flushSaves();
+        }
     }
 }
 
 bool RuntimeSession::start(const ByteReader& reader,
                            const std::string& displayName,
                            std::string* error) {
+    if (impl_->vfs) {
+        impl_->vfs->flushSaves();
+    }
     impl_->vfs.reset();
     impl_->ownedReader.reset();
     return startFromReader(reader, displayName, error);
@@ -432,6 +443,9 @@ bool RuntimeSession::startFromReader(const ByteReader& reader,
                                      const std::string& displayName,
                                      std::string* error) {
     std::lock_guard<std::mutex> lock(impl_->stepMutex);
+    if (impl_->vfs) {
+        impl_->vfs->flushSaves();  // persist the previous session's T:/U: changes
+    }
     impl_->running.store(false);
     impl_->stopRequested.store(false);
     impl_->progress.running.store(false);
@@ -769,6 +783,87 @@ std::vector<std::string> RuntimeSession::drainNewLogs() {
         impl_->drainedLogs = all.size();
     }
     return out;
+}
+
+// --- Phase 10: save states and raw session state accessors ---------------
+
+bool RuntimeSession::isLoaded() const noexcept {
+    return impl_->loaded;
+}
+
+CpuState& RuntimeSession::cpu() noexcept {
+    return impl_->cpu;
+}
+
+const CpuState& RuntimeSession::cpu() const noexcept {
+    return impl_->cpu;
+}
+
+GuestMemory& RuntimeSession::memory() noexcept {
+    return *impl_->memory;
+}
+
+const GuestMemory& RuntimeSession::memory() const noexcept {
+    return *impl_->memory;
+}
+
+KernelHle& RuntimeSession::kernel() noexcept {
+    return *impl_->hle;
+}
+
+const KernelHle& RuntimeSession::kernel() const noexcept {
+    return *impl_->hle;
+}
+
+std::uint64_t RuntimeSession::executedSteps() const noexcept {
+    return impl_->steps;
+}
+
+void RuntimeSession::setExecutedSteps(std::uint64_t steps) noexcept {
+    impl_->steps = steps;
+}
+
+bool RuntimeSession::saveState(std::vector<std::uint8_t>& outBytes, std::string* error) {
+    std::lock_guard<std::mutex> lock(impl_->stepMutex);
+    if (!impl_->loaded || !impl_->hle || !impl_->interpreter) {
+        if (error != nullptr) {
+            *error = "no loaded session to save";
+        }
+        return false;
+    }
+    return cairn::saveState(*this, outBytes, error);
+}
+
+bool RuntimeSession::loadState(std::span<const std::uint8_t> bytes, std::string* error) {
+    std::lock_guard<std::mutex> lock(impl_->stepMutex);
+    if (!impl_->loaded || !impl_->hle || !impl_->interpreter) {
+        if (error != nullptr) {
+            *error = "no loaded session to load into";
+        }
+        return false;
+    }
+    // cairn::loadState validates everything first, restores the state and
+    // calls notifyStateLoaded() to re-arm the session for stepping.
+    return cairn::loadState(*this, bytes, error);
+}
+
+void RuntimeSession::notifyStateLoaded(std::uint64_t restoredSteps) noexcept {
+    impl_->steps = restoredSteps;
+    impl_->stopRequested.store(false);
+    impl_->running.store(true);
+    impl_->result.steps = impl_->steps;
+    impl_->result.eip = impl_->cpu.eip;
+    impl_->result.eax = impl_->cpu.eax;
+    impl_->result.finalEsp = impl_->cpu.esp;
+    impl_->result.exitReason = exitReasonToString(ExitReason::None);
+    impl_->result.halted = false;
+    impl_->result.error.clear();
+    impl_->result.kernelCalls =
+        impl_->hle ? static_cast<std::uint32_t>(impl_->hle->kernelCalls()) : 0U;
+    impl_->progress.steps.store(impl_->steps);
+    impl_->progress.eip.store(impl_->cpu.eip);
+    impl_->progress.eax.store(impl_->cpu.eax);
+    impl_->progress.running.store(true);
 }
 
 }  // namespace cairn

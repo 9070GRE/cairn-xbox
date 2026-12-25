@@ -263,4 +263,83 @@ void Nv2a2D::reset() noexcept {
     scratch_.clear();
 }
 
+Nv2a2DState Nv2a2D::saveState() const {
+    Nv2a2DState state;
+    state.pcrtcIntr = pcrtcIntr_;
+    state.pcrtcIntrEn = pcrtcIntrEn_;
+    state.pcrtcStart = pcrtcStart_;
+    state.pfbCfg0 = pfbCfg0_;
+    state.width = width_;
+    state.height = height_;
+    state.enabled = enabled_;
+    state.dirty = dirty_;
+    state.pfifoDmaPut = pfifoDmaPut_;
+    state.pfifoDmaGet = pfifoDmaGet_;
+    state.pushBufferAddress = pushBufferAddress_;
+    state.pushBufferLength = pushBufferLength_;
+    state.pramdac = pramdac_;
+    state.misc.reserve(miscCount_);
+    for (std::size_t i = 0; i < miscCount_; ++i) {
+        state.misc.emplace_back(misc_[i].first, misc_[i].second);
+    }
+    return state;
+}
+
+bool Nv2a2D::isValidState(const Nv2a2DState& state, std::size_t guestRamSize) noexcept {
+    if (state.width < kNv2aMinFbWidth || state.width > kNv2aMaxFbWidth) {
+        return false;
+    }
+    if (state.height < kNv2aMinFbHeight || state.height > kNv2aMaxFbHeight) {
+        return false;
+    }
+    if ((state.pcrtcStart & ~kNv2aStartMask) != 0U) {
+        return false;  // must already be masked/aligned like a written register
+    }
+    if (state.enabled) {
+        const std::uint64_t end = static_cast<std::uint64_t>(state.pcrtcStart) +
+                                  static_cast<std::uint64_t>(state.width) * state.height * 4ULL;
+        if (end > static_cast<std::uint64_t>(guestRamSize)) {
+            return false;
+        }
+    }
+    if (state.misc.size() > kMaxMiscRegisters) {
+        return false;
+    }
+    for (const auto& entry : state.misc) {
+        // Misc stubs only live inside the NV2A aperture at 4-byte aligned
+        // offsets; anything else cannot have come from a real register write.
+        if (!isMmioAddress(entry.first) || (entry.first & 3U) != 0U) {
+            return false;
+        }
+    }
+    if ((state.pushBufferAddress & 3U) != 0U) {
+        return false;
+    }
+    return true;
+}
+
+bool Nv2a2D::restoreState(const Nv2a2DState& state) noexcept {
+    if (!isValidState(state, ramSize_)) {
+        return false;
+    }
+    pcrtcIntr_ = state.pcrtcIntr;
+    pcrtcIntrEn_ = state.pcrtcIntrEn;
+    pcrtcStart_ = state.pcrtcStart;
+    pfbCfg0_ = state.pfbCfg0;
+    width_ = state.width;
+    height_ = state.height;
+    enabled_ = state.enabled;
+    dirty_ = state.dirty;
+    pfifoDmaPut_ = state.pfifoDmaPut;
+    pfifoDmaGet_ = state.pfifoDmaGet;
+    pushBufferAddress_ = state.pushBufferAddress;
+    pushBufferLength_ = state.pushBufferLength;
+    pramdac_ = state.pramdac;
+    miscCount_ = state.misc.size();
+    for (std::size_t i = 0; i < miscCount_; ++i) {
+        misc_[i] = state.misc[i];
+    }
+    return true;
+}
+
 }  // namespace cairn

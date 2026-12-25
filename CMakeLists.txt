@@ -14,6 +14,7 @@ add_library(cairn_core STATIC
     src/block_cache.cpp
     src/kernel_hle.cpp
     src/runtime.cpp
+    src/savestate.cpp
     src/audio.cpp
     src/input.cpp
     src/display.cpp

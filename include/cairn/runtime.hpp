@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -168,6 +169,37 @@ public:
 
     // Returns DbgPrint/[HLE]/[XID]/[FB] lines appended since the last drain.
     [[nodiscard]] std::vector<std::string> drainNewLogs();
+
+    // --- Phase 10: save states and persistent save support -----------------
+    //
+    // saveState()/loadState() serialize and restore the complete guest state
+    // (CPU registers, sparse guest RAM, NV2A 2D registers, HLE heap/events,
+    // VFS T:/U: files and handles, CRC-32; see cairn/savestate.hpp). Both take
+    // the session step lock, so they are safe to call from the UI thread while
+    // another thread is stepping. loadState() rejects an invalid or foreign
+    // snapshot without changing the session and re-arms the session for
+    // stepping after a successful restore.
+    [[nodiscard]] bool saveState(std::vector<std::uint8_t>& outBytes, std::string* error = nullptr);
+    [[nodiscard]] bool loadState(std::span<const std::uint8_t> bytes, std::string* error = nullptr);
+
+    // Raw accessors used by cairn/savestate.hpp and host tests. Valid after a
+    // successful start() (isLoaded() is true); cpu()/memory()/kernel() are
+    // live references into the session.
+    [[nodiscard]] bool isLoaded() const noexcept;
+    [[nodiscard]] CpuState& cpu() noexcept;
+    [[nodiscard]] const CpuState& cpu() const noexcept;
+    [[nodiscard]] GuestMemory& memory() noexcept;
+    [[nodiscard]] const GuestMemory& memory() const noexcept;
+    [[nodiscard]] KernelHle& kernel() noexcept;
+    [[nodiscard]] const KernelHle& kernel() const noexcept;
+    [[nodiscard]] std::uint64_t executedSteps() const noexcept;
+    void setExecutedSteps(std::uint64_t steps) noexcept;
+    // Called by cairn::loadState after a successful restore: marks the session
+    // running again (stop flag cleared, exit result cleared, progress updated)
+    // so the restored CPU state can be stepped. No lock is taken; the member
+    // loadState() holds the session lock and single-threaded tests call the
+    // free function directly.
+    void notifyStateLoaded(std::uint64_t restoredSteps) noexcept;
 
 private:
     [[nodiscard]] bool startFromReader(const ByteReader& reader,

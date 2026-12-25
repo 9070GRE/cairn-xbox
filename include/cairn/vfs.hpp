@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
@@ -94,12 +95,21 @@ struct VfsIoResult {
 // Optional host persistence hook. Not installed by default (T:/U: stay
 // in-memory only); a desktop build or the Android app can attach one later to
 // mirror saves to a host directory.
+//
+// Phase 10: HostSaveStore below is the concrete directory backend. The hook
+// gained optional removal/flush notifications (default no-ops, so existing
+// hook implementations keep compiling unchanged).
 class VfsSaveHook {
 public:
     virtual ~VfsSaveHook() = default;
     virtual void onFileSaved(char drive,
                              const std::string& relativePath,
                              std::span<const std::byte> data) = 0;
+    virtual void onFileRemoved(char drive, const std::string& relativePath) {
+        (void)drive;
+        (void)relativePath;
+    }
+    virtual void onFlush() {}
 };
 
 class VirtualFileSystem final {
@@ -147,6 +157,53 @@ public:
     [[nodiscard]] std::size_t memoryFileCount(char drive) const noexcept;
 
     void setSaveHook(VfsSaveHook* hook) noexcept { saveHook_ = hook; }
+    [[nodiscard]] VfsSaveHook* saveHook() const noexcept { return saveHook_; }
+
+    // Phase 10: loads a host-persisted file (T:\ or U:\) directly into the
+    // in-memory store without notifying the save hook. relativePath uses '/'
+    // separators and is normalized with the usual Xbox path rules (escapes
+    // rejected, 16 MiB cap). Existing entries with the same canonical path are
+    // replaced. Used by HostSaveStore::loadInto() at session start.
+    [[nodiscard]] bool importMemoryFile(char drive,
+                                        const std::string& relativePath,
+                                        std::span<const std::byte> data,
+                                        std::string* error = nullptr);
+
+    // Tells the attached save hook to flush pending changes (called when a
+    // session stops or restarts). HostSaveStore writes atomically per change,
+    // so its onFlush() is a cheap no-op counter.
+    void flushSaves();
+
+    // Phase-10 save-state snapshot of the mutable T:/U: memory store plus the
+    // open handle table (D:\ index and the disc reader stay untouched).
+    struct SnapshotFile {
+        char drive = 0;  // 'T' or 'U'
+        std::string path;         // canonical lowercase relative path
+        std::string displayPath;  // original case with '\\' separators
+        std::vector<std::byte> data;
+    };
+    struct SnapshotDir {
+        char drive = 0;
+        std::string path;
+    };
+    struct SnapshotHandle {
+        std::uint32_t handle = 0;
+        char drive = 0;
+        std::string path;
+        bool writable = false;
+        std::uint64_t position = 0;
+        std::uint64_t discOffset = 0;
+        std::uint64_t discSize = 0;
+    };
+    struct Snapshot {
+        std::vector<SnapshotFile> files;
+        std::vector<SnapshotDir> dirs;
+        std::vector<SnapshotHandle> handles;
+    };
+    [[nodiscard]] Snapshot saveMemoryState() const;
+    // Validates the whole snapshot before touching anything.
+    [[nodiscard]] bool isValidMemoryState(const Snapshot& snapshot, std::string* error = nullptr) const;
+    bool restoreMemoryState(const Snapshot& snapshot, std::string* error = nullptr);
 
 private:
     struct MemoryFile {
@@ -186,6 +243,108 @@ private:
     std::string discError_;
     std::map<std::uint32_t, Handle> handles_;
     VfsSaveHook* saveHook_ = nullptr;
+};
+
+// Phase 10: lightweight host-directory save backend (T:\ / U:\ persistence).
+//
+// Layout:  <root>/<TitleID>/T/<canonical relative path...>
+//          <root>/<TitleID>/U/<canonical relative path...>
+//
+// * Every T:/U: change reported through VfsSaveHook is written atomically
+//   (write <file>.tmp, then rename over the target) - a crash never leaves a
+//   half-written save. Files are capped at the same 16 MiB as the in-memory VFS.
+// * Guest-controlled paths are canonicalized by VirtualFileSystem before they
+//   reach the store; the store re-checks every relative path (no "..", no
+//   absolute paths, no '\\' or drive/stream characters), so a crafted save name
+//   can never escape <root>/<TitleID>/T|U.
+// * Title IDs / game keys must be 1..32 ASCII letters, digits, '_' or '-' (the
+//   XBE certificate's 8-digit hex Title ID is the normal case; the Android app
+//   falls back to a sanitized file-name key when an image has no Title ID) and
+//   the root path must not contain a ".." component.
+// * loadInto() imports persisted files into a VirtualFileSystem before the
+//   guest starts (Android calls it from nativeStartSessionFd).
+class HostSaveStore final : public VfsSaveHook {
+public:
+    HostSaveStore() = default;
+    ~HostSaveStore() override = default;
+    HostSaveStore(const HostSaveStore&) = delete;
+    HostSaveStore& operator=(const HostSaveStore&) = delete;
+
+    static constexpr std::size_t kMaxFileBytes = static_cast<std::size_t>(kVfsMaxMemoryFileSize);
+    static constexpr std::size_t kMaxTitleIdLength = 32;
+
+    [[nodiscard]] static bool isValidTitleId(const std::string& titleIdHex) noexcept;
+    [[nodiscard]] static bool isSafeRelativePath(const std::string& relativePath) noexcept;
+
+    // Selects <rootPath>/<TITLEID>/ and creates its T and U subdirectories.
+    // titleIdHex accepts 1..32 ASCII letters/digits/'_'/'-' (8-hex Title ID in
+    // practice; the key is uppercased). Returns false (and keeps the previous
+    // configuration) on invalid input.
+    [[nodiscard]] bool setSaveRoot(const std::string& rootPath, const std::string& titleIdHex);
+    void reset() noexcept;
+    [[nodiscard]] bool configured() const noexcept;
+    [[nodiscard]] const std::string& rootPath() const noexcept { return rootPath_; }
+    [[nodiscard]] const std::string& titleId() const noexcept { return titleId_; }
+    [[nodiscard]] std::string driveDirectory(char drive) const;
+
+    // VfsSaveHook: mirror every changed / removed file to the host directory.
+    void onFileSaved(char drive,
+                     const std::string& relativePath,
+                     std::span<const std::byte> data) override;
+    void onFileRemoved(char drive, const std::string& relativePath) override;
+    void onFlush() override;
+
+    // Direct directory operations (also used by the hook and the tests).
+    [[nodiscard]] bool writeHostFile(char drive,
+                                     const std::string& relativePath,
+                                     std::span<const std::byte> data,
+                                     std::string* error = nullptr);
+    [[nodiscard]] bool readHostFile(char drive,
+                                    const std::string& relativePath,
+                                    std::vector<std::byte>& out,
+                                    std::string* error = nullptr) const;
+    [[nodiscard]] bool removeHostFile(char drive,
+                                      const std::string& relativePath,
+                                      std::string* error = nullptr);
+    [[nodiscard]] std::vector<std::string> listHostFiles(char drive) const;
+
+    // Imports every persisted file below <dir>/T and <dir>/U into the VFS via
+    // importMemoryFile(). Oversized, unsafe or unreadable entries are skipped
+    // and reported in *error / rejectedWrites. Returns files imported.
+    [[nodiscard]] std::size_t loadInto(VirtualFileSystem& vfs, std::string* error = nullptr);
+
+    [[nodiscard]] std::uint64_t filesWritten() const noexcept { return filesWritten_; }
+    [[nodiscard]] std::uint64_t filesLoaded() const noexcept { return filesLoaded_; }
+    [[nodiscard]] std::uint64_t filesRemoved() const noexcept { return filesRemoved_; }
+    [[nodiscard]] std::uint64_t bytesWritten() const noexcept { return bytesWritten_; }
+    [[nodiscard]] std::uint32_t rejectedWrites() const noexcept { return rejectedWrites_; }
+    [[nodiscard]] std::uint64_t flushes() const noexcept { return flushes_; }
+    [[nodiscard]] const std::string& lastError() const noexcept { return lastError_; }
+
+private:
+    [[nodiscard]] bool writeHostFileLocked(char drive,
+                                           const std::string& relativePath,
+                                           std::span<const std::byte> data,
+                                           std::string* error);
+    [[nodiscard]] bool readHostFileLocked(char drive,
+                                          const std::string& relativePath,
+                                          std::vector<std::byte>& out,
+                                          std::string* error) const;
+    [[nodiscard]] bool removeHostFileLocked(char drive,
+                                            const std::string& relativePath,
+                                            std::string* error);
+
+    mutable std::mutex mutex_;
+    std::string rootPath_;
+    std::string titleId_;
+    std::string saveDir_;  // <rootPath>/<TITLEID>
+    std::string lastError_;
+    std::uint64_t filesWritten_ = 0;
+    std::uint64_t filesLoaded_ = 0;
+    std::uint64_t filesRemoved_ = 0;
+    std::uint64_t bytesWritten_ = 0;
+    std::uint32_t rejectedWrites_ = 0;
+    std::uint64_t flushes_ = 0;
 };
 
 }  // namespace cairn

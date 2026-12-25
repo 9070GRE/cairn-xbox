@@ -84,4 +84,19 @@ public final class NativeBridge {
     // Turns the x86 basic-block decode cache ON/OFF for the running session
     // (and remembers it for the next session).
     public static native void nativeSetBlockCacheEnabled(boolean enabled);
+
+    // --- Phase 10: persistent T:/U: saves and save states (CRNS v1) ---
+
+    // Host directory for persistent saves (getFilesDir()/saves). The next
+    // nativeStartSessionFd creates <root>/<TitleID>/T and U, imports persisted
+    // files into the VFS and attaches the atomic HostSaveStore save hook.
+    public static native void nativeSetSaveRoot(String path);
+
+    // Saves the complete live session state to filePath (atomic temp+rename).
+    // Returns true only when the state file was written.
+    public static native boolean nativeSaveState(String filePath);
+
+    // Loads a save state file into the live session. Corrupt/foreign files are
+    // rejected without changing the session. Returns true when restored.
+    public static native boolean nativeLoadState(String filePath);
 }

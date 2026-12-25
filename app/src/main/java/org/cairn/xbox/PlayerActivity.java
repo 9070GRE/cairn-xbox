@@ -47,6 +47,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -85,6 +86,9 @@ public final class PlayerActivity extends Activity {
     public static final String EXTRA_URI = "org.cairn.xbox.extra.URI";
     public static final String EXTRA_NAME = "org.cairn.xbox.extra.NAME";
     public static final String EXTRA_DEMO = "org.cairn.xbox.extra.DEMO";
+    // Phase 10: inspected Title ID, used as the per-game profile key and the
+    // persistent save directory key (falls back to a sanitized file name).
+    public static final String EXTRA_TITLE_ID = "org.cairn.xbox.extra.TITLE_ID";
 
     private static final String TAG = "CAIRNX";
     private static final int TARGET_FPS = 30;
@@ -113,6 +117,12 @@ public final class PlayerActivity extends Activity {
     private static final String KEY_AUDIO_VOLUME = "audio_volume_percent";
     // Phase 9: x86 basic-block decode cache ON/OFF (quick-menu video dialog).
     private static final String KEY_BLOCK_CACHE = "x86_block_cache_enabled";
+    // Phase 10: per-game override profile (video + audio + block cache) keyed
+    // by Title ID (or sanitized file name) and one-slot save state per game.
+    private static final String KEY_PROFILE_PREFIX = "profile_override_";
+    private static final String PROFILE_OVERRIDE_VERSION = "v1";
+    private static final String SAVE_STATE_DIR = "states";
+    private static final String SAVE_STATE_EXT = ".crns";
 
     // Must stay in sync with cairn::VideoSettings::targetSize() in
     // include/cairn/video_settings.hpp (4:3 sizes and 16:9 wide sizes).
@@ -154,6 +164,11 @@ public final class PlayerActivity extends Activity {
     private Uri gameUri;
     private String displayName = "";
     private boolean demoMode = false;
+    // Phase 10: Title ID / file-name profile key and save-state slot id.
+    private String titleIdExtra = "";
+    private String profileId = "";
+    private String profileOverrideKey = "";
+    private volatile boolean profileOverrideActive = false;
     private int safeTopInset = 0;
     private volatile boolean crashDialogShown = false;
 
@@ -255,6 +270,12 @@ public final class PlayerActivity extends Activity {
                 displayName = (extraName == null || extraName.isEmpty())
                         ? getString(R.string.fallback_selected_file) : extraName;
             }
+            // Phase 10: per-game profile key (Title ID preferred, sanitized
+            // file name fallback; demo preview uses the fixed PREVIEW key).
+            final String extraTitleId = intent == null ? null : intent.getStringExtra(EXTRA_TITLE_ID);
+            titleIdExtra = extraTitleId == null ? "" : extraTitleId;
+            profileId = demoMode ? "PREVIEW" : buildProfileId(titleIdExtra, displayName);
+            profileOverrideKey = KEY_PROFILE_PREFIX + profileId;
 
             final SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
             virtualEnabled = prefs.getBoolean(KEY_VIRTUAL_CONTROLLER, true);
@@ -268,12 +289,23 @@ public final class PlayerActivity extends Activity {
             videoFrameInterp = prefs.getBoolean(KEY_VIDEO_INTERP, false);
             videoFilter = clampInt(prefs.getInt(KEY_VIDEO_FILTER, 0), 0, 2);
             videoWidescreen = prefs.getBoolean(KEY_VIDEO_WIDESCREEN, false);
-            applyVideoSettingsToNative();
             audioMuted = prefs.getBoolean(KEY_AUDIO_MUTED, false);
             audioVolumePercent = clampInt(prefs.getInt(KEY_AUDIO_VOLUME, 100), 0, 100);
-            applyAudioSettingsToNative();
             blockCacheEnabled = prefs.getBoolean(KEY_BLOCK_CACHE, true);
+            // Phase 10: a stored per-game override (profile_override_<id>) is
+            // applied automatically when this game runs.
+            profileOverrideActive = false;
+            applyProfileOverrideIfPresent(prefs);
+            applyVideoSettingsToNative();
+            applyAudioSettingsToNative();
             applyBlockCacheToNative();
+            // Phase 10: persistent T:/U: saves live under files/saves/<id>/.
+            try {
+                final File savesDir = new File(getFilesDir(), "saves");
+                NativeBridge.nativeSetSaveRoot(savesDir.getAbsolutePath());
+            } catch (Throwable error) {
+                Log.w(TAG, "nativeSetSaveRoot failed", error);
+            }
 
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
@@ -926,15 +958,46 @@ public final class PlayerActivity extends Activity {
                     runErrorText = detail;
                     return;
                 }
+                runStepLoop();
+            } catch (Throwable error) {
+                runErrorText = describeThrowable(error);
+                handleCrash("runSession", error);
+            } finally {
+                runRunning = false;
+                runFinished = true;
+            }
+        }, "cairn-run");
+        runThread.setDaemon(true);
+        runThread.start();
+    }
 
-                final long[] progress = new long[5];
-                while (runRunning) {
-                    final boolean alive = NativeBridge.nativeStepSession(STEP_BATCH, progress);
-                    if (!alive) {
-                        break;
-                    }
-                    Thread.yield();
-                }
+    // Steps the live native session until it stops/halts or runRunning clears.
+    private void runStepLoop() {
+        final long[] progress = new long[5];
+        while (runRunning) {
+            final boolean alive = NativeBridge.nativeStepSession(STEP_BATCH, progress);
+            if (!alive) {
+                break;
+            }
+            Thread.yield();
+        }
+    }
+
+    // Phase 10: after nativeLoadState() re-arms a halted session, restart the
+    // step thread (without starting a new native session).
+    private void startSteppingThreadIfNeeded() {
+        if (demoMode || gameUri == null || !runStarted) {
+            return;
+        }
+        final Thread existing = runThread;
+        if (runRunning && existing != null && existing.isAlive()) {
+            return;
+        }
+        runRunning = true;
+        runFinished = false;
+        runThread = new Thread(() -> {
+            try {
+                runStepLoop();
             } catch (Throwable error) {
                 runErrorText = describeThrowable(error);
                 handleCrash("runSession", error);
@@ -981,6 +1044,9 @@ public final class PlayerActivity extends Activity {
             final Button virtualButton = menuButton(virtualControllerLabel(), Color.rgb(45, 58, 86));
             final Button autoHideButton = menuButton(autoHideLabel(), Color.rgb(45, 58, 86));
             final Button audioButton = menuButton(getString(R.string.quick_menu_audio), Color.rgb(45, 58, 86));
+            // Phase 10: one-slot save state save / load (BMP symbols only).
+            final Button saveStateButton = menuButton(getString(R.string.quick_menu_save_state), Color.rgb(45, 58, 86));
+            final Button loadStateButton = menuButton(getString(R.string.quick_menu_load_state), Color.rgb(45, 58, 86));
             final Button logsButton = menuButton(getString(R.string.quick_menu_logs), Color.rgb(45, 58, 86));
             final Button exitButton = menuButton(getString(R.string.quick_menu_exit), Color.rgb(86, 42, 52));
 
@@ -989,12 +1055,17 @@ public final class PlayerActivity extends Activity {
             box.addView(virtualButton, menuButtonParams(8, false));
             box.addView(autoHideButton, menuButtonParams(8, false));
             box.addView(audioButton, menuButtonParams(8, false));
+            box.addView(saveStateButton, menuButtonParams(8, false));
+            box.addView(loadStateButton, menuButtonParams(8, false));
             box.addView(logsButton, menuButtonParams(8, false));
             box.addView(exitButton, menuButtonParams(12, false));
 
+            final ScrollView quickScroll = new ScrollView(this);
+            quickScroll.addView(box);
+
             final AlertDialog dialog = new AlertDialog.Builder(this)
                     .setTitle(R.string.quick_menu_title)
-                    .setView(box)
+                    .setView(quickScroll)
                     .create();
 
             resumeButton.setOnClickListener(view -> dialog.dismiss());
@@ -1021,6 +1092,14 @@ public final class PlayerActivity extends Activity {
             audioButton.setOnClickListener(view -> {
                 dialog.dismiss();
                 showAudioSettingsDialog();
+            });
+            saveStateButton.setOnClickListener(view -> {
+                dialog.dismiss();
+                saveStateToSlot();
+            });
+            loadStateButton.setOnClickListener(view -> {
+                dialog.dismiss();
+                loadStateFromSlot();
             });
             exitButton.setOnClickListener(view -> {
                 dialog.dismiss();
@@ -1051,12 +1130,20 @@ public final class PlayerActivity extends Activity {
             final Button interpButton = menuButton(videoInterpLabel(), Color.rgb(45, 58, 86));
             final Button filterButton = menuButton(videoFilterLabel(), Color.rgb(45, 58, 86));
             final Button cacheButton = menuButton(blockCacheLabel(), Color.rgb(45, 58, 86));
+            // Phase 10: global defaults vs this game's override profile.
+            final Button profileButton = menuButton(profileModeLabel(), Color.rgb(45, 58, 86));
 
             final TextView notice = new TextView(this);
             notice.setText(R.string.video_renderer_notice);
             notice.setTextColor(COLOR_MUTED);
             notice.setTextSize(11);
             notice.setPadding(dp(4), dp(8), dp(4), dp(10));
+
+            final TextView profileNotice = new TextView(this);
+            profileNotice.setText(R.string.profile_notice);
+            profileNotice.setTextColor(COLOR_MUTED);
+            profileNotice.setTextSize(11);
+            profileNotice.setPadding(dp(4), dp(0), dp(4), dp(10));
 
             final Button closeButton = menuButton(getString(R.string.action_close), COLOR_ACCENT);
 
@@ -1067,7 +1154,10 @@ public final class PlayerActivity extends Activity {
             box.addView(interpButton, menuButtonParams(8, false));
             box.addView(filterButton, menuButtonParams(8, false));
             box.addView(cacheButton, menuButtonParams(8, false));
+            box.addView(profileButton, menuButtonParams(8, false));
             box.addView(notice, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+            box.addView(profileNotice, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             box.addView(closeButton, menuButtonParams(12, false));
 
@@ -1110,11 +1200,29 @@ public final class PlayerActivity extends Activity {
                 filterButton.setText(videoFilterLabel());
             });
             cacheButton.setOnClickListener(view -> {
-                // Phase 9: x86 basic-block decode cache ON/OFF (persisted).
+                // Phase 9: x86 basic-block decode cache ON/OFF (persisted; phase
+                // 10 routes the change into the per-game override when active).
                 blockCacheEnabled = !blockCacheEnabled;
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                        .putBoolean(KEY_BLOCK_CACHE, blockCacheEnabled).apply();
+                if (profileOverrideActive) {
+                    writeProfileOverride();
+                } else {
+                    saveBoolPref(KEY_BLOCK_CACHE, blockCacheEnabled);
+                }
                 applyBlockCacheToNative();
+                cacheButton.setText(blockCacheLabel());
+            });
+            profileButton.setOnClickListener(view -> {
+                // Phase 10: switch between the global defaults and this game's
+                // override profile (profile_override_<id>). Turning it OFF
+                // removes the override and reloads the global defaults.
+                setProfileOverrideActive(!profileOverrideActive);
+                profileButton.setText(profileModeLabel());
+                scaleButton.setText(videoScaleLabel());
+                wideButton.setText(videoWidescreenLabel());
+                rendererButton.setText(videoRendererLabel());
+                skipButton.setText(videoFrameSkipLabel());
+                interpButton.setText(videoInterpLabel());
+                filterButton.setText(videoFilterLabel());
                 cacheButton.setText(blockCacheLabel());
             });
             closeButton.setOnClickListener(view -> dialog.dismiss());
@@ -1209,6 +1317,8 @@ public final class PlayerActivity extends Activity {
             final Button muteButton = menuButton(audioMuteLabel(), Color.rgb(45, 58, 86));
             final Button volumeButton = menuButton(audioVolumeLabel(), Color.rgb(45, 58, 86));
             final Button testToneButton = menuButton(getString(R.string.audio_test_tone), Color.rgb(45, 58, 86));
+            // Phase 10: global defaults vs this game's override profile.
+            final Button profileButton = menuButton(profileModeLabel(), Color.rgb(45, 58, 86));
 
             final TextView notice = new TextView(this);
             notice.setText(R.string.audio_notice);
@@ -1216,12 +1326,21 @@ public final class PlayerActivity extends Activity {
             notice.setTextSize(11);
             notice.setPadding(dp(4), dp(8), dp(4), dp(10));
 
+            final TextView profileNotice = new TextView(this);
+            profileNotice.setText(R.string.profile_notice);
+            profileNotice.setTextColor(COLOR_MUTED);
+            profileNotice.setTextSize(11);
+            profileNotice.setPadding(dp(4), dp(0), dp(4), dp(10));
+
             final Button closeButton = menuButton(getString(R.string.action_close), COLOR_ACCENT);
 
             box.addView(muteButton, menuButtonParams(0, true));
             box.addView(volumeButton, menuButtonParams(8, false));
             box.addView(testToneButton, menuButtonParams(8, false));
+            box.addView(profileButton, menuButtonParams(8, false));
             box.addView(notice, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+            box.addView(profileNotice, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             box.addView(closeButton, menuButtonParams(12, false));
 
@@ -1249,6 +1368,12 @@ public final class PlayerActivity extends Activity {
                 // AudioTrack (works in demo mode without a guest session).
                 testToneRequests.incrementAndGet();
             });
+            profileButton.setOnClickListener(view -> {
+                setProfileOverrideActive(!profileOverrideActive);
+                profileButton.setText(profileModeLabel());
+                muteButton.setText(audioMuteLabel());
+                volumeButton.setText(audioVolumeLabel());
+            });
             closeButton.setOnClickListener(view -> dialog.dismiss());
             dialog.show();
         } catch (Throwable error) {
@@ -1275,10 +1400,15 @@ public final class PlayerActivity extends Activity {
     }
 
     private void saveAudioPrefs() {
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                .putBoolean(KEY_AUDIO_MUTED, audioMuted)
-                .putInt(KEY_AUDIO_VOLUME, clampInt(audioVolumePercent, 0, 100))
-                .apply();
+        if (profileOverrideActive) {
+            // Phase 10: the game override profile stores audio + video + cache.
+            writeProfileOverride();
+        } else {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_AUDIO_MUTED, audioMuted)
+                    .putInt(KEY_AUDIO_VOLUME, clampInt(audioVolumePercent, 0, 100))
+                    .apply();
+        }
         applyAudioSettingsToNative();
     }
 
@@ -1569,14 +1699,18 @@ public final class PlayerActivity extends Activity {
     }
 
     private void saveVideoPrefs() {
-        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                .putInt(KEY_VIDEO_SCALE, clampInt(videoScale, 0, 3))
-                .putInt(KEY_VIDEO_RENDERER, clampInt(videoRenderer, 0, 2))
-                .putInt(KEY_VIDEO_FRAMESKIP, clampInt(videoFrameSkip, 0, 3))
-                .putBoolean(KEY_VIDEO_INTERP, videoFrameInterp)
-                .putInt(KEY_VIDEO_FILTER, clampInt(videoFilter, 0, 2))
-                .putBoolean(KEY_VIDEO_WIDESCREEN, videoWidescreen)
-                .apply();
+        if (profileOverrideActive) {
+            writeProfileOverride();
+        } else {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                    .putInt(KEY_VIDEO_SCALE, clampInt(videoScale, 0, 3))
+                    .putInt(KEY_VIDEO_RENDERER, clampInt(videoRenderer, 0, 2))
+                    .putInt(KEY_VIDEO_FRAMESKIP, clampInt(videoFrameSkip, 0, 3))
+                    .putBoolean(KEY_VIDEO_INTERP, videoFrameInterp)
+                    .putInt(KEY_VIDEO_FILTER, clampInt(videoFilter, 0, 2))
+                    .putBoolean(KEY_VIDEO_WIDESCREEN, videoWidescreen)
+                    .apply();
+        }
         applyVideoSettingsToNative();
     }
 
@@ -1588,6 +1722,200 @@ public final class PlayerActivity extends Activity {
                     clampInt(videoFilter, 0, 2), videoWidescreen);
         } catch (Throwable error) {
             handleCrash("nativeApplyVideoSettings", error);
+        }
+    }
+
+    // --- Phase-10 per-game profile, persistent saves and save states -------
+
+    // Profile key: the inspected 8-hex Title ID when available, otherwise a
+    // sanitized file name (uppercase A-Z 0-9 _ -, no extension, max 32 chars).
+    private static String buildProfileId(String titleId, String name) {
+        if (titleId != null) {
+            final String trimmed = titleId.trim().toUpperCase(Locale.US);
+            if (trimmed.matches("[0-9A-F]{8}")) {
+                return trimmed;
+            }
+        }
+        String base = name == null ? "" : name;
+        final int slash = Math.max(base.lastIndexOf('/'), base.lastIndexOf('\\'));
+        if (slash >= 0) {
+            base = base.substring(slash + 1);
+        }
+        final int dot = base.lastIndexOf('.');
+        if (dot > 0) {
+            base = base.substring(0, dot);
+        }
+        final StringBuilder out = new StringBuilder();
+        for (int i = 0; i < base.length() && out.length() < 32; ++i) {
+            char c = base.charAt(i);
+            if (c >= 'a' && c <= 'z') {
+                c = (char) (c - 'a' + 'A');
+            }
+            final boolean ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')
+                    || c == '_' || c == '-';
+            out.append(ok ? c : '_');
+        }
+        if (out.length() == 0) {
+            out.append("GAME");
+        }
+        return out.toString();
+    }
+
+    // profile_override_<id> value: "v1|scale=..|renderer=..|skip=..|interp=0/1|
+    // filter=..|wide=0/1|cache=0/1|muted=0/1|volume=.." (one SharedPreferences
+    // String per game).
+    private String encodeProfileOverride() {
+        return PROFILE_OVERRIDE_VERSION
+                + "|scale=" + clampInt(videoScale, 0, 3)
+                + "|renderer=" + clampInt(videoRenderer, 0, 2)
+                + "|skip=" + clampInt(videoFrameSkip, 0, 3)
+                + "|interp=" + (videoFrameInterp ? 1 : 0)
+                + "|filter=" + clampInt(videoFilter, 0, 2)
+                + "|wide=" + (videoWidescreen ? 1 : 0)
+                + "|cache=" + (blockCacheEnabled ? 1 : 0)
+                + "|muted=" + (audioMuted ? 1 : 0)
+                + "|volume=" + clampInt(audioVolumePercent, 0, 100);
+    }
+
+    private void applyProfileOverrideIfPresent(SharedPreferences prefs) {
+        if (profileOverrideKey == null || profileOverrideKey.isEmpty()) {
+            return;
+        }
+        final String raw = prefs.getString(profileOverrideKey, null);
+        if (raw == null || raw.isEmpty()) {
+            return;
+        }
+        int scale = videoScale;
+        int renderer = videoRenderer;
+        int skip = videoFrameSkip;
+        int filter = videoFilter;
+        int volume = audioVolumePercent;
+        boolean interp = videoFrameInterp;
+        boolean wide = videoWidescreen;
+        boolean cache = blockCacheEnabled;
+        boolean muted = audioMuted;
+        for (String part : raw.split("\\|")) {
+            final int eq = part.indexOf('=');
+            if (eq <= 0) {
+                continue;
+            }
+            final String key = part.substring(0, eq);
+            final String value = part.substring(eq + 1);
+            try {
+                switch (key) {
+                    case "scale": scale = Integer.parseInt(value); break;
+                    case "renderer": renderer = Integer.parseInt(value); break;
+                    case "skip": skip = Integer.parseInt(value); break;
+                    case "interp": interp = "1".equals(value) || "true".equals(value); break;
+                    case "filter": filter = Integer.parseInt(value); break;
+                    case "wide": wide = "1".equals(value) || "true".equals(value); break;
+                    case "cache": cache = "1".equals(value) || "true".equals(value); break;
+                    case "muted": muted = "1".equals(value) || "true".equals(value); break;
+                    case "volume": volume = Integer.parseInt(value); break;
+                    default: break;
+                }
+            } catch (NumberFormatException ignored) {
+                // Keep the previous value for a malformed field.
+            }
+        }
+        videoScale = clampInt(scale, 0, 3);
+        videoRenderer = clampInt(renderer, 0, 2);
+        videoFrameSkip = clampInt(skip, 0, 3);
+        videoFrameInterp = interp;
+        videoFilter = clampInt(filter, 0, 2);
+        videoWidescreen = wide;
+        blockCacheEnabled = cache;
+        audioMuted = muted;
+        audioVolumePercent = clampInt(volume, 0, 100);
+        profileOverrideActive = true;
+    }
+
+    private void writeProfileOverride() {
+        if (profileOverrideKey == null || profileOverrideKey.isEmpty()) {
+            return;
+        }
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putString(profileOverrideKey, encodeProfileOverride())
+                .apply();
+    }
+
+    // ON: persists the current video + audio + block-cache state as this
+    // game's profile. OFF: removes profile_override_<id> and reloads the
+    // global defaults (applied to native immediately).
+    private void setProfileOverrideActive(boolean on) {
+        profileOverrideActive = on;
+        final SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        if (on) {
+            writeProfileOverride();
+            return;
+        }
+        if (profileOverrideKey != null && !profileOverrideKey.isEmpty()) {
+            prefs.edit().remove(profileOverrideKey).apply();
+        }
+        videoScale = clampInt(prefs.getInt(KEY_VIDEO_SCALE, 1), 0, 3);
+        videoRenderer = clampInt(prefs.getInt(KEY_VIDEO_RENDERER, 0), 0, 2);
+        videoFrameSkip = clampInt(prefs.getInt(KEY_VIDEO_FRAMESKIP, 0), 0, 3);
+        videoFrameInterp = prefs.getBoolean(KEY_VIDEO_INTERP, false);
+        videoFilter = clampInt(prefs.getInt(KEY_VIDEO_FILTER, 0), 0, 2);
+        videoWidescreen = prefs.getBoolean(KEY_VIDEO_WIDESCREEN, false);
+        audioMuted = prefs.getBoolean(KEY_AUDIO_MUTED, false);
+        audioVolumePercent = clampInt(prefs.getInt(KEY_AUDIO_VOLUME, 100), 0, 100);
+        blockCacheEnabled = prefs.getBoolean(KEY_BLOCK_CACHE, true);
+        applyVideoSettingsToNative();
+        applyAudioSettingsToNative();
+        applyBlockCacheToNative();
+    }
+
+    private String profileModeLabel() {
+        return getString(R.string.profile_mode_label,
+                getString(profileOverrideActive ? R.string.video_on : R.string.video_off));
+    }
+
+    // One save-state slot per game: getFilesDir()/states/<id>.crns (BMP symbols
+    // only in the labels: ▼ save, ▲ load).
+    private File stateFile() {
+        final String safeId = (profileId == null || profileId.isEmpty()) ? "GAME" : profileId;
+        return new File(new File(getFilesDir(), SAVE_STATE_DIR), safeId + SAVE_STATE_EXT);
+    }
+
+    private void saveStateToSlot() {
+        final File file = stateFile();
+        try {
+            final File dir = file.getParentFile();
+            if (dir != null && !dir.exists()) {
+                dir.mkdirs();
+            }
+            final boolean ok = NativeBridge.nativeSaveState(file.getAbsolutePath());
+            Toast.makeText(this,
+                    getString(ok ? R.string.state_saved : R.string.state_save_failed, file.getName()),
+                    Toast.LENGTH_SHORT).show();
+        } catch (Throwable error) {
+            handleCrash("nativeSaveState", error);
+        }
+    }
+
+    private void loadStateFromSlot() {
+        final File file = stateFile();
+        try {
+            final boolean ok = NativeBridge.nativeLoadState(file.getAbsolutePath());
+            Toast.makeText(this,
+                    getString(ok ? R.string.state_loaded : R.string.state_load_failed, file.getName()),
+                    Toast.LENGTH_SHORT).show();
+            if (ok) {
+                // nativeLoadState re-armed the native session; make sure the
+                // step thread is running again (it exits when a session halts).
+                final Thread previous = runThread;
+                if (previous != null && previous != Thread.currentThread()) {
+                    try {
+                        previous.join(500L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                startSteppingThreadIfNeeded();
+            }
+        } catch (Throwable error) {
+            handleCrash("nativeLoadState", error);
         }
     }
 

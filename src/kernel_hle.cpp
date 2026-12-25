@@ -2054,4 +2054,96 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
     }
 }
 
+// --- Phase 10: save-state snapshot of the HLE heap / event / counter state ---
+
+KernelHle::HeapState KernelHle::saveHeapState() const {
+    HeapState state;
+    state.heapBump = heapBump_;
+    state.freeBlocks.reserve(freeBlocks_.size());
+    for (const auto& entry : freeBlocks_) {
+        state.freeBlocks.emplace_back(entry.first, entry.second);
+    }
+    state.allocated.reserve(allocated_.size());
+    for (const auto& entry : allocated_) {
+        state.allocated.emplace_back(entry.first, entry.second);
+    }
+    state.events.reserve(events_.size());
+    for (const auto& entry : events_) {
+        state.events.emplace_back(entry.first, entry.second);
+    }
+    state.tickCount = tickCount_;
+    state.systemTime = systemTime_;
+    state.kernelCalls = kernelCalls_;
+    state.framePresentCount = framePresentCount_;
+    state.patternCount = patternCount_;
+    state.audioSubmitCount = audioSubmitCount_;
+    state.audioToneCount = audioToneCount_;
+    state.apuControl = apu_.readRegister(ApuState::kRegControl);
+    state.apuPcmOutVolume = apu_.readRegister(ApuState::kRegPcmOutVolume);
+    state.apuSampleRate = apu_.readRegister(ApuState::kRegSampleRate);
+    return state;
+}
+
+bool KernelHle::isValidHeapState(const HeapState& state) const noexcept {
+    if (state.freeBlocks.size() > 65536U || state.allocated.size() > 65536U ||
+        state.events.size() > 65536U) {
+        return false;
+    }
+    const std::uint64_t low = heapBase_;
+    const std::uint64_t high = heapLimit_;
+    if (state.heapBump < low || state.heapBump > high) {
+        return false;
+    }
+    auto validBlock = [low, high](const std::pair<std::uint32_t, std::uint32_t>& block) {
+        const std::uint64_t start = block.first;
+        const std::uint64_t end = start + block.second;
+        return block.second != 0U && start >= low && end <= high && end >= start;
+    };
+    for (const auto& block : state.freeBlocks) {
+        if (!validBlock(block)) {
+            return false;
+        }
+    }
+    for (const auto& block : state.allocated) {
+        if (!validBlock(block)) {
+            return false;
+        }
+    }
+    if (state.apuSampleRate < ApuState::kMinSampleRate ||
+        state.apuSampleRate > ApuState::kMaxSampleRate) {
+        return false;
+    }
+    return true;
+}
+
+bool KernelHle::restoreHeapState(const HeapState& state) noexcept {
+    if (!isValidHeapState(state)) {
+        return false;
+    }
+    heapBump_ = state.heapBump;
+    freeBlocks_.clear();
+    for (const auto& block : state.freeBlocks) {
+        freeBlocks_.emplace(block.first, block.second);
+    }
+    allocated_.clear();
+    for (const auto& block : state.allocated) {
+        allocated_.emplace(block.first, block.second);
+    }
+    events_.clear();
+    for (const auto& entry : state.events) {
+        events_.emplace(entry.first, entry.second);
+    }
+    tickCount_ = state.tickCount;
+    systemTime_ = state.systemTime;
+    kernelCalls_ = state.kernelCalls;
+    framePresentCount_ = state.framePresentCount;
+    patternCount_ = state.patternCount;
+    audioSubmitCount_ = state.audioSubmitCount;
+    audioToneCount_ = state.audioToneCount;
+    (void)apu_.writeRegister(ApuState::kRegControl, state.apuControl);
+    (void)apu_.writeRegister(ApuState::kRegPcmOutVolume, state.apuPcmOutVolume);
+    (void)apu_.writeRegister(ApuState::kRegSampleRate, state.apuSampleRate);
+    return true;
+}
+
 }  // namespace cairn

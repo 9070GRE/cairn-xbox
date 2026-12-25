@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   ゲームファイルを追加"</string>
     <string name="supported_types">"XBE 実行ファイル   •   XISO ディスクイメージ   •   ISO ディスクダンプ"</string>
     <string name="library_heading">"ゲームライブラリ  ·  %1$d"</string>
-    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。フェーズ 9 の x86 ベーシックブロックデコードキャッシュ（BasicBlockCache、SMC 安全なページ無効化、ヒット/ミス/無効化統計）・PerfStats プロファイラー・端末 RAM 自動プロファイル、フェーズ 8 のオーディオ出力パイプライン（48 kHz ステレオ AudioBuffer、CairnAudioSubmit/CairnAudioTone HLE フック）、フェーズ 7 の NV2A PGRAPH プッシュバッファデコーダー・NV097 3D ステート・ソフトウェア 3D ラスタライザー・リアルタイムセッション・D:/T:/U: 仮想ファイルシステム・XID 入力・ゲストフレームバッファ・ビデオ設定の準備ができました。"</string>
+    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。フェーズ 10 の永続セーブ（HostSaveStore root/[TitleID]/T|U、原子的 temp+rename 書き込み、16 MiB 上限、パス脱出拒否）・セーブステート（CRNS v1：疎な 4 KiB RLE ページ、CPU レジスター、NV2A 2D レジスター、HLE ヒープ/ハンドルスナップショット、CRC-32、Title ID 検証）・ゲーム別プロファイル（Title ID/ファイル名キー）、フェーズ 9 の x86 ベーシックブロックデコードキャッシュ（BasicBlockCache、SMC 安全なページ無効化、ヒット/ミス/無効化統計）・PerfStats プロファイラー・端末 RAM 自動プロファイル、フェーズ 8 のオーディオ出力パイプライン（48 kHz ステレオ AudioBuffer、CairnAudioSubmit/CairnAudioTone HLE フック）、フェーズ 7 の NV2A PGRAPH プッシュバッファデコーダー・NV097 3D ステート・ソフトウェア 3D ラスタライザー・リアルタイムセッション・D:/T:/U: 仮想ファイルシステム・XID 入力・ゲストフレームバッファ・ビデオ設定の準備ができました。"</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"ゲームはまだありません"</string>
@@ -73,7 +73,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: 見つかりません\n"</string>
     <string name="dialog_status_parsed">"解析済み"</string>
     <string name="dialog_status_failed">"失敗"</string>
-    <string name="dialog_phase2_notice">"\nフェーズ 9 の案内: 実行を押すとリアルタイム RuntimeSession プレーヤーが開き、仮想タッチコントローラー、物理 USB/Bluetooth パッド対応、クイックメニュー、ビデオ/画質設定（0.5x〜1080p、16:9 ワイド、フレームスキップ、フレーム補間、Nearest/Bilinear/Sharpen フィルター、x86 ブロックキャッシュ ON/OFF）、オーディオ設定（ミュート ON/OFF、音量 0〜100%、テストトーン）と 48 kHz ステレオ 16-bit AudioTrack 出力パイプライン、x86 BasicBlock デコードキャッシュと軽量 PerfStats HUD 行（ステップ/秒 · キャッシュヒット率）、初回のみの端末 RAM 自動プロファイル（4.5 GB 以下 → 0.5x 240p + フレームスキップ Auto、7 GB 以下 → 1x 480p + Auto、7 GB 超 → 1.5x 720p + Off）、フェーズ 7 の NV2A 3D 経路（PFIFO プッシュバッファデコーダー、CLEAR_SURFACE・深度テスト・インライン頂点・2D テクスチャ 0 などの基本 NV097 ステート、640×480 ソフトウェアラスタライザー）、フェーズ 6 の .xiso D:/T:/U: 仮想ファイルシステム、フェーズ 8 のオーディオフックが使えます。現在のオーディオは CAIRNX 独自のリングバッファとテストフック（CairnAudioSubmit 403 / CairnAudioTone 404）のみで、実際の Xbox MCPX APU DSP・AC'97 コーデック・DirectSound 全体、NV2A 頂点シェーダー（VP）・レジスタコンバイナー（RC）・ハードウェア描画コール・ARM64 機械語動的リコンパイル（JIT）バックエンド・市販ゲームの起動はまだ未実装です。"</string>
+    <string name="dialog_phase2_notice">"\nフェーズ 10 の案内: 実行を押すとリアルタイム RuntimeSession プレーヤーが開き、仮想タッチコントローラー、物理 USB/Bluetooth パッド対応、クイックメニュー、ビデオ/画質設定（0.5x〜1080p、16:9 ワイド、フレームスキップ、フレーム補間、Nearest/Bilinear/Sharpen フィルター、x86 ブロックキャッシュ ON/OFF）、オーディオ設定（ミュート ON/OFF、音量 0〜100%、テストトーン）と 48 kHz ステレオ 16-bit AudioTrack 出力パイプライン、x86 BasicBlock デコードキャッシュと軽量 PerfStats HUD 行（ステップ/秒 · キャッシュヒット率）、初回のみの端末 RAM 自動プロファイル（4.5 GB 以下 → 0.5x 240p + フレームスキップ Auto、7 GB 以下 → 1x 480p + Auto、7 GB 超 → 1.5x 720p + Off）、フェーズ 7 の NV2A 3D 経路（PFIFO プッシュバッファデコーダー、CLEAR_SURFACE・深度テスト・インライン頂点・2D テクスチャ 0 などの基本 NV097 ステート、640×480 ソフトウェアラスタライザー）、フェーズ 6 の .xiso D:/T:/U: 仮想ファイルシステム、フェーズ 8 のオーディオフックが使えます。現在のオーディオは CAIRNX 独自のリングバッファとテストフック（CairnAudioSubmit 403 / CairnAudioTone 404）のみで、実際の Xbox MCPX APU DSP・AC'97 コーデック・DirectSound 全体、NV2A 頂点シェーダー（VP）・レジスタコンバイナー（RC）・ハードウェア描画コール・ARM64 機械語動的リコンパイル（JIT）バックエンド・市販ゲームの起動はまだ未実装です。フェーズ 10 では T:/U: セーブをアプリの files/saves/[TitleID]/ に永続保存（HostSaveStore、原子的書き込み・16 MiB 上限）し、クイックメニューのセーブステート保存/読み込み（CRNS v1、files/states/[id].crns、疎な 4 KiB RLE ページ・CRC-32・Title ID 検証）とゲーム別プロファイル（Title ID/ファイル名キー、profile_override_[id]）を追加しました。"</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"選択されたゲームファイル"</string>
@@ -181,4 +181,13 @@
     <!-- Phase 9 low-end optimization: x86 block cache, PerfStats HUD, device profile -->
     <string name="hud_line_perf">"%1$s · キャッシュ %2$d%%"</string>
     <string name="video_blockcache_label">"x86 ブロックキャッシュ: %1$s"</string>
+    <!-- Phase 10: persistent saves, save states and per-game profiles -->
+    <string name="quick_menu_save_state">"▼ セーブステート保存"</string>
+    <string name="quick_menu_load_state">"▲ セーブステート読み込み"</string>
+    <string name="state_saved">"セーブステートを保存しました (%1$s)"</string>
+    <string name="state_loaded">"セーブステートを読み込みました (%1$s)"</string>
+    <string name="state_save_failed">"セーブステートを保存できません (%1$s)"</string>
+    <string name="state_load_failed">"セーブステートを読み込めません (%1$s)"</string>
+    <string name="profile_mode_label">"ゲーム別プロファイル: %1$s"</string>
+    <string name="profile_notice">"※ ON ではビデオ・オーディオ・ブロックキャッシュの変更がこのゲーム専用（Title ID またはファイル名キー: profile_override_[id]）に保存され、OFF ではグローバル既定値を使用して変更をグローバルに保存します。"</string>
 </resources>

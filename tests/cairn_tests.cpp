@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <span>
@@ -26,6 +27,7 @@
 #include "cairn/perf.hpp"
 #include "cairn/reader.hpp"
 #include "cairn/runtime.hpp"
+#include "cairn/savestate.hpp"
 #include "cairn/vfs.hpp"
 #include "cairn/xbe.hpp"
 #include "cairn/xiso.hpp"
@@ -179,8 +181,9 @@ constexpr std::uint32_t kStr2Va = 0x130C0U;
 std::vector<std::byte> buildRunnableXbe(
     const std::vector<std::byte>& code,
     const std::vector<std::uint32_t>& ordinals,
-    const std::vector<std::pair<std::uint32_t, std::string>>& strings) {
-    std::vector<std::byte> data = buildXbe();
+    const std::vector<std::pair<std::uint32_t, std::string>>& strings,
+    const XbeOptions& options = {}) {
+    std::vector<std::byte> data = buildXbe(options);
     const std::size_t codeOffset = 0x1200;  // VA 0x11200
     const std::size_t tableOffset = 0x2000;  // VA 0x12000
     const std::size_t codeCapacity = tableOffset - codeOffset;
@@ -7666,6 +7669,579 @@ void testPerfStats() {
     }
 }
 
+std::vector<std::byte> buildStateLoopProgram() {
+    // Guest program for the phase-10 save-state tests. It sets a marker and a
+    // pixel, enables the NV2A 2D framebuffer through PCRTC_START, allocates
+    // 64 bytes of HLE heap (through kernel thunk slot 0 = ordinal 165) and
+    // writes a value there, loads constant registers, then spins in an
+    // infinite counter loop (so the test can stop it mid-run at any point).
+    CodeBuilder b;
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(0x00900004U);
+    b.emit32(0xCAFEBABEU);  // mov dword [0x00900004], 0xCAFEBABE
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(0x00100000U);
+    b.emit32(0x00FF00FFU);  // mov dword [0x00100000], 0x00FF00FF (framebuffer pixel 0,0)
+    b.emitBytes({0xC7, 0x05});
+    b.emit32(0xFD600800U);
+    b.emit32(0x00100000U);  // mov dword [PCRTC_START], 0x00100000
+    b.emitBytes({0x6A, 0x40, 0xFF, 0x15});
+    b.emit32(0x12000U);     // push 64; call [0x12000] (MmAllocateContiguousMemory)
+    b.emitBytes({0x89, 0xC6});
+    b.emitBytes({0xC7, 0x06});
+    b.emit32(0x13572468U);  // mov esi, eax; mov dword [esi], 0x13572468
+    b.emit8(0xBB);
+    b.emit32(0x11223344U);  // mov ebx, 0x11223344
+    b.emit8(0xBF);
+    b.emit32(0x55667788U);  // mov edi, 0x55667788
+    b.emitBytes({0x31, 0xC9});
+    b.emit8(0xBA);
+    b.emit32(1U);           // xor ecx, ecx; mov edx, 1
+    const std::size_t loopStart = b.pos();
+    b.emitBytes({0x8B, 0x05});
+    b.emit32(0x00900000U);  // mov eax, [0x00900000]
+    b.emit8(0x40);          // inc eax
+    b.emitBytes({0x89, 0x05});
+    b.emit32(0x00900000U);  // mov [0x00900000], eax
+    b.emitBytes({0x83, 0xC0, 0x03});  // add eax, 3
+    b.emit8(0x41);          // inc ecx
+    b.emit8(0xEB);
+    const std::size_t relPos = b.pos();
+    b.emit8(0);
+    const auto rel = static_cast<std::int8_t>(
+        static_cast<std::ptrdiff_t>(loopStart) - static_cast<std::ptrdiff_t>(relPos + 1));
+    b.patch8(relPos, rel);
+    return b.bytes;
+}
+
+std::uint32_t readLe32(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
+    if (offset + 4 > bytes.size()) {
+        return 0;
+    }
+    return static_cast<std::uint32_t>(bytes[offset]) |
+           (static_cast<std::uint32_t>(bytes[offset + 1]) << 8) |
+           (static_cast<std::uint32_t>(bytes[offset + 2]) << 16) |
+           (static_cast<std::uint32_t>(bytes[offset + 3]) << 24);
+}
+
+void writeLe32(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value) {
+    if (offset + 4 > bytes.size()) {
+        return;
+    }
+    bytes[offset] = static_cast<std::uint8_t>(value & 0xFFU);
+    bytes[offset + 1] = static_cast<std::uint8_t>((value >> 8) & 0xFFU);
+    bytes[offset + 2] = static_cast<std::uint8_t>((value >> 16) & 0xFFU);
+    bytes[offset + 3] = static_cast<std::uint8_t>((value >> 24) & 0xFFU);
+}
+
+std::uint32_t recomputeSaveStateCrc(std::vector<std::uint8_t>& bytes) {
+    if (bytes.size() < kSaveStateHeaderSize) {
+        return 0;
+    }
+    const std::span<const std::uint8_t> payload(bytes.data() + kSaveStateHeaderSize,
+                                                bytes.size() - kSaveStateHeaderSize);
+    const std::uint32_t crc = saveStateCrc32(payload);
+    writeLe32(bytes, 16, crc);
+    return crc;
+}
+
+bool cpuEquals(const CpuState& a, const CpuState& b) {
+    return a.eax == b.eax && a.ecx == b.ecx && a.edx == b.edx && a.ebx == b.ebx &&
+           a.esp == b.esp && a.ebp == b.ebp && a.esi == b.esi && a.edi == b.edi &&
+           a.eip == b.eip && a.eflags == b.eflags;
+}
+
+void testHostSaveStore() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path base = fs::temp_directory_path() /
+                          ("cairn_hostsave_" +
+                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(base, ec);
+
+    HostSaveStore store;
+    CHECK(!store.configured());
+    CHECK(store.driveDirectory('U').empty());
+    CHECK(HostSaveStore::isValidTitleId("4E465336"));
+    CHECK(HostSaveStore::isValidTitleId("VFS_DEMO-1"));
+    CHECK(!HostSaveStore::isValidTitleId(""));
+    CHECK(!HostSaveStore::isValidTitleId("../bad"));
+    CHECK(!HostSaveStore::isValidTitleId("a/b"));
+    CHECK(!HostSaveStore::isValidTitleId("a b"));
+    CHECK(!HostSaveStore::isValidTitleId(std::string(33, 'A')));
+    CHECK(HostSaveStore::isSafeRelativePath("tdata/4d530004/save.bin"));
+    CHECK(!HostSaveStore::isSafeRelativePath("../escape.bin"));
+    CHECK(!HostSaveStore::isSafeRelativePath("a/../../b.bin"));
+    CHECK(!HostSaveStore::isSafeRelativePath("/abs.bin"));
+    CHECK(!HostSaveStore::isSafeRelativePath("a\\b.bin"));
+    CHECK(!HostSaveStore::isSafeRelativePath("UPPER.bin"));
+    CHECK(!HostSaveStore::isSafeRelativePath("a//b.bin"));
+    CHECK(!HostSaveStore::isSafeRelativePath(""));
+
+    // Invalid roots / Title IDs are rejected and leave the store unconfigured.
+    CHECK(!store.setSaveRoot(base.string(), "../bad"));
+    CHECK(!store.setSaveRoot(base.string(), "VFS6/../x"));
+    CHECK(!store.setSaveRoot(base.string(), ""));
+    CHECK(!store.setSaveRoot(base.string(), "a b"));
+    CHECK(!store.setSaveRoot((base / ".." / "escape").string(), "4E465336"));
+    CHECK(!store.setSaveRoot("", "4E465336"));
+    CHECK(!store.configured());
+    CHECK(!store.lastError().empty());
+
+    CHECK(store.setSaveRoot(base.string(), "4e465336"));
+    CHECK(store.configured());
+    CHECK(store.titleId() == "4E465336");
+    CHECK(store.driveDirectory('T') == (base / "4E465336" / "T").generic_string());
+    CHECK(store.driveDirectory('U') == (base / "4E465336" / "U").generic_string());
+    CHECK(store.driveDirectory('D').empty());
+    CHECK(fs::is_directory(base / "4E465336" / "T"));
+    CHECK(fs::is_directory(base / "4E465336" / "U"));
+
+    // Atomic write + read round trip (nested path, uppercase drive accepted).
+    const std::vector<std::byte> payload = bytesOfString("CAIRNX-SAVE-0001");
+    std::string err;
+    CHECK(store.writeHostFile('U', "tdata/4d530004/save.bin", spanOf(payload), &err));
+    CHECK(err.empty());
+    CHECK(fs::exists(base / "4E465336" / "U" / "tdata" / "4d530004" / "save.bin"));
+    CHECK(!fs::exists(base / "4E465336" / "U" / "tdata" / "4d530004" / "save.bin.tmp"));
+    std::vector<std::byte> readBack;
+    CHECK(store.readHostFile('u', "tdata/4d530004/save.bin", readBack, &err));
+    CHECK(readBack == payload);
+    CHECK(store.listHostFiles('U').size() == 1U);
+    CHECK(store.listHostFiles('U')[0] == "tdata/4d530004/save.bin");
+    CHECK(store.listHostFiles('T').empty());
+    const std::uint64_t writtenAfterFirst = store.filesWritten();
+    CHECK(writtenAfterFirst == 1U);
+    CHECK(store.bytesWritten() == payload.size());
+
+    // Path escapes and Xbox-invalid names never touch the filesystem.
+    const std::uint32_t rejectedBefore = store.rejectedWrites();
+    CHECK(!store.writeHostFile('U', "../escape.bin", spanOf(payload), &err));
+    CHECK(!store.writeHostFile('U', "tdata/../../escape.bin", spanOf(payload), &err));
+    CHECK(!store.writeHostFile('U', "/abs.bin", spanOf(payload), &err));
+    CHECK(!store.writeHostFile('U', "a\\..\\b.bin", spanOf(payload), &err));
+    CHECK(!store.writeHostFile('U', "UPPER.bin", spanOf(payload), &err));
+    CHECK(!store.writeHostFile('U', "a//b.bin", spanOf(payload), &err));
+    CHECK(!store.writeHostFile('U', "", spanOf(payload), &err));
+    CHECK(!store.writeHostFile('U', "bad|name.bin", spanOf(payload), &err));
+    CHECK(!store.writeHostFile('D', "x.bin", spanOf(payload), &err));
+    CHECK(store.rejectedWrites() >= rejectedBefore + 8U);
+    CHECK(!fs::exists(base / "4E465336" / "escape.bin"));
+    CHECK(!fs::exists(base / "escape.bin"));
+    CHECK(!fs::exists(base / "4E465336" / "U" / "escape.bin"));
+    CHECK(store.filesWritten() == writtenAfterFirst);
+
+    // 16 MiB per-file cap: exactly 16 MiB is accepted, 16 MiB + 1 is rejected.
+    std::vector<std::byte> maxFile(kVfsMaxMemoryFileSize, std::byte{0x5A});
+    CHECK(store.writeHostFile('U', "big/exact.bin", spanOf(maxFile), &err));
+    std::vector<std::byte> tooBig(kVfsMaxMemoryFileSize + 1U, std::byte{0x11});
+    CHECK(!store.writeHostFile('U', "big/too_big.bin", spanOf(tooBig), &err));
+    CHECK(err.find("16 MiB") != std::string::npos);
+    CHECK(!fs::exists(base / "4E465336" / "U" / "big" / "too_big.bin"));
+    CHECK(store.readHostFile('U', "big/exact.bin", readBack, &err));
+    CHECK(readBack.size() == kVfsMaxMemoryFileSize);
+    CHECK(store.removeHostFile('U', "big/exact.bin", &err));
+    // An empty payload (truncate notification) writes a zero-byte file.
+    CHECK(store.writeHostFile('T', "title/log.txt", std::span<const std::byte>(), &err));
+    CHECK(fs::exists(base / "4E465336" / "T" / "title" / "log.txt"));
+    CHECK(fs::file_size(base / "4E465336" / "T" / "title" / "log.txt") == 0U);
+    CHECK(store.removeHostFile('T', "title/log.txt", &err));
+    CHECK(!store.removeHostFile('T', "title/log.txt", &err));  // already gone
+    // Remove the first nested save so only two host files remain below.
+    CHECK(store.removeHostFile('U', "tdata/4d530004/save.bin", &err));
+    CHECK(!store.removeHostFile('U', "tdata/4d530004/save.bin", &err));
+    CHECK(!fs::exists(base / "4E465336" / "U" / "tdata" / "4d530004" / "save.bin"));
+
+    // importMemoryFile validates the same way as the store.
+    const std::vector<std::byte> body = bytesOfString("HOST-SAVE!");
+    VirtualFileSystem fresh;
+    CHECK(fresh.importMemoryFile('U', "save.bin", spanOf(body), &err));
+    CHECK(!fresh.importMemoryFile('U', "../escape.bin", spanOf(body), &err));
+    CHECK(!fresh.importMemoryFile('U', "bad\\name.bin", spanOf(body), &err));
+    CHECK(!fresh.importMemoryFile('D', "x.bin", spanOf(body), &err));
+    CHECK(!fresh.importMemoryFile('U', "huge.bin", spanOf(tooBig), &err));
+
+    // Host files -> loadInto() -> VFS (replaces same-path entries).
+    CHECK(store.writeHostFile('U', "save.bin", spanOf(body), &err));
+    CHECK(store.writeHostFile('T', "tdata/cache/blob.bin", spanOf(payload), &err));
+    VirtualFileSystem imported;
+    err.clear();
+    const std::size_t loadedCount = store.loadInto(imported, &err);
+    CHECK(err.empty());
+    CHECK(loadedCount == 2U);
+    CHECK(imported.memoryFileCount('U') == 1U);
+    CHECK(imported.memoryFileCount('T') == 1U);
+    std::vector<std::byte> stored;
+    CHECK(imported.readMemoryFile('U', "save.bin", stored));
+    CHECK(stored == body);
+    CHECK(imported.readMemoryFile('T', "tdata/cache/blob.bin", stored));
+    CHECK(stored == payload);
+    CHECK(store.filesLoaded() == 2U);
+    CHECK(imported.stat("U:\\save.bin").size == body.size());
+
+    // VfsSaveHook: VFS writes/truncates/removes are mirrored atomically.
+    VirtualFileSystem hooked;
+    hooked.setSaveHook(&store);
+    VfsOpenOptions createOptions;
+    createOptions.read = true;
+    createOptions.write = true;
+    createOptions.create = true;
+    VfsOpenResult opened = hooked.open("U:\\live.bin", createOptions);
+    CHECK(opened.status == VfsStatus::Ok);
+    const std::uint64_t removedBefore = store.filesRemoved();
+    const std::uint64_t flushesBefore = store.flushes();
+    CHECK(hooked.write(opened.handle, 0, spanOf(body)).bytes == body.size());
+    CHECK(store.readHostFile('U', "live.bin", readBack, &err));
+    CHECK(readBack == body);
+    CHECK(hooked.truncate(opened.handle, 0) == VfsStatus::Ok);
+    CHECK(store.readHostFile('U', "live.bin", readBack, &err));
+    CHECK(readBack.empty());
+    CHECK(hooked.close(opened.handle) == VfsStatus::Ok);
+    CHECK(hooked.remove("U:\\live.bin") == VfsStatus::Ok);
+    CHECK(!fs::exists(base / "4E465336" / "U" / "live.bin"));
+    CHECK(store.filesRemoved() == removedBefore + 1U);
+    hooked.flushSaves();
+    CHECK(store.flushes() == flushesBefore + 1U);
+    hooked.setSaveHook(nullptr);
+
+    // Guest integration: CAIRNX-VFS-Demo guest program writes U:\save.bin and
+    // the HostSaveStore mirrors it to <root>/<TitleID>/U/save.bin.
+    const std::string demoPayload = "CAIRNX-SAVE-0001";
+    std::vector<std::byte> helloBytes = bytesOfString("HELLO FROM XISO VFS!\n");
+    helloBytes.push_back(std::byte{0});
+    const std::vector<std::uint32_t> ordinals = {8, 49, 190, 219, 236, 211, 187, 126, 127, 128, 108, 145, 138, 99, 298, 320};
+    const std::vector<std::pair<std::uint32_t, std::string>> strings = {
+        {kVfsStrBanner, "CAIRNX VFS demo guest\n"},
+        {kVfsStrPathD, "D:\\data\\hello.txt"},
+        {kVfsStrPathU, "U:\\save.bin"},
+        {kVfsStrPayload, demoPayload},
+        {kVfsStrFmtRead, "read: %s\n"},
+        {kVfsStrFmtSize, "size=%d\n"},
+        {kVfsStrFmtQpf, "qpf=%u\n"},
+        {kVfsStrFmtSlice, "slice: %s\n"},
+        {kVfsStrFmtReadback, "readback: %s\n"},
+        {kVfsStrFmtFail, "VFS demo FAIL eax=0x%X\n"},
+        {kVfsStrFmtOk, "VFS demo OK\n"},
+        {kVfsStrFmtEvent, "event ok\n"},
+        {kVfsStrFmtCopy, "copy: %s\n"},
+    };
+    const std::vector<std::byte> code = buildVfsDemoProgram(
+        static_cast<std::uint32_t>(helloBytes.size()),
+        static_cast<std::uint32_t>(demoPayload.size()));
+    const std::vector<std::byte> xbe = buildRunnableXbe(code, ordinals, strings);
+    const std::vector<XisoTreeSpec> specs = {
+        {"default.xbe", xbe},
+        {"data/hello.txt", helloBytes},
+    };
+    const std::vector<std::byte> image = buildTreeXisoImage(specs);
+    const MemoryReader reader(spanOf(image));
+    HostSaveStore guestStore;
+    CHECK(guestStore.setSaveRoot(base.string(), "4E4D5832"));
+    {
+        RuntimeSession session;
+        CHECK(session.start(reader, "CAIRNX-VFS-Demo.xiso"));
+        CHECK(session.result().titleId == "4E4D5832");
+        session.vfs().setSaveHook(&guestStore);
+        int batches = 0;
+        while (session.step(5000) && batches < 100000) {
+            ++batches;
+        }
+        CHECK(session.result().halted);
+        CHECK(guestStore.flushes() >= 1U);  // finalize() flushed on halt
+        std::vector<std::byte> hostSave;
+        CHECK(guestStore.readHostFile('U', "save.bin", hostSave, &err));
+        std::string hostText;
+        for (const std::byte b : hostSave) {
+            hostText.push_back(static_cast<char>(std::to_integer<unsigned char>(b)));
+        }
+        CHECK(hostText == demoPayload);
+        CHECK(fs::exists(base / "4E4D5832" / "U" / "save.bin"));
+        CHECK(fs::exists(base / "4E4D5832" / "T"));
+    }
+    // A second session gets the persisted save back through loadInto().
+    {
+        RuntimeSession session;
+        CHECK(session.start(reader, "CAIRNX-VFS-Demo.xiso"));
+        std::string loadError;
+        CHECK(guestStore.loadInto(session.vfs(), &loadError) == 1U);
+        CHECK(session.vfs().stat("U:\\save.bin").exists);
+        CHECK(session.vfs().stat("U:\\save.bin").size == demoPayload.size());
+        std::vector<std::byte> storedBytes;
+        CHECK(session.vfs().readMemoryFile('U', "save.bin", storedBytes));
+        CHECK(storedBytes == bytesOfString(demoPayload));
+    }
+
+    guestStore.reset();
+    CHECK(!guestStore.configured());
+    store.reset();
+    CHECK(!store.configured());
+    fs::remove_all(base, ec);
+}
+
+void testSaveStateRecovery() {
+    const std::vector<std::byte> code = buildStateLoopProgram();
+    const std::vector<std::byte> xbe = buildRunnableXbe(code, {165}, {});
+    const MemoryReader reader(spanOf(xbe));
+
+    RuntimeSession session;
+    Framebuffer framebuffer;
+    session.attachFramebuffer(&framebuffer);
+    CHECK(session.start(reader, "state-loop.xbe"));
+    CHECK(session.isLoaded());
+    CHECK(session.isRunning());
+
+    // Run until the guest loop counter passes 20.
+    int batches = 0;
+    while (session.step(50) && guestRead32(session.memory(), 0x00900000U) < 20U && batches < 10000) {
+        ++batches;
+    }
+    CHECK(batches < 10000);
+    CHECK(session.isRunning());
+    const std::uint32_t counterBefore = guestRead32(session.memory(), 0x00900000U);
+    CHECK(counterBefore >= 20U);
+    CHECK(guestRead32(session.memory(), 0x00900004U) == 0xCAFEBABEU);
+    CHECK(guestRead32(session.memory(), 0x00100000U) == 0x00FF00FFU);
+    CHECK(session.nv2a().enabled());
+    CHECK(session.nv2a().pcrtcStart() == 0x00100000U);
+    CHECK(session.nv2a().width() == kNv2aDefaultFbWidth);
+    CHECK(session.nv2a().height() == kNv2aDefaultFbHeight);
+    CHECK(session.kernel().activeAllocations() == 1U);
+    CHECK(session.cpu().ebx == 0x11223344U);
+    CHECK(session.cpu().edi == 0x55667788U);
+    CHECK(session.cpu().edx == 1U);
+    const std::uint32_t heapPointer = session.cpu().esi;
+    CHECK(heapPointer >= session.kernel().saveHeapState().allocated.front().first);
+    CHECK(guestRead32(session.memory(), heapPointer) == 0x13572468U);
+    const CpuState cpuBefore = session.cpu();
+    const KernelHle::HeapState heapBefore = session.kernel().saveHeapState();
+    const Nv2a2DState nv2aBefore = session.nv2a().saveState();
+    const std::uint64_t stepsBefore = session.executedSteps();
+
+    // Save the state and check the CRNS v1 container.
+    std::vector<std::uint8_t> bytes;
+    std::string error;
+    CHECK(saveState(session, bytes, &error));
+    CHECK(error.empty());
+    CHECK(bytes.size() > kSaveStateHeaderSize);
+    CHECK(std::memcmp(bytes.data(), kSaveStateMagic, 4) == 0);
+    CHECK(readLe32(bytes, 4) == kSaveStateVersion);
+    CHECK(readLe32(bytes, 8) == kSaveStateFlagSparseRle);
+    CHECK(readLe32(bytes, 12) == static_cast<std::uint32_t>(bytes.size() - kSaveStateHeaderSize));
+    CHECK(readLe32(bytes, 20) == static_cast<std::uint32_t>(bytes.size()));
+    CHECK(readLe32(bytes, 24) == 0U);
+    CHECK(readLe32(bytes, 28) == 0U);
+    const std::span<const std::uint8_t> payloadSpan(bytes.data() + kSaveStateHeaderSize,
+                                                    bytes.size() - kSaveStateHeaderSize);
+    CHECK(readLe32(bytes, 16) == saveStateCrc32(payloadSpan));
+    // Sparse + RLE: far smaller than the 64 MiB guest RAM image.
+    CHECK(bytes.size() < 512U * 1024U);
+
+    // Keep running: several registers, RAM and the guest time advance.
+    batches = 0;
+    while (session.step(50) && guestRead32(session.memory(), 0x00900000U) < 100U && batches < 10000) {
+        ++batches;
+    }
+    CHECK(guestRead32(session.memory(), 0x00900000U) >= 100U);
+    CHECK(!cpuEquals(session.cpu(), cpuBefore));
+    CHECK(session.executedSteps() > stepsBefore);
+
+    // Restore: every register, the guest RAM, NV2A PCRTC_START and the HLE
+    // heap come back exactly.
+    CHECK(loadState(session, bytes, &error));
+    CHECK(error.empty());
+    CHECK(cpuEquals(session.cpu(), cpuBefore));
+    CHECK(session.cpu().esi == heapPointer);
+    CHECK(session.cpu().eip == cpuBefore.eip);
+    CHECK(session.cpu().esp == cpuBefore.esp);
+    CHECK(session.cpu().eflags == cpuBefore.eflags);
+    CHECK(guestRead32(session.memory(), 0x00900000U) == counterBefore);
+    CHECK(guestRead32(session.memory(), 0x00900004U) == 0xCAFEBABEU);
+    CHECK(guestRead32(session.memory(), 0x00100000U) == 0x00FF00FFU);
+    CHECK(guestRead32(session.memory(), heapPointer) == 0x13572468U);
+    CHECK(session.executedSteps() == stepsBefore);
+    CHECK(session.isRunning());
+    const Nv2a2DState nv2aAfter = session.nv2a().saveState();
+    CHECK(nv2aAfter.pcrtcStart == nv2aBefore.pcrtcStart);
+    CHECK(nv2aAfter.enabled == nv2aBefore.enabled);
+    CHECK(nv2aAfter.width == nv2aBefore.width);
+    CHECK(nv2aAfter.height == nv2aBefore.height);
+    CHECK(nv2aAfter.pcrtcIntr == nv2aBefore.pcrtcIntr);
+    CHECK(nv2aAfter.pfbCfg0 == nv2aBefore.pfbCfg0);
+    CHECK(nv2aAfter.misc.size() == nv2aBefore.misc.size());
+    CHECK(session.nv2a().pcrtcStart() == 0x00100000U);
+    const KernelHle::HeapState heapAfter = session.kernel().saveHeapState();
+    CHECK(heapAfter.heapBump == heapBefore.heapBump);
+    CHECK(heapAfter.allocated == heapBefore.allocated);
+    CHECK(heapAfter.freeBlocks == heapBefore.freeBlocks);
+    CHECK(heapAfter.events == heapBefore.events);
+    CHECK(heapAfter.tickCount == heapBefore.tickCount);
+    CHECK(heapAfter.systemTime == heapBefore.systemTime);
+    CHECK(heapAfter.kernelCalls == heapBefore.kernelCalls);
+    CHECK(heapAfter.apuControl == heapBefore.apuControl);
+    CHECK(heapAfter.apuSampleRate == heapBefore.apuSampleRate);
+
+    // Deterministic replay: save after load is byte-identical, and 300 steps
+    // from the restored point produce the same state as loading again.
+    std::vector<std::uint8_t> afterLoad;
+    CHECK(saveState(session, afterLoad, &error));
+    CHECK(afterLoad == bytes);
+    for (int i = 0; i < 6; ++i) {
+        (void)session.step(50);
+    }
+    std::vector<std::uint8_t> continuedA;
+    CHECK(saveState(session, continuedA, &error));
+    CHECK(continuedA != bytes);
+    CHECK(loadState(session, bytes, &error));
+    for (int i = 0; i < 6; ++i) {
+        (void)session.step(50);
+    }
+    std::vector<std::uint8_t> continuedB;
+    CHECK(saveState(session, continuedB, &error));
+    CHECK(continuedA == continuedB);
+
+    // Member wrappers behave the same as the free functions.
+    std::vector<std::uint8_t> memberBytes;
+    CHECK(session.saveState(memberBytes, &error));
+    CHECK(memberBytes == continuedB);
+    CHECK(session.loadState(memberBytes, &error));
+    CHECK(session.isRunning());
+
+    // The restored NV2A 2D state still drives the framebuffer output path
+    // (done last because flushing clears the register dirty flag).
+    CHECK(session.syncFramebuffer());
+    CHECK(framebuffer.guestActive());
+    CHECK(framebuffer.getPixel(0, 0) == 0xFFFF00FFU);  // alpha 0xFF promoted
+}
+
+void testSaveStateRejection() {
+    const std::vector<std::byte> code = buildStateLoopProgram();
+    const std::vector<std::byte> xbeA = buildRunnableXbe(code, {165}, {});
+    XbeOptions optionsB;
+    optionsB.titleId = 0xCAFEBABEU;
+    optionsB.title = u"Other Game";
+    const std::vector<std::byte> xbeB = buildRunnableXbe(code, {165}, {}, optionsB);
+    const MemoryReader readerA(spanOf(xbeA));
+    const MemoryReader readerB(spanOf(xbeB));
+
+    RuntimeSession sessionA;
+    CHECK(sessionA.start(readerA, "a.xbe"));
+    CHECK(sessionA.result().titleId == "4E4D5832");
+    for (int i = 0; i < 4; ++i) {
+        (void)sessionA.step(50);
+    }
+    std::vector<std::uint8_t> goodA;
+    std::string error;
+    CHECK(saveState(sessionA, goodA, &error));
+    const CpuState cpuA = sessionA.cpu();
+    const std::uint32_t counterA = guestRead32(sessionA.memory(), 0x00900000U);
+    const std::uint64_t stepsA = sessionA.executedSteps();
+
+    auto expectRejected = [&](const std::vector<std::uint8_t>& blob,
+                              const char* needle) {
+        std::string rejectError;
+        CHECK(!loadState(sessionA, blob, &rejectError));
+        CHECK(!rejectError.empty());
+        CHECK(rejectError.find(needle) != std::string::npos);
+        // The live session must be untouched after a rejected load.
+        CHECK(cpuEquals(sessionA.cpu(), cpuA));
+        CHECK(guestRead32(sessionA.memory(), 0x00900000U) == counterA);
+        CHECK(sessionA.executedSteps() == stepsA);
+        CHECK(sessionA.isRunning());
+        CHECK(guestRead32(sessionA.memory(), 0x00100000U) == 0x00FF00FFU);
+    };
+
+    // Corrupted payload byte -> CRC mismatch.
+    {
+        std::vector<std::uint8_t> bad = goodA;
+        bad.back() ^= 0xFFU;
+        expectRejected(bad, "CRC");
+    }
+    {
+        std::vector<std::uint8_t> bad = goodA;
+        bad[kSaveStateHeaderSize + 5U] ^= 0x01U;
+        expectRejected(bad, "CRC");
+    }
+    // Wrong magic.
+    {
+        std::vector<std::uint8_t> bad = goodA;
+        bad[0] = 'X';
+        expectRejected(bad, "magic");
+    }
+    // Unsupported version (even with a valid CRC).
+    {
+        std::vector<std::uint8_t> bad = goodA;
+        writeLe32(bad, 4, kSaveStateVersion + 1U);
+        (void)recomputeSaveStateCrc(bad);
+        expectRejected(bad, "version");
+    }
+    // Unknown flag bits.
+    {
+        std::vector<std::uint8_t> bad = goodA;
+        writeLe32(bad, 8, 0x80000001U);
+        expectRejected(bad, "flags");
+    }
+    // Truncated / too small / trailing garbage.
+    {
+        std::vector<std::uint8_t> bad = goodA;
+        bad.resize(bad.size() - 10U);
+        expectRejected(bad, "size");
+    }
+    {
+        std::vector<std::uint8_t> bad(goodA.begin(), goodA.begin() + 16);
+        expectRejected(bad, "too small");
+    }
+    {
+        std::vector<std::uint8_t> bad = goodA;
+        bad.push_back(0x00);
+        expectRejected(bad, "size");
+    }
+    // Wrong Title ID with a valid CRC (snapshot from another game).
+    {
+        RuntimeSession sessionB;
+        CHECK(sessionB.start(readerB, "b.xbe"));
+        CHECK(sessionB.result().titleId == "CAFEBABE");
+        for (int i = 0; i < 4; ++i) {
+            (void)sessionB.step(50);
+        }
+        std::vector<std::uint8_t> goodB;
+        CHECK(saveState(sessionB, goodB, &error));
+        std::string rejectError;
+        CHECK(!loadState(sessionA, goodB, &rejectError));
+        CHECK(rejectError.find("Title ID") != std::string::npos);
+        CHECK(cpuEquals(sessionA.cpu(), cpuA));
+        CHECK(guestRead32(sessionA.memory(), 0x00900000U) == counterA);
+        CHECK(sessionA.executedSteps() == stepsA);
+        std::string reverseError;
+        CHECK(!loadState(sessionB, goodA, &reverseError));
+        CHECK(reverseError.find("Title ID") != std::string::npos);
+    }
+    // Invalid NV2A register value with a valid CRC (misaligned PCRTC_START).
+    {
+        std::vector<std::uint8_t> bad = goodA;
+        // Payload layout: titleId text (4+8) + steps (8) + cpu (40) +
+        // pcrtcIntr (4) + pcrtcIntrEn (4) + pcrtcStart (4).
+        const std::size_t pcrtcStartOffset = kSaveStateHeaderSize + 4U + 8U + 8U + 40U + 8U;
+        CHECK(readLe32(bad, pcrtcStartOffset) == 0x00100000U);
+        writeLe32(bad, pcrtcStartOffset, 0x00100001U);  // misaligned -> invalid
+        (void)recomputeSaveStateCrc(bad);
+        expectRejected(bad, "NV2A");
+    }
+    // Unloaded sessions reject save and load.
+    {
+        RuntimeSession empty;
+        std::vector<std::uint8_t> out;
+        std::string emptyError;
+        CHECK(!saveState(empty, out, &emptyError));
+        CHECK(!emptyError.empty());
+        CHECK(out.empty());
+        emptyError.clear();
+        CHECK(!loadState(empty, goodA, &emptyError));
+        CHECK(!emptyError.empty());
+        CHECK(!empty.saveState(out, &emptyError));
+        CHECK(!empty.loadState(goodA, &emptyError));
+    }
+}
+
 int main() {
     testReaderBasics();
     testXbeRetail();
@@ -7714,6 +8290,9 @@ int main() {
     testBlockCacheBlockBuilding();
     testBlockCacheEquivalence();
     testPerfStats();
+    testHostSaveStore();
+    testSaveStateRecovery();
+    testSaveStateRejection();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

@@ -80,6 +80,27 @@ inline constexpr std::uint32_t kOrdinalCairnAudioTone = 404;    // ULONG CairnAu
 // x86 calling convention (stdcall callee cleanup, cdecl for variadic DbgPrint).
 class KernelHle final {
 public:
+    // Phase-10 save-state snapshot of the HLE bookkeeping that is not guest
+    // RAM: heap bump pointer, free/allocated block lists, event states, guest
+    // time/tick counters, kernel call counters and the minimal APU register
+    // placeholder. Logs are host diagnostics and are not part of a save state.
+    struct HeapState {
+        std::uint32_t heapBump = 0;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> freeBlocks;  // address -> size
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> allocated;   // address -> size
+        std::vector<std::pair<std::uint32_t, bool>> events;                // address -> signaled
+        std::uint64_t tickCount = 0;
+        std::uint64_t systemTime = 0;
+        std::uint64_t kernelCalls = 0;
+        std::uint32_t framePresentCount = 0;
+        std::uint32_t patternCount = 0;
+        std::uint32_t audioSubmitCount = 0;
+        std::uint32_t audioToneCount = 0;
+        std::uint32_t apuControl = 1;
+        std::uint32_t apuPcmOutVolume = 0xFFFFFFFFU;
+        std::uint32_t apuSampleRate = kAudioSampleRate;
+    };
+
     struct DispatchResult {
         ExitReason exit = ExitReason::None;  // None = continue guest execution
         std::string error;
@@ -129,6 +150,13 @@ public:
     [[nodiscard]] std::uint64_t performanceCounter() const noexcept { return lastPerformanceCounter_; }
     [[nodiscard]] std::uint64_t systemTime() const noexcept { return systemTime_; }
     [[nodiscard]] bool eventState(std::uint32_t eventAddress) const noexcept;
+
+    // Phase-10 save-state support: snapshot, validation and restore of the
+    // heap/event/counter/APU bookkeeping. isValidHeapState() checks every
+    // block range and register value before anything is mutated.
+    [[nodiscard]] HeapState saveHeapState() const;
+    [[nodiscard]] bool isValidHeapState(const HeapState& state) const noexcept;
+    [[nodiscard]] bool restoreHeapState(const HeapState& state) noexcept;
 
 private:
     bool readU8(std::uint32_t address, std::uint8_t& out);

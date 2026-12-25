@@ -2,12 +2,17 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <system_error>
 
 #include "cairn/xiso.hpp"
 
 namespace cairn {
 
 namespace {
+
+namespace fs = std::filesystem;
 
 char lowerAscii(char c) noexcept {
     if (c >= 'A' && c <= 'Z') {
@@ -41,6 +46,86 @@ std::string displayDrivePath(char drive, const std::string& displayRelative) {
     out += ":\\";
     out += displayRelative;
     return out;
+}
+
+// Canonical lowercase '/'-separated relative path validator shared by
+// importMemoryFile() and HostSaveStore. Rejects escapes (".."), absolute
+// paths, empty segments, uppercase bytes and Xbox-invalid characters.
+bool isCanonicalVfsRelative(const std::string& path) {
+    if (path.empty() || path.size() > kVfsMaxPathLength) {
+        return false;
+    }
+    if (path.front() == '/' || path.back() == '/') {
+        return false;
+    }
+    if (path.find("//") != std::string::npos) {
+        return false;
+    }
+    for (const char raw : path) {
+        const unsigned char c = static_cast<unsigned char>(raw);
+        if (raw == '\\') {
+            return false;
+        }
+        if (c < 0x20 || c == 0x7F) {
+            return false;
+        }
+        if (raw >= 'A' && raw <= 'Z') {
+            return false;  // canonical paths are lowercase
+        }
+        switch (raw) {
+            case '<':
+            case '>':
+            case '"':
+            case '|':
+            case '?':
+            case '*':
+            case ':':
+                return false;
+            default:
+                break;
+        }
+    }
+    std::size_t start = 0;
+    while (start <= path.size()) {
+        const std::size_t slash = path.find('/', start);
+        const std::size_t end = slash == std::string::npos ? path.size() : slash;
+        const std::string_view segment(path.data() + start, end - start);
+        if (segment.empty() || segment == "." || segment == ".." || segment.size() > 255) {
+            return false;
+        }
+        if (slash == std::string::npos) {
+            break;
+        }
+        start = slash + 1;
+    }
+    // Cross-check with the guest path normalizer: the input must already be
+    // canonical (lowercase, no escapes).
+    std::string xboxPath = "U:\\";
+    for (const char c : path) {
+        xboxPath.push_back(c == '/' ? '\\' : c);
+    }
+    const VfsPath normalized = normalizeXboxPath(xboxPath);
+    return normalized.valid && normalized.drive == 'U' && normalized.relative == path;
+}
+
+bool pathContainsDotDot(const std::string& path) {
+    std::size_t start = 0;
+    while (start <= path.size()) {
+        const std::size_t sep = path.find_first_of("/\\", start);
+        const std::size_t end = sep == std::string::npos ? path.size() : sep;
+        if (path.compare(start, end - start, "..") == 0 && end - start == 2) {
+            return true;
+        }
+        if (sep == std::string::npos) {
+            break;
+        }
+        start = sep + 1;
+    }
+    return false;
+}
+
+std::string toString(const std::error_code& ec) {
+    return ec ? (ec.message() + " (" + ec.category().name() + ")") : std::string("no error");
 }
 
 }  // namespace
@@ -435,6 +520,9 @@ VfsStatus VirtualFileSystem::remove(std::string_view rawPath) {
         }
     }
     files.erase(it);
+    if (saveHook_ != nullptr) {
+        saveHook_->onFileRemoved(path.drive, path.relative);
+    }
     return VfsStatus::Ok;
 }
 
@@ -691,6 +779,583 @@ std::size_t VirtualFileSystem::memoryFileCount(char drive) const noexcept {
         return uFiles_.size();
     }
     return 0;
+}
+
+bool VirtualFileSystem::importMemoryFile(char drive,
+                                         const std::string& relativePath,
+                                         std::span<const std::byte> data,
+                                         std::string* error) {
+    const char upper = upperAscii(drive);
+    if (upper != 'T' && upper != 'U') {
+        if (error != nullptr) {
+            *error = "import the file into T: or U: only";
+        }
+        return false;
+    }
+    if (!isCanonicalVfsRelative(relativePath)) {
+        if (error != nullptr) {
+            *error = "rejected unsafe save path: " + relativePath;
+        }
+        return false;
+    }
+    if (data.size() > kVfsMaxMemoryFileSize) {
+        if (error != nullptr) {
+            *error = "save file exceeds the 16 MiB VFS file limit";
+        }
+        return false;
+    }
+    MemoryFile file;
+    for (std::size_t i = 0; i < relativePath.size(); ++i) {
+        const char c = relativePath[i];
+        file.displayPath.push_back(c == '/' ? '\\' : upperAscii(c));
+    }
+    file.data.assign(data.begin(), data.end());
+    memoryFiles(upper)[relativePath] = std::move(file);
+    return true;
+}
+
+void VirtualFileSystem::flushSaves() {
+    if (saveHook_ != nullptr) {
+        saveHook_->onFlush();
+    }
+}
+
+VirtualFileSystem::Snapshot VirtualFileSystem::saveMemoryState() const {
+    Snapshot snapshot;
+    auto appendDrive = [&snapshot](char drive, const MemoryMap& files, const std::set<std::string>& dirs) {
+        for (const auto& entry : files) {
+            SnapshotFile file;
+            file.drive = drive;
+            file.path = entry.first;
+            file.displayPath = entry.second.displayPath;
+            file.data = entry.second.data;
+            snapshot.files.push_back(std::move(file));
+        }
+        for (const std::string& dir : dirs) {
+            SnapshotDir entry;
+            entry.drive = drive;
+            entry.path = dir;
+            snapshot.dirs.push_back(std::move(entry));
+        }
+    };
+    appendDrive('T', tFiles_, tDirs_);
+    appendDrive('U', uFiles_, uDirs_);
+    for (const auto& entry : handles_) {
+        SnapshotHandle handle;
+        handle.handle = entry.first;
+        handle.drive = entry.second.drive;
+        handle.path = entry.second.path;
+        handle.writable = entry.second.writable;
+        handle.position = entry.second.position;
+        handle.discOffset = entry.second.discOffset;
+        handle.discSize = entry.second.discSize;
+        snapshot.handles.push_back(std::move(handle));
+    }
+    return snapshot;
+}
+
+bool VirtualFileSystem::isValidMemoryState(const Snapshot& snapshot, std::string* error) const {
+    auto fail = [error](const std::string& message) {
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+    if (snapshot.files.size() > 65536U || snapshot.dirs.size() > 65536U) {
+        return fail("save state VFS table too large");
+    }
+    if (snapshot.handles.size() > kVfsMaxOpenHandles) {
+        return fail("save state has too many open VFS handles");
+    }
+    for (const SnapshotFile& file : snapshot.files) {
+        if (file.drive != 'T' && file.drive != 'U') {
+            return fail("save state VFS file has an invalid drive");
+        }
+        if (!isCanonicalVfsRelative(file.path)) {
+            return fail("save state VFS file path is not canonical: " + file.path);
+        }
+        if (file.data.size() > kVfsMaxMemoryFileSize) {
+            return fail("save state VFS file exceeds 16 MiB: " + file.path);
+        }
+    }
+    for (const SnapshotDir& dir : snapshot.dirs) {
+        if (dir.drive != 'T' && dir.drive != 'U') {
+            return fail("save state VFS directory has an invalid drive");
+        }
+        if (!isCanonicalVfsRelative(dir.path)) {
+            return fail("save state VFS directory path is not canonical: " + dir.path);
+        }
+    }
+    for (const SnapshotHandle& handle : snapshot.handles) {
+        if (handle.handle < kVfsFirstHandle) {
+            return fail("save state VFS handle is below the first handle");
+        }
+        if (handle.drive == 'D') {
+            if (!discMounted_ || discFiles_.find(handle.path) == discFiles_.end()) {
+                return fail("save state D: handle does not exist in the mounted image");
+            }
+        } else if (handle.drive == 'T' || handle.drive == 'U') {
+            if (!isCanonicalVfsRelative(handle.path)) {
+                return fail("save state VFS handle path is not canonical");
+            }
+            bool found = false;
+            for (const SnapshotFile& file : snapshot.files) {
+                if (file.drive == handle.drive && file.path == handle.path) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return fail("save state VFS handle has no backing file: " + handle.path);
+            }
+        } else {
+            return fail("save state VFS handle has an invalid drive");
+        }
+    }
+    return true;
+}
+
+bool VirtualFileSystem::restoreMemoryState(const Snapshot& snapshot, std::string* error) {
+    std::string validationError;
+    if (!isValidMemoryState(snapshot, &validationError)) {
+        if (error != nullptr) {
+            *error = validationError;
+        }
+        return false;
+    }
+    tFiles_.clear();
+    uFiles_.clear();
+    tDirs_.clear();
+    uDirs_.clear();
+    handles_.clear();
+    for (const SnapshotFile& file : snapshot.files) {
+        MemoryFile memoryFile;
+        memoryFile.displayPath = file.displayPath.empty() ? file.path : file.displayPath;
+        memoryFile.data = file.data;
+        memoryFiles(file.drive).emplace(file.path, std::move(memoryFile));
+    }
+    for (const SnapshotDir& dir : snapshot.dirs) {
+        memoryDirs(dir.drive).insert(dir.path);
+    }
+    for (const SnapshotHandle& entry : snapshot.handles) {
+        Handle handle;
+        handle.drive = entry.drive;
+        handle.path = entry.path;
+        handle.writable = entry.writable;
+        handle.position = entry.position;
+        if (entry.drive == 'D') {
+            const auto disc = discFiles_.find(entry.path);
+            handle.discOffset = disc->second.offset;
+            handle.discSize = disc->second.size;
+        }
+        handles_.emplace(entry.handle, std::move(handle));
+    }
+    return true;
+}
+
+// --- Phase 10: HostSaveStore ---------------------------------------------
+
+bool HostSaveStore::isValidTitleId(const std::string& titleIdHex) noexcept {
+    if (titleIdHex.empty() || titleIdHex.size() > kMaxTitleIdLength) {
+        return false;
+    }
+    for (const char raw : titleIdHex) {
+        const bool allowed = (raw >= '0' && raw <= '9') || (raw >= 'a' && raw <= 'z') ||
+                             (raw >= 'A' && raw <= 'Z') || raw == '_' || raw == '-';
+        if (!allowed) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HostSaveStore::isSafeRelativePath(const std::string& relativePath) noexcept {
+    return isCanonicalVfsRelative(relativePath);
+}
+
+bool HostSaveStore::setSaveRoot(const std::string& rootPath, const std::string& titleIdHex) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto fail = [this](const std::string& message) {
+        lastError_ = message;
+        return false;
+    };
+    if (rootPath.empty() || rootPath.size() > 1024U) {
+        return fail("save root path is empty or too long");
+    }
+    if (rootPath.find('\0') != std::string::npos || pathContainsDotDot(rootPath)) {
+        return fail("save root path contains an invalid component");
+    }
+    if (!isValidTitleId(titleIdHex)) {
+        return fail("invalid Title ID for the save directory: " + titleIdHex);
+    }
+    std::string upperTitle;
+    upperTitle.reserve(titleIdHex.size());
+    for (const char raw : titleIdHex) {
+        upperTitle.push_back(upperAscii(raw));
+    }
+    std::error_code ec;
+    const fs::path dir = fs::path(rootPath) / upperTitle;
+    fs::create_directories(dir / "T", ec);
+    if (ec) {
+        return fail("cannot create save directory: " + toString(ec));
+    }
+    fs::create_directories(dir / "U", ec);
+    if (ec) {
+        return fail("cannot create save directory: " + toString(ec));
+    }
+    rootPath_ = rootPath;
+    titleId_ = upperTitle;
+    saveDir_ = dir.generic_string();
+    lastError_.clear();
+    return true;
+}
+
+void HostSaveStore::reset() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    rootPath_.clear();
+    titleId_.clear();
+    saveDir_.clear();
+}
+
+bool HostSaveStore::configured() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !saveDir_.empty();
+}
+
+std::string HostSaveStore::driveDirectory(char drive) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (saveDir_.empty()) {
+        return {};
+    }
+    const char upper = upperAscii(drive);
+    if (upper != 'T' && upper != 'U') {
+        return {};
+    }
+    return saveDir_ + "/" + std::string(1, upper);
+}
+
+bool HostSaveStore::writeHostFileLocked(char drive,
+                                        const std::string& relativePath,
+                                        std::span<const std::byte> data,
+                                        std::string* error) {
+    auto fail = [this, error](const std::string& message, bool rejected) {
+        lastError_ = message;
+        if (rejected) {
+            ++rejectedWrites_;
+        }
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+    const char upper = upperAscii(drive);
+    if (upper != 'T' && upper != 'U') {
+        return fail("save drive must be T: or U:", true);
+    }
+    if (saveDir_.empty()) {
+        return fail("save root is not configured", true);
+    }
+    if (!isSafeRelativePath(relativePath)) {
+        return fail("rejected unsafe save path: " + relativePath, true);
+    }
+    if (data.size() > kMaxFileBytes) {
+        return fail("save file exceeds the 16 MiB limit", true);
+    }
+    fs::path target = fs::path(saveDir_) / std::string(1, upper);
+    std::size_t start = 0;
+    while (start <= relativePath.size()) {
+        const std::size_t slash = relativePath.find('/', start);
+        const std::size_t end = slash == std::string::npos ? relativePath.size() : slash;
+        target /= relativePath.substr(start, end - start);
+        if (slash == std::string::npos) {
+            break;
+        }
+        start = slash + 1;
+    }
+    std::error_code ec;
+    fs::create_directories(target.parent_path(), ec);
+    if (ec) {
+        return fail("cannot create save directory: " + toString(ec), false);
+    }
+    fs::path temp = target;
+    temp += ".tmp";
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return fail("cannot open temporary save file for writing", false);
+        }
+        if (!data.empty()) {
+            out.write(reinterpret_cast<const char*>(data.data()),
+                      static_cast<std::streamsize>(data.size()));
+        }
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            fs::remove(temp, ec);
+            return fail("failed while writing the temporary save file", false);
+        }
+    }
+    fs::rename(temp, target, ec);
+    if (ec) {
+        std::error_code removeError;
+        fs::remove(temp, removeError);
+        return fail("atomic rename failed: " + toString(ec), false);
+    }
+    ++filesWritten_;
+    bytesWritten_ += data.size();
+    lastError_.clear();
+    return true;
+}
+
+bool HostSaveStore::readHostFileLocked(char drive,
+                                       const std::string& relativePath,
+                                       std::vector<std::byte>& out,
+                                       std::string* error) const {
+    out.clear();
+    auto fail = [error](const std::string& message) {
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+    const char upper = upperAscii(drive);
+    if (upper != 'T' && upper != 'U') {
+        return fail("save drive must be T: or U:");
+    }
+    if (saveDir_.empty()) {
+        return fail("save root is not configured");
+    }
+    if (!isSafeRelativePath(relativePath)) {
+        return fail("rejected unsafe save path: " + relativePath);
+    }
+    fs::path target = fs::path(saveDir_) / std::string(1, upper);
+    std::size_t start = 0;
+    while (start <= relativePath.size()) {
+        const std::size_t slash = relativePath.find('/', start);
+        const std::size_t end = slash == std::string::npos ? relativePath.size() : slash;
+        target /= relativePath.substr(start, end - start);
+        if (slash == std::string::npos) {
+            break;
+        }
+        start = slash + 1;
+    }
+    std::error_code ec;
+    if (!fs::exists(target, ec) || ec) {
+        return fail("save file not found: " + relativePath);
+    }
+    const std::uintmax_t size = fs::file_size(target, ec);
+    if (ec) {
+        return fail("cannot stat save file: " + toString(ec));
+    }
+    if (size > kMaxFileBytes) {
+        return fail("save file exceeds the 16 MiB limit");
+    }
+    std::ifstream in(target, std::ios::binary);
+    if (!in) {
+        return fail("cannot open save file for reading");
+    }
+    try {
+        out.resize(static_cast<std::size_t>(size));
+    } catch (...) {
+        return fail("out of memory while reading the save file");
+    }
+    if (size > 0) {
+        in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
+        if (!in || in.gcount() != static_cast<std::streamsize>(size)) {
+            out.clear();
+            return fail("failed while reading the save file");
+        }
+    }
+    return true;
+}
+
+bool HostSaveStore::removeHostFileLocked(char drive,
+                                         const std::string& relativePath,
+                                         std::string* error) {
+    auto fail = [this, error](const std::string& message) {
+        lastError_ = message;
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+    const char upper = upperAscii(drive);
+    if (upper != 'T' && upper != 'U') {
+        return fail("save drive must be T: or U:");
+    }
+    if (saveDir_.empty()) {
+        return fail("save root is not configured");
+    }
+    if (!isSafeRelativePath(relativePath)) {
+        return fail("rejected unsafe save path: " + relativePath);
+    }
+    fs::path target = fs::path(saveDir_) / std::string(1, upper);
+    std::size_t start = 0;
+    while (start <= relativePath.size()) {
+        const std::size_t slash = relativePath.find('/', start);
+        const std::size_t end = slash == std::string::npos ? relativePath.size() : slash;
+        target /= relativePath.substr(start, end - start);
+        if (slash == std::string::npos) {
+            break;
+        }
+        start = slash + 1;
+    }
+    std::error_code ec;
+    const bool removed = fs::remove(target, ec);
+    if (ec) {
+        return fail("cannot remove save file: " + toString(ec));
+    }
+    if (!removed) {
+        return fail("save file not found: " + relativePath);
+    }
+    ++filesRemoved_;
+    lastError_.clear();
+    return true;
+}
+
+bool HostSaveStore::writeHostFile(char drive,
+                                  const std::string& relativePath,
+                                  std::span<const std::byte> data,
+                                  std::string* error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return writeHostFileLocked(drive, relativePath, data, error);
+}
+
+bool HostSaveStore::readHostFile(char drive,
+                                 const std::string& relativePath,
+                                 std::vector<std::byte>& out,
+                                 std::string* error) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return readHostFileLocked(drive, relativePath, out, error);
+}
+
+bool HostSaveStore::removeHostFile(char drive,
+                                   const std::string& relativePath,
+                                   std::string* error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return removeHostFileLocked(drive, relativePath, error);
+}
+
+std::vector<std::string> HostSaveStore::listHostFiles(char drive) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> files;
+    const char upper = upperAscii(drive);
+    if (upper != 'T' && upper != 'U') {
+        return files;
+    }
+    if (saveDir_.empty()) {
+        return files;
+    }
+    const fs::path dir = fs::path(saveDir_) / std::string(1, upper);
+    std::error_code ec;
+    if (!fs::exists(dir, ec) || ec) {
+        return files;
+    }
+    for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+         it != end && !ec; it.increment(ec)) {
+        if (!it->is_regular_file(ec) || ec) {
+            continue;
+        }
+        files.push_back(fs::relative(it->path(), dir, ec).generic_string());
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+std::size_t HostSaveStore::loadInto(VirtualFileSystem& vfs, std::string* error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (saveDir_.empty()) {
+        if (error != nullptr) {
+            *error = "save root is not configured";
+        }
+        return 0;
+    }
+    std::size_t imported = 0;
+    std::string firstError;
+    for (const char drive : {'T', 'U'}) {
+        const fs::path dir = fs::path(saveDir_) / std::string(1, drive);
+        std::error_code ec;
+        if (!fs::exists(dir, ec) || ec) {
+            continue;
+        }
+        for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+             it != end && !ec; it.increment(ec)) {
+            if (!it->is_regular_file(ec) || ec) {
+                continue;
+            }
+            const std::string relative = fs::relative(it->path(), dir, ec).generic_string();
+            if (ec) {
+                ec.clear();
+                continue;
+            }
+            if (!isSafeRelativePath(relative)) {
+                ++rejectedWrites_;
+                lastError_ = "rejected unsafe persisted save name: " + relative;
+                if (firstError.empty()) {
+                    firstError = lastError_;
+                }
+                continue;
+            }
+            std::vector<std::byte> data;
+            std::string readError;
+            if (!readHostFileLocked(drive, relative, data, &readError)) {
+                ++rejectedWrites_;
+                lastError_ = readError;
+                if (firstError.empty()) {
+                    firstError = readError;
+                }
+                continue;
+            }
+            std::string importError;
+            if (!vfs.importMemoryFile(drive, relative, std::span<const std::byte>(data.data(), data.size()),
+                                      &importError)) {
+                ++rejectedWrites_;
+                lastError_ = importError;
+                if (firstError.empty()) {
+                    firstError = importError;
+                }
+                continue;
+            }
+            ++imported;
+            ++filesLoaded_;
+        }
+    }
+    if (!firstError.empty() && error != nullptr) {
+        *error = firstError;
+    }
+    return imported;
+}
+
+void HostSaveStore::onFileSaved(char drive,
+                                const std::string& relativePath,
+                                std::span<const std::byte> data) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (saveDir_.empty()) {
+        return;
+    }
+    (void)writeHostFileLocked(drive, relativePath, data, nullptr);
+}
+
+void HostSaveStore::onFileRemoved(char drive, const std::string& relativePath) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (saveDir_.empty()) {
+        return;
+    }
+    // A missing host copy is fine: the file may have existed only in memory
+    // (for example before the hook was attached).
+    std::string ignored;
+    if (!removeHostFileLocked(drive, relativePath, &ignored)) {
+        lastError_.clear();
+    }
+}
+
+void HostSaveStore::onFlush() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++flushes_;  // every change is already written atomically (temp + rename)
 }
 
 }  // namespace cairn

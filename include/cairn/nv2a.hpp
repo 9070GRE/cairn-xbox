@@ -65,6 +65,26 @@ inline constexpr std::uint32_t kNv2aMaxFbHeight = 480U;
 // is aligned down to a 4-byte pixel boundary.
 inline constexpr std::uint32_t kNv2aStartMask = 0x03FFFFFCU;
 
+// Phase-10 save-state snapshot of the 2D register model (all registers a
+// guest can observe through MMIO: PCRTC_START/INTR, PFB_CFG0, resolution,
+// PFIFO DMA stubs, staged pushbuffer registers, PRAMDAC window and misc stubs).
+struct Nv2a2DState {
+    std::uint32_t pcrtcIntr = 0;
+    std::uint32_t pcrtcIntrEn = 0;
+    std::uint32_t pcrtcStart = 0;
+    std::uint32_t pfbCfg0 = 0;
+    std::uint32_t width = kNv2aDefaultFbWidth;
+    std::uint32_t height = kNv2aDefaultFbHeight;
+    bool enabled = false;
+    bool dirty = false;
+    std::uint32_t pfifoDmaPut = 0;
+    std::uint32_t pfifoDmaGet = 0;
+    std::uint32_t pushBufferAddress = 0;
+    std::uint32_t pushBufferLength = 0;
+    std::array<std::uint32_t, 64> pramdac{};
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> misc;
+};
+
 // Minimal NV2A 2D display engine. It sits on the guest memory bus: any access
 // inside 0xFD000000..0xFDFFFFFF is routed here by GuestMemory (and therefore by
 // X86Interpreter and KernelHle) instead of hitting the 64 MiB RAM bounds
@@ -129,6 +149,13 @@ public:
 
     // Restores power-on defaults (unused NV2A offsets read as zero).
     void reset() noexcept;
+
+    // Phase-10 save-state support. saveState() copies every guest-visible
+    // register; isValidState()/restoreState() validate before mutating (safe
+    // framebuffer offset, resolution bounds, misc register count).
+    [[nodiscard]] Nv2a2DState saveState() const;
+    [[nodiscard]] static bool isValidState(const Nv2a2DState& state, std::size_t guestRamSize) noexcept;
+    [[nodiscard]] bool restoreState(const Nv2a2DState& state) noexcept;
 
 private:
     [[nodiscard]] std::uint32_t readRegister(std::uint32_t alignedAddress) const noexcept;

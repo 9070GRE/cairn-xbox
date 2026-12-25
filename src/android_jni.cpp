@@ -3,9 +3,13 @@
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
+#include <vector>
 
 #include "cairn/audio.hpp"
 #include "cairn/display.hpp"
@@ -13,7 +17,9 @@
 #include "cairn/inspect.hpp"
 #include "cairn/reader.hpp"
 #include "cairn/runtime.hpp"
+#include "cairn/savestate.hpp"
 #include "cairn/video_settings.hpp"
+#include "cairn/vfs.hpp"
 
 #ifndef CAIRN_VERSION
 #define CAIRN_VERSION "0.1.0-dev"
@@ -127,6 +133,47 @@ std::string g_lastTitle;
 std::string g_lastExitReason;
 std::uint32_t g_lastKernelCalls = 0;
 
+// Phase-10 persistent save root (set by PlayerActivity to getFilesDir()/saves).
+// Independent from the session lifetime: nativeStartSessionFd picks it up, so
+// the host T:/U: files are loaded into the fresh VFS before the guest starts
+// stepping. g_saveStore is declared before g_session (and its VFS) so the raw
+// VfsSaveHook pointer stays valid until the last session is destroyed.
+std::mutex g_saveConfigMutex;
+std::string g_saveRootPath;
+cairn::HostSaveStore g_saveStore;
+bool g_sessionSaveApplied = false;
+std::string g_sessionDisplayName;
+
+// Sanitized file-name fallback key (uppercase A-Z 0-9 _ -, max 32 chars, no
+// extension) used when an image has no Title ID.
+std::string sanitizeProfileKey(const std::string& displayName) {
+    std::string base = displayName;
+    const std::size_t slash = base.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        base = base.substr(slash + 1);
+    }
+    const std::size_t dot = base.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) {
+        base = base.substr(0, dot);
+    }
+    std::string out;
+    for (const char raw : base) {
+        char c = raw;
+        if (c >= 'a' && c <= 'z') {
+            c = static_cast<char>(c - 'a' + 'A');
+        }
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-';
+        out.push_back(ok ? c : '_');
+        if (out.size() >= 32U) {
+            break;
+        }
+    }
+    if (out.empty()) {
+        out = "GAME";
+    }
+    return out;
+}
+
 // Phase-4 live session state. Lock order (never inverted):
 //   g_sessionMutex -> g_framebufferMutex -> g_runMetaMutex
 std::mutex g_sessionMutex;
@@ -218,7 +265,7 @@ Java_org_cairn_xbox_NativeBridge_nativeStatus(JNIEnv* env, jclass /* clazz */) {
     try {
         const std::string status =
             "Cairn native core " CAIRN_VERSION
-            " loaded; phase 9 x86 basic-block decode cache (BasicBlockCache, SMC-safe page invalidation, hit/miss/invalidation stats), PerfStats profiler, device-RAM auto profile, phase 8 audio output pipeline (48 kHz stereo AudioBuffer, CairnAudioSubmit/CairnAudioTone HLE hooks), phase 7 NV2A PGRAPH pushbuffer decoder, NV097 3D state, software 3D rasteriser, live session, D:/T:/U: VFS, XID input, guest framebuffer, and video settings ready.";
+            " loaded; phase 10 persistent saves (HostSaveStore: atomic root/<TitleID>/T|U directory backend, 16 MiB cap, path-escape rejection), save states (CRNS v1: sparse 4 KiB guest RAM pages with PackBits RLE, CPU registers, NV2A 2D registers, HLE heap/handles, CRC-32, Title ID check), game profiles (Title ID / file name key), phase 9 x86 basic-block decode cache (BasicBlockCache, SMC-safe page invalidation, hit/miss/invalidation stats), PerfStats profiler, device-RAM auto profile, phase 8 audio output pipeline (48 kHz stereo 16-bit AudioBuffer, CairnAudioSubmit/CairnAudioTone HLE hooks), phase 7 NV2A PGRAPH pushbuffer decoder, NV097 3D state, software 3D rasteriser, live session, D:/T:/U: VFS, XID input, guest framebuffer, and video settings ready.";
         return env->NewStringUTF(status.c_str());
     } catch (...) {
         return env->NewStringUTF("Cairn native core " CAIRN_VERSION " loaded");
@@ -507,6 +554,39 @@ Java_org_cairn_xbox_NativeBridge_nativeStartSessionFd(JNIEnv* env,
             g_lastTitle = session->result().title.empty() ? name : session->result().title;
             g_lastExitReason.clear();
             g_lastKernelCalls = 0;
+        }
+        // Phase 10: persistent T:/U: saves. When a save root was configured
+        // (nativeSetSaveRoot), load the host save directory for this Title ID
+        // into the fresh VFS and attach the store as the VFS save hook before
+        // the guest starts stepping.
+        g_sessionDisplayName = name;
+        g_sessionSaveApplied = false;
+        {
+            std::string rootPath;
+            {
+                std::lock_guard<std::mutex> cfgLock(g_saveConfigMutex);
+                rootPath = g_saveRootPath;
+            }
+            if (!rootPath.empty()) {
+                std::string key = session->result().titleId;
+                if (key.empty()) {
+                    key = sanitizeProfileKey(name);
+                }
+                if (g_saveStore.setSaveRoot(rootPath, key)) {
+                    std::string loadError;
+                    const std::size_t loaded = g_saveStore.loadInto(session->vfs(), &loadError);
+                    session->vfs().setSaveHook(&g_saveStore);
+                    g_sessionSaveApplied = true;
+                    g_sessionLogText += "[SAVE] host saves root=" + g_saveStore.rootPath() +
+                                        " key=" + g_saveStore.titleId() +
+                                        " loaded=" + std::to_string(loaded) + "\n";
+                    if (!loadError.empty()) {
+                        g_sessionLogText += "[SAVE] some host saves were skipped: " + loadError + "\n";
+                    }
+                } else {
+                    g_sessionLogText += "[SAVE] save root rejected: " + g_saveStore.lastError() + "\n";
+                }
+            }
         }
         g_runProgress.running.store(true);
         g_runProgress.steps.store(0);
@@ -870,5 +950,220 @@ Java_org_cairn_xbox_NativeBridge_nativeSetBlockCacheEnabled(JNIEnv* /* env */,
             publishPerfStatsLocked();
         }
     } catch (...) {
+    }
+}
+
+// --- Phase 10: persistent T:/U: saves and save states ----------------------
+
+// Sets the host directory that backs persistent T:/U: saves
+// (PlayerActivity passes getFilesDir()/saves). Session-independent: the next
+// nativeStartSessionFd creates <root>/<TitleID>/T and U, imports persisted
+// files into the fresh VFS and attaches the store as the VFS save hook. When
+// a session is already loaded and has not been wired yet, it is applied now.
+// Passing an empty path detaches persistence from the current session.
+extern "C" JNIEXPORT void JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeSetSaveRoot(JNIEnv* env,
+                                                   jclass /* clazz */,
+                                                   jstring path) {
+    try {
+        const std::string root = jstringToStd(env, path);
+        {
+            std::lock_guard<std::mutex> cfgLock(g_saveConfigMutex);
+            g_saveRootPath = root;
+        }
+        std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+        if (!g_session || !g_session->isLoaded()) {
+            return;
+        }
+        if (root.empty()) {
+            g_session->vfs().setSaveHook(nullptr);
+            g_saveStore.reset();
+            g_sessionSaveApplied = false;
+            g_sessionLogText += "[SAVE] host save root cleared\n";
+            return;
+        }
+        if (g_sessionSaveApplied) {
+            return;  // already wired by nativeStartSessionFd
+        }
+        std::string key = g_session->result().titleId;
+        if (key.empty()) {
+            key = sanitizeProfileKey(g_sessionDisplayName);
+        }
+        if (!g_saveStore.setSaveRoot(root, key)) {
+            g_sessionLogText += "[SAVE] save root rejected: " + g_saveStore.lastError() + "\n";
+            return;
+        }
+        std::string loadError;
+        const std::size_t loaded = g_saveStore.loadInto(g_session->vfs(), &loadError);
+        g_session->vfs().setSaveHook(&g_saveStore);
+        g_sessionSaveApplied = true;
+        g_sessionLogText += "[SAVE] host saves root=" + g_saveStore.rootPath() +
+                            " key=" + g_saveStore.titleId() +
+                            " loaded=" + std::to_string(loaded) + "\n";
+        if (!loadError.empty()) {
+            g_sessionLogText += "[SAVE] some host saves were skipped: " + loadError + "\n";
+        }
+    } catch (...) {
+    }
+}
+
+// Saves the complete live session state to filePath (CRNS v1, see
+// cairn/savestate.hpp). Written atomically (temp file + rename) so a crash
+// never leaves a half-written state. Returns true only when the file landed.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeSaveState(JNIEnv* env,
+                                                 jclass /* clazz */,
+                                                 jstring filePath) {
+    try {
+        const std::string path = jstringToStd(env, filePath);
+        if (path.empty()) {
+            return JNI_FALSE;
+        }
+        std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+        if (!g_session || !g_session->isLoaded()) {
+            g_sessionLogText += "[STATE] save failed: no active session\n";
+            return JNI_FALSE;
+        }
+        std::vector<std::uint8_t> bytes;
+        std::string error;
+        if (!g_session->saveState(bytes, &error)) {
+            g_sessionLogText += "[STATE] save failed: " +
+                                (error.empty() ? std::string("unknown error") : error) + "\n";
+            return JNI_FALSE;
+        }
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path target(path);
+        if (target.has_parent_path()) {
+            fs::create_directories(target.parent_path(), ec);
+            if (ec) {
+                g_sessionLogText += "[STATE] save failed: cannot create directory: " + ec.message() + "\n";
+                return JNI_FALSE;
+            }
+        }
+        fs::path temp = target;
+        temp += ".tmp";
+        {
+            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                g_sessionLogText += "[STATE] save failed: cannot open temporary state file\n";
+                return JNI_FALSE;
+            }
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+            out.flush();
+            if (!out.good()) {
+                out.close();
+                fs::remove(temp, ec);
+                g_sessionLogText += "[STATE] save failed: write error\n";
+                return JNI_FALSE;
+            }
+        }
+        fs::rename(temp, target, ec);
+        if (ec) {
+            std::error_code removeError;
+            fs::remove(temp, removeError);
+            g_sessionLogText += "[STATE] save failed: rename error: " + ec.message() + "\n";
+            return JNI_FALSE;
+        }
+        g_sessionLogText += "[STATE] saved " + std::to_string(bytes.size()) + " bytes -> " + path +
+                            " (title=" + g_session->result().titleId + ")\n";
+        return JNI_TRUE;
+    } catch (const std::exception& ex) {
+        try {
+            appendSessionLogLine("[STATE] save failed: " + describeException(ex));
+        } catch (...) {
+        }
+        return JNI_FALSE;
+    } catch (...) {
+        try {
+            appendSessionLogLine("[STATE] save failed: unknown exception");
+        } catch (...) {
+        }
+        return JNI_FALSE;
+    }
+}
+
+// Loads a save state file (CRNS v1) into the live session. A corrupt, foreign
+// or oversized file is rejected without changing the session. On success the
+// session is re-armed for stepping (the Java run loop is restarted by
+// PlayerActivity after this returns true).
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeLoadState(JNIEnv* env,
+                                                 jclass /* clazz */,
+                                                 jstring filePath) {
+    try {
+        const std::string path = jstringToStd(env, filePath);
+        if (path.empty()) {
+            return JNI_FALSE;
+        }
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path target(path);
+        if (!fs::exists(target, ec) || ec) {
+            std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+            g_sessionLogText += "[STATE] load failed: file not found: " + path + "\n";
+            return JNI_FALSE;
+        }
+        const std::uintmax_t fileSize = fs::file_size(target, ec);
+        if (ec || fileSize > cairn::kSaveStateMaxBytes) {
+            std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+            g_sessionLogText += "[STATE] load failed: file too large or unreadable\n";
+            return JNI_FALSE;
+        }
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fileSize));
+        {
+            std::ifstream in(target, std::ios::binary);
+            if (!in) {
+                std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+                g_sessionLogText += "[STATE] load failed: cannot open state file\n";
+                return JNI_FALSE;
+            }
+            if (fileSize > 0) {
+                in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(fileSize));
+                if (!in || in.gcount() != static_cast<std::streamsize>(fileSize)) {
+                    std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+                    g_sessionLogText += "[STATE] load failed: read error\n";
+                    return JNI_FALSE;
+                }
+            }
+        }
+        std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+        if (!g_session || !g_session->isLoaded()) {
+            g_sessionLogText += "[STATE] load failed: no active session\n";
+            return JNI_FALSE;
+        }
+        std::string error;
+        if (!g_session->loadState(std::span<const std::uint8_t>(bytes.data(), bytes.size()), &error)) {
+            g_sessionLogText += "[STATE] load failed: " +
+                                (error.empty() ? std::string("unknown error") : error) + "\n";
+            return JNI_FALSE;
+        }
+        const cairn::RunProgress& progress = g_session->progress();
+        g_runProgress.running.store(true);
+        g_runProgress.steps.store(progress.steps.load());
+        g_runProgress.eip.store(progress.eip.load());
+        g_runProgress.eax.store(progress.eax.load());
+        {
+            std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+            g_lastExitReason.clear();
+            g_lastKernelCalls = static_cast<std::uint32_t>(g_session->result().kernelCalls);
+        }
+        publishPerfStatsLocked();
+        g_sessionLogText += "[STATE] loaded " + std::to_string(bytes.size()) + " bytes from " + path +
+                            " (steps=" + std::to_string(g_session->executedSteps()) + ")\n";
+        return JNI_TRUE;
+    } catch (const std::exception& ex) {
+        try {
+            appendSessionLogLine("[STATE] load failed: " + describeException(ex));
+        } catch (...) {
+        }
+        return JNI_FALSE;
+    } catch (...) {
+        try {
+            appendSessionLogLine("[STATE] load failed: unknown exception");
+        } catch (...) {
+        }
+        return JNI_FALSE;
     }
 }

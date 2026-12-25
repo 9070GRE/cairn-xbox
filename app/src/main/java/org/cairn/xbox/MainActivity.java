@@ -758,9 +758,12 @@ public final class MainActivity extends Activity {
     private void startRun(LibraryEntry entry) {
         // Phase 3: the run button opens the SurfaceView player with the virtual
         // controller, physical pad support, and the translucent quick menu.
+        // Phase 10: pass the inspected Title ID so the player can key per-game
+        // settings profiles (profile_override_<id>) by Title ID (file name fallback).
         Intent intent = new Intent(this, PlayerActivity.class);
         intent.putExtra(PlayerActivity.EXTRA_URI, entry.uri);
         intent.putExtra(PlayerActivity.EXTRA_NAME, entry.displayName);
+        intent.putExtra(PlayerActivity.EXTRA_TITLE_ID, entry.titleId == null ? "" : entry.titleId);
         startActivity(intent);
     }
 

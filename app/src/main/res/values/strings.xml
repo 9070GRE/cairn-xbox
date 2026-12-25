@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   Add game file"</string>
     <string name="supported_types">"XBE executable   •   XISO disc image   •   ISO disc dump"</string>
     <string name="library_heading">"GAME LIBRARY  ·  %1$d"</string>
-    <string name="native_status">"Cairn native core %1$s loaded; phase 9 x86 basic-block decode cache (BasicBlockCache, SMC-safe page invalidation, hit/miss/invalidation stats), PerfStats profiler, device-RAM auto profile, phase 8 audio output pipeline (48 kHz stereo AudioBuffer, CairnAudioSubmit/CairnAudioTone HLE hooks), phase 7 NV2A PGRAPH pushbuffer decoder, NV097 3D state, software 3D rasteriser, live session, D:/T:/U: VFS, XID input, guest framebuffer, and video settings ready."</string>
+    <string name="native_status">"Cairn native core %1$s loaded; phase 10 persistent T:/U: saves (HostSaveStore root/[TitleID]/T|U, atomic temp+rename, 16 MiB cap, path-escape rejection), save states (CRNS v1: sparse 4 KiB guest RAM pages with PackBits RLE, CPU registers, NV2A 2D registers, HLE heap/handle snapshot, CRC-32, Title ID check), game profiles (Title ID / file name key), phase 9 x86 basic-block decode cache (BasicBlockCache, SMC-safe page invalidation, hit/miss/invalidation stats), PerfStats profiler, device-RAM auto profile, phase 8 audio output pipeline (48 kHz stereo AudioBuffer, CairnAudioSubmit/CairnAudioTone HLE hooks), phase 7 NV2A PGRAPH pushbuffer decoder, NV097 3D state, software 3D rasteriser, live session, D:/T:/U: VFS, XID input, guest framebuffer, and video settings ready."</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"No games yet"</string>
@@ -75,7 +75,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: not found\n"</string>
     <string name="dialog_status_parsed">"Parsed"</string>
     <string name="dialog_status_failed">"Failed"</string>
-    <string name="dialog_phase2_notice">"\nPhase 9: Run opens the live RuntimeSession player with the virtual touch controller, physical USB/Bluetooth pad support, the quick menu, Video / Quality settings (0.5x–1080p, 16:9 wide, frame skip, frame interpolation, Nearest/Bilinear/Sharpen filters, x86 block cache ON/OFF), Audio settings (mute ON/OFF, volume 0–100 %, test tone) fed by a 48 kHz stereo 16-bit AudioTrack pipeline, the x86 BasicBlock decode cache with a lightweight PerfStats HUD line (steps/s · cache hit rate) and a one-time device-RAM default profile (≤4.5 GB RAM → 0.5x 240p + Frame skip Auto, ≤7 GB → 1x 480p + Auto, >7 GB → 1.5x 720p + Off), the phase-7 NV2A 3D path (PFIFO pushbuffer decoder, basic NV097 state such as CLEAR_SURFACE, depth test, inline vertices and 2D texture 0, and a 640×480 software rasteriser), the phase-6 .xiso D:/T:/U: virtual file system and the phase-8 audio hooks. Only CAIRNX's own audio ring buffer and test hooks (CairnAudioSubmit 403 / CairnAudioTone 404) exist: the real Xbox MCPX APU DSP, AC'97 codec and DirectSound, full NV2A vertex shaders (VP), register combiners (RC), hardware draw calls, a translated ARM64 JIT backend and retail game boot are still not implemented."</string>
+    <string name="dialog_phase2_notice">"\nPhase 10: Run opens the live RuntimeSession player with the virtual touch controller, physical USB/Bluetooth pad support, the quick menu, Video / Quality settings (0.5x–1080p, 16:9 wide, frame skip, frame interpolation, Nearest/Bilinear/Sharpen filters, x86 block cache ON/OFF), Audio settings (mute ON/OFF, volume 0–100 %, test tone) fed by a 48 kHz stereo 16-bit AudioTrack pipeline, the x86 BasicBlock decode cache with a lightweight PerfStats HUD line (steps/s · cache hit rate) and a one-time device-RAM default profile (≤4.5 GB RAM → 0.5x 240p + Frame skip Auto, ≤7 GB → 1x 480p + Auto, >7 GB → 1.5x 720p + Off), the phase-7 NV2A 3D path (PFIFO pushbuffer decoder, basic NV097 state such as CLEAR_SURFACE, depth test, inline vertices and 2D texture 0, and a 640×480 software rasteriser), the phase-6 .xiso D:/T:/U: virtual file system and the phase-8 audio hooks. Only CAIRNX's own audio ring buffer and test hooks (CairnAudioSubmit 403 / CairnAudioTone 404) exist: the real Xbox MCPX APU DSP, AC'97 codec and DirectSound, full NV2A vertex shaders (VP), register combiners (RC), hardware draw calls, a translated ARM64 JIT backend and retail game boot are still not implemented. Phase 10 adds persistent T:/U: saves under the app files/saves/[TitleID]/ (HostSaveStore, atomic writes, 16 MiB cap), quick-menu one-slot save states (CRNS v1 to files/states/[id].crns, sparse 4 KiB RLE pages, CRC-32, Title ID check) and per-game settings profiles (Title ID or file name key, profile_override_[id])."</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"Selected game file"</string>
@@ -183,4 +183,13 @@
     <!-- Phase 9 low-end optimization: x86 block cache, PerfStats HUD, device profile -->
     <string name="hud_line_perf">"%1$s · CACHE %2$d%%"</string>
     <string name="video_blockcache_label">"x86 block cache: %1$s"</string>
+    <!-- Phase 10 persistent saves, save states and per-game profiles -->
+    <string name="quick_menu_save_state">"▼ Save state"</string>
+    <string name="quick_menu_load_state">"▲ Load state"</string>
+    <string name="state_saved">"State saved (%1$s)"</string>
+    <string name="state_loaded">"State loaded (%1$s)"</string>
+    <string name="state_save_failed">"Could not save state (%1$s)"</string>
+    <string name="state_load_failed">"Could not load state (%1$s)"</string>
+    <string name="profile_mode_label">"Game profile: %1$s"</string>
+    <string name="profile_notice">"※ ON stores video, audio and block-cache changes for this game only (Title ID or file name key: profile_override_[id]); OFF uses the global defaults and saves changes globally."</string>
 </resources>
