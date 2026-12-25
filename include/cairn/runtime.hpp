@@ -17,6 +17,7 @@ namespace cairn {
 
 class Framebuffer;
 class InputState;
+class AudioBuffer;
 
 inline constexpr std::uint64_t kDefaultMaxSteps = 2000000ULL;
 inline constexpr std::uint64_t kHardMaxSteps = 50000000ULL;
@@ -118,6 +119,9 @@ public:
     // copies the latest PCRTC_START guest frame into this Framebuffer.
     void attachInput(InputState* input);
     void attachFramebuffer(Framebuffer* framebuffer);
+    // Phase-8 audio: wires the CAIRNX audio HLE hooks (CairnAudioSubmit 403,
+    // CairnAudioTone 404) to a caller-owned 48 kHz stereo AudioBuffer.
+    void attachAudio(AudioBuffer* audio);
 
     // Render-time NV2A flush (call at ~30 fps, never per guest step).
     // Phase 7: queued PGRAPH pushbuffers are decoded and rasterised first; if

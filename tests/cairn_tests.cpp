@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <span>
 #include <string>
@@ -12,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "cairn/audio.hpp"
 #include "cairn/display.hpp"
 #include "cairn/guest_memory.hpp"
 #include "cairn/input.hpp"
@@ -5857,6 +5859,843 @@ void testVfsGuestProgramAndSession() {
     }
 }
 
+std::vector<std::byte> buildAudioGuestProgram() {
+    CodeBuilder b;
+    constexpr std::uint32_t kPcmAddr = 0x00900000U;
+    // Write 8 stereo frames of constant PCM (L = 4000, R = -4000):
+    // dword 0xF0600FA0 = L 0x0FA0 (4000) | R 0xF060 (-4000) << 16.
+    for (int i = 0; i < 8; ++i) {
+        b.emitBytes({0xC7, 0x05});
+        b.emit32(kPcmAddr + static_cast<std::uint32_t>(i) * 4U);
+        b.emit32(0xF0600FA0U);
+    }
+    // CairnAudioSubmit(kPcmAddr, 8, 48000) through kernel thunk slot 0 (0x12000).
+    b.emit8(0x68);
+    b.emit32(48000U);
+    b.emit8(0x68);
+    b.emit32(8U);
+    b.emit8(0x68);
+    b.emit32(kPcmAddr);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12000U);
+    // stdcall hooks pop their own arguments (finishStdCall), no add esp here.
+    // CairnAudioTone(880, 50) through kernel thunk slot 1 (0x12004).
+    b.emit8(0x68);
+    b.emit32(50U);
+    b.emit8(0x68);
+    b.emit32(880U);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12004U);
+    // CairnFramePattern(0) through kernel thunk slot 2 (0x12008).
+    b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+    b.emit32(0x12008U);
+    // HalReturnToFirmware(0) through kernel thunk slot 3 (0x1200C).
+    b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+    b.emit32(0x1200CU);
+    b.emit8(0xF4);  // hlt (unreachable)
+    return b.bytes;
+}
+
+void testAudioBuffer() {
+    // --- defaults and capacity clamping ---
+    {
+        AudioBuffer audio;
+        CHECK(audio.capacityFrames() == AudioBuffer::kDefaultCapacityFrames);
+        CHECK(audio.availableFrames() == 0U);
+        CHECK(audio.freeFrames() == audio.capacityFrames());
+        CHECK(audio.volume() == 1.0f);
+        CHECK(!audio.muted());
+        CHECK(audio.writtenFrames() == 0U);
+        CHECK(audio.readFrames() == 0U);
+        CHECK(audio.overrunFrames() == 0U);
+        CHECK(audio.underrunFrames() == 0U);
+        AudioBuffer tiny(4);
+        CHECK(tiny.capacityFrames() == AudioBuffer::kMinCapacityFrames);
+        AudioBuffer huge(100000000);
+        CHECK(huge.capacityFrames() == AudioBuffer::kMaxCapacityFrames);
+    }
+
+    // --- basic write/read, underrun silence fill ---
+    {
+        AudioBuffer audio(512);
+        std::vector<int16_t> input(100 * 2);
+        for (int i = 0; i < 100; ++i) {
+            input[i * 2] = static_cast<int16_t>(i * 100 + 1);
+            input[i * 2 + 1] = static_cast<int16_t>(-(i * 100 + 1));
+        }
+        CHECK(audio.writeSamples(input.data(), 100) == 100U);
+        CHECK(audio.availableFrames() == 100U);
+        CHECK(audio.freeFrames() == 412U);
+        CHECK(audio.writtenFrames() == 100U);
+        CHECK(audio.overrunFrames() == 0U);
+
+        std::vector<int16_t> out(160 * 2, 12345);
+        CHECK(audio.readSamples(out.data(), 60) == 60U);
+        bool firstOk = true;
+        for (int i = 0; i < 60; ++i) {
+            if (out[i * 2] != input[i * 2] || out[i * 2 + 1] != input[i * 2 + 1]) {
+                firstOk = false;
+            }
+        }
+        CHECK(firstOk);
+        CHECK(audio.availableFrames() == 40U);
+
+        // Asking for 100 frames with only 40 left fills 60 frames with silence.
+        std::fill(out.begin(), out.end(), static_cast<int16_t>(777));
+        CHECK(audio.readSamples(out.data(), 100) == 40U);
+        bool tailOk = true;
+        for (int i = 0; i < 40; ++i) {
+            if (out[i * 2] != input[(60 + i) * 2] ||
+                out[i * 2 + 1] != input[(60 + i) * 2 + 1]) {
+                tailOk = false;
+            }
+        }
+        CHECK(tailOk);
+        bool silenceOk = true;
+        for (std::size_t i = 40 * 2; i < 100 * 2; ++i) {
+            if (out[i] != 0) {
+                silenceOk = false;
+            }
+        }
+        CHECK(silenceOk);
+        CHECK(out[100 * 2] == 777);  // beyond the requested range stays untouched
+        CHECK(audio.underrunFrames() == 60U);
+        CHECK(audio.readFrames() == 100U);
+        CHECK(audio.availableFrames() == 0U);
+        CHECK(audio.writeSamples(nullptr, 10) == 0U);
+        CHECK(audio.readSamples(nullptr, 10) == 0U);
+        CHECK(audio.writeSamples(input.data(), 0) == 0U);
+        CHECK(audio.readSamples(out.data(), 0) == 0U);
+    }
+
+    // --- ring wraparound ---
+    {
+        AudioBuffer audio(256);
+        auto fill = [](std::vector<int16_t>& buffer, std::uint32_t startFrame, std::size_t frames) {
+            buffer.resize(frames * 2);
+            for (std::size_t i = 0; i < frames; ++i) {
+                const std::uint32_t seq = (startFrame + static_cast<std::uint32_t>(i)) % 30000U;
+                buffer[i * 2] = static_cast<int16_t>(seq);
+                buffer[i * 2 + 1] = static_cast<int16_t>(seq + 1U);
+            }
+        };
+        std::vector<int16_t> chunk;
+        fill(chunk, 0, 200);
+        CHECK(audio.writeSamples(chunk.data(), 200) == 200U);
+        std::vector<int16_t> scratch(150 * 2);
+        CHECK(audio.readSamples(scratch.data(), 150) == 150U);
+        CHECK(audio.availableFrames() == 50U);
+        fill(chunk, 200, 180);
+        CHECK(audio.writeSamples(chunk.data(), 180) == 180U);
+        CHECK(audio.availableFrames() == 230U);
+        std::vector<int16_t> out(230 * 2);
+        CHECK(audio.readSamples(out.data(), 230) == 230U);
+        bool wrapOk = true;
+        for (int i = 0; i < 230; ++i) {
+            const std::uint32_t seq = static_cast<std::uint32_t>((150 + i) % 30000);
+            if (out[i * 2] != static_cast<int16_t>(seq) ||
+                out[i * 2 + 1] != static_cast<int16_t>(seq + 1U)) {
+                wrapOk = false;
+            }
+        }
+        CHECK(wrapOk);
+        CHECK(audio.availableFrames() == 0U);
+    }
+
+    // --- overrun accounting ---
+    {
+        AudioBuffer audio(256);
+        std::vector<int16_t> input(300 * 2, 1234);
+        CHECK(audio.writeSamples(input.data(), 300) == 256U);
+        CHECK(audio.overrunFrames() == 44U);
+        CHECK(audio.writtenFrames() == 256U);
+        CHECK(audio.availableFrames() == 256U);
+        CHECK(audio.freeFrames() == 0U);
+        CHECK(audio.writeSamples(input.data(), 10) == 0U);
+        CHECK(audio.overrunFrames() == 54U);
+        std::vector<int16_t> out(100 * 2);
+        CHECK(audio.readSamples(out.data(), 100) == 100U);
+        CHECK(audio.writeSamples(input.data(), 100) == 100U);
+        CHECK(audio.availableFrames() == 256U);
+    }
+
+    // --- gain / mute ---
+    {
+        AudioBuffer audio(256);
+        std::vector<int16_t> in(10 * 2);
+        for (int i = 0; i < 10; ++i) {
+            in[i * 2] = 1000;
+            in[i * 2 + 1] = -1000;
+        }
+        audio.setVolume(0.5f);
+        CHECK(audio.volume() == 0.5f);
+        CHECK(audio.writeSamples(in.data(), 10) == 10U);
+        std::vector<int16_t> out(10 * 2, 0);
+        CHECK(audio.readSamples(out.data(), 10) == 10U);
+        CHECK(out[0] == 500 && out[1] == -500);
+        CHECK(out[18] == 500 && out[19] == -500);
+
+        audio.setMuted(true);
+        CHECK(audio.muted());
+        CHECK(audio.writeSamples(in.data(), 10) == 10U);
+        std::fill(out.begin(), out.end(), static_cast<int16_t>(99));
+        CHECK(audio.readSamples(out.data(), 10) == 10U);  // real frames, muted output
+        bool mutedOk = true;
+        for (std::int16_t sample : out) {
+            if (sample != 0) {
+                mutedOk = false;
+            }
+        }
+        CHECK(mutedOk);
+        audio.setMuted(false);
+
+        audio.setVolume(2.5f);
+        CHECK(audio.volume() == 1.0f);
+        audio.setVolume(-1.0f);
+        CHECK(audio.volume() == 0.0f);
+        audio.setVolume(std::numeric_limits<float>::quiet_NaN());
+        CHECK(audio.volume() == 0.0f);
+        audio.setVolume(1.0f);
+
+        std::int16_t block[4] = {1000, -1000, 32767, -32768};
+        AudioBuffer::applyGain(block, 2, 0.5f, false);
+        CHECK(block[0] == 500);
+        CHECK(block[1] == -500);
+        CHECK(block[2] == 16384);  // 16383.5 rounded half away from zero
+        CHECK(block[3] == -16384);
+        AudioBuffer::applyGain(block, 2, 0.5f, true);
+        CHECK(block[0] == 0 && block[1] == 0 && block[2] == 0 && block[3] == 0);
+        std::int16_t block2[4] = {1000, -1000, 32767, -32768};
+        AudioBuffer::applyGain(block2, 2, 1.0f, false);
+        CHECK(block2[0] == 1000 && block2[3] == -32768);
+        AudioBuffer::applyGain(block2, 2, 0.0f, false);
+        CHECK(block2[2] == 0);
+    }
+
+    // --- tone generators ---
+    {
+        std::vector<int16_t> tone(48000 * 2, 0);
+        AudioBuffer::generateTone(tone.data(), 48000, 440, 48000, false, 0.5f);
+        int peak = 0;
+        int nonzero = 0;
+        int crossings = 0;
+        bool stereo = true;
+        for (int i = 0; i < 48000; ++i) {
+            const int l = tone[i * 2];
+            if (l != tone[i * 2 + 1]) {
+                stereo = false;
+            }
+            if (l != 0) {
+                ++nonzero;
+            }
+            peak = std::max(peak, std::abs(l));
+            if (i > 0 && tone[(i - 1) * 2] <= 0 && l > 0) {
+                ++crossings;
+            }
+        }
+        CHECK(stereo);
+        CHECK(nonzero > 47000);
+        CHECK(peak >= 16380 && peak <= 16385);
+        CHECK(crossings >= 439 && crossings <= 441);
+
+        std::vector<int16_t> square(4800 * 2, 0);
+        AudioBuffer::generateTone(square.data(), 4800, 1000, 48000, true, 0.25f);
+        bool squareOk = true;
+        int squareCrossings = 0;
+        for (int i = 0; i < 4800; ++i) {
+            const int l = square[i * 2];
+            if (l != 8192 && l != -8192 && l != 0) {  // 0.25 * 32767 = 8191.75 -> 8192
+                squareOk = false;
+            }
+            if (i > 0 && square[(i - 1) * 2] <= 0 && l > 0) {
+                ++squareCrossings;
+            }
+        }
+        CHECK(squareOk);
+        CHECK(squareCrossings >= 97 && squareCrossings <= 100);
+
+        std::vector<int16_t> zero(64 * 2, 7);
+        AudioBuffer::generateTone(zero.data(), 64, 0, 48000, false, 0.5f);
+        bool zeroOk = true;
+        for (std::int16_t sample : zero) {
+            if (sample != 0) {
+                zeroOk = false;
+            }
+        }
+        CHECK(zeroOk);
+    }
+
+    // --- generateTestTone into the ring ---
+    {
+        AudioBuffer audio(48000);
+        CHECK(audio.generateTestTone(440, 0) == 0U);
+        CHECK(audio.availableFrames() == 0U);
+        CHECK(audio.generateTestTone(440, 1) == 48U);
+        CHECK(audio.availableFrames() == 48U);
+        audio.reset();
+        const std::size_t written = audio.generateTestTone(440, 200);
+        CHECK(written == 9600U);
+        CHECK(audio.availableFrames() == 9600U);
+        std::vector<int16_t> out(9600 * 2, 0);
+        CHECK(audio.readSamples(out.data(), 9600) == 9600U);
+        int nonzero = 0;
+        int peak = 0;
+        int crossings = 0;
+        bool stereo = true;
+        for (int i = 0; i < 9600; ++i) {
+            const int l = out[i * 2];
+            if (l != out[i * 2 + 1]) {
+                stereo = false;
+            }
+            if (l != 0) {
+                ++nonzero;
+            }
+            peak = std::max(peak, std::abs(l));
+            if (i > 0 && out[(i - 1) * 2] <= 0 && l > 0) {
+                ++crossings;
+            }
+        }
+        CHECK(stereo);
+        CHECK(nonzero > 9000);
+        CHECK(peak >= 11460 && peak <= 11475);  // 0.35 * 32767 = 11468.45
+        CHECK(crossings >= 87 && crossings <= 89);  // 440 Hz * 0.2 s = 88 cycles
+
+        AudioBuffer small(1000);
+        CHECK(small.generateTestTone(440, 1000) == 1000U);  // wants 48000 frames
+        CHECK(small.overrunFrames() == 47000U);
+    }
+
+    // --- reset keeps gain settings ---
+    {
+        AudioBuffer audio(512);
+        std::vector<int16_t> in(10 * 2, 100);
+        audio.setVolume(0.25f);
+        audio.setMuted(true);
+        audio.writeSamples(in.data(), 10);
+        std::vector<int16_t> out(2 * 2);
+        audio.readSamples(out.data(), 2);
+        audio.reset();
+        CHECK(audio.availableFrames() == 0U);
+        CHECK(audio.writtenFrames() == 0U);
+        CHECK(audio.readFrames() == 0U);
+        CHECK(audio.underrunFrames() == 0U);
+        CHECK(audio.overrunFrames() == 0U);
+        CHECK(audio.volume() == 0.25f);
+        CHECK(audio.muted());
+    }
+
+    // --- linear resampler helper ---
+    {
+        std::vector<int16_t> input(100 * 2);
+        for (int i = 0; i < 100; ++i) {
+            input[i * 2] = static_cast<int16_t>(i * 200);
+            input[i * 2 + 1] = static_cast<int16_t>(-i * 200);
+        }
+        const std::vector<int16_t> same = resampleStereoLinear(input.data(), 100, 48000, 48000);
+        CHECK(same.size() == input.size());
+        CHECK(same == input);
+        const std::vector<int16_t> up = resampleStereoLinear(input.data(), 100, 24000, 48000);
+        CHECK(up.size() == 200U * 2U);
+        CHECK(up[0] == 0 && up[1] == 0);
+        CHECK(up[2] == 100 && up[3] == -100);  // midpoint between frames 0 and 1
+        CHECK(up[4] == 200 && up[5] == -200);  // frame 1
+        CHECK(up[6] == 300 && up[7] == -300);  // midpoint between frames 1 and 2
+        CHECK(up[199 * 2] == 19800 && up[199 * 2 + 1] == -19800);
+        const std::vector<int16_t> down = resampleStereoLinear(input.data(), 100, 48000, 24000);
+        CHECK(down.size() == 50U * 2U);
+        CHECK(down[0] == 0);
+        CHECK(down[2] == 400);  // source position 2.0
+        CHECK(resampleStereoLinear(nullptr, 10, 48000).empty());
+        CHECK(resampleStereoLinear(input.data(), 0, 48000).empty());
+        CHECK(resampleStereoLinear(input.data(), 10, 0).empty());
+        CHECK(resampleStereoLinear(input.data(), 1, 48000, 8000).empty());
+    }
+
+    // --- ApuState minimal register placeholder ---
+    {
+        ApuState apu;
+        CHECK(apu.enabled());
+        CHECK(!apu.globalMute());
+        CHECK(!apu.attached());
+        CHECK(apu.sampleRate() == 48000U);
+        CHECK(apu.pcmOutVolume() == 0xFFFFFFFFU);
+        CHECK(apu.readRegister(ApuState::kRegControl) == 1U);
+        CHECK(apu.readRegister(ApuState::kRegStatus) == 0U);
+        apu.setAttached(true);
+        CHECK(apu.attached());
+        CHECK(apu.readRegister(ApuState::kRegStatus) == 1U);
+        CHECK(apu.writeRegister(ApuState::kRegControl, 0xFFFF3U));  // masked to 2 bits
+        CHECK(apu.readRegister(ApuState::kRegControl) == 3U);
+        CHECK(apu.enabled());
+        CHECK(apu.globalMute());
+        apu.setGlobalMute(false);
+        CHECK(!apu.globalMute());
+        apu.setEnabled(false);
+        CHECK(!apu.enabled());
+        CHECK(apu.writeRegister(ApuState::kRegPcmOutVolume, 0x12345678U));
+        CHECK(apu.pcmOutVolume() == 0x12345678U);
+        CHECK(apu.writeRegister(ApuState::kRegSampleRate, 44100U));
+        CHECK(apu.sampleRate() == 44100U);
+        CHECK(!apu.writeRegister(ApuState::kRegSampleRate, 1000U));
+        CHECK(apu.sampleRate() == 44100U);
+        CHECK(!apu.writeRegister(ApuState::kRegSampleRate, 200000U));
+        CHECK(!apu.writeRegister(ApuState::kRegStatus, 1U));
+        CHECK(!apu.writeRegister(0x40U, 1U));
+        CHECK(apu.readRegister(0x40U) == 0U);
+        CHECK(apu.readRegister(ApuState::kRegControl) == 0U);  // both bits cleared
+        apu.setSampleRate(100U);
+        CHECK(apu.sampleRate() == 44100U);
+        apu.setSampleRate(96000U);
+        CHECK(apu.sampleRate() == 96000U);
+        apu.reset();
+        CHECK(apu.enabled() && !apu.globalMute() && !apu.attached());
+        CHECK(apu.sampleRate() == 48000U);
+        CHECK(apu.pcmOutVolume() == 0xFFFFFFFFU);
+        CHECK(apu.readRegister(ApuState::kRegControl) == 1U);
+    }
+
+    // --- thread safety: one producer, one consumer, FIFO integrity ---
+    {
+        AudioBuffer audio(48000);
+        constexpr int kChunks = 100;
+        constexpr int kChunkFrames = 480;
+        std::atomic<bool> producerDone{false};
+        std::thread producer([&audio, &producerDone]() {
+            std::vector<int16_t> input(kChunkFrames * 2);
+            for (int c = 0; c < kChunks; ++c) {
+                for (int i = 0; i < kChunkFrames; ++i) {
+                    const int frame = c * kChunkFrames + i;
+                    const auto value = static_cast<int16_t>(frame % 30000);
+                    input[i * 2] = value;
+                    input[i * 2 + 1] = value;
+                }
+                audio.writeSamples(input.data(), kChunkFrames);
+            }
+            producerDone.store(true);
+        });
+        std::vector<int16_t> chunk(kChunkFrames * 2);
+        std::uint64_t readTotal = 0;
+        bool sawFirst = false;
+        int expectedNext = 0;
+        bool orderOk = true;
+        int guard = 0;
+        while ((!producerDone.load() || audio.availableFrames() > 0U) && guard < 100000) {
+            const std::size_t got = audio.readSamples(chunk.data(), kChunkFrames);
+            if (got > 0) {
+                for (std::size_t i = 0; i < got; ++i) {
+                    const int left = chunk[i * 2];
+                    const int right = chunk[i * 2 + 1];
+                    if (left != right) {
+                        orderOk = false;
+                    }
+                    if (!sawFirst) {
+                        sawFirst = true;
+                        expectedNext = (left + 1) % 30000;
+                    } else {
+                        if (left != expectedNext) {
+                            orderOk = false;
+                        }
+                        expectedNext = (expectedNext + 1) % 30000;
+                    }
+                }
+                readTotal += got;
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            ++guard;
+        }
+        producer.join();
+        CHECK(guard < 100000);
+        CHECK(producerDone.load());
+        CHECK(sawFirst);
+        CHECK(orderOk);
+        CHECK(readTotal ==
+              static_cast<std::uint64_t>(kChunks) * kChunkFrames - audio.overrunFrames());
+        CHECK(audio.writtenFrames() + audio.overrunFrames() ==
+              static_cast<std::uint64_t>(kChunks) * kChunkFrames);
+        CHECK(audio.readFrames() == readTotal);
+        CHECK(audio.availableFrames() == 0U);
+    }
+
+    // --- thread safety: concurrent writers and a reader keep counters consistent ---
+    {
+        AudioBuffer audio(4096);
+        constexpr int kWriteChunks = 200;
+        constexpr int kChunkFrames = 256;
+        std::atomic<bool> done1{false};
+        std::atomic<bool> done2{false};
+        auto writer = [&audio, kChunkFrames](std::atomic<bool>& done) {
+            std::vector<int16_t> input(kChunkFrames * 2, 1000);
+            for (int c = 0; c < kWriteChunks; ++c) {
+                audio.writeSamples(input.data(), kChunkFrames);
+            }
+            done.store(true);
+        };
+        std::thread t1(writer, std::ref(done1));
+        std::thread t2(writer, std::ref(done2));
+        std::vector<int16_t> chunk(512 * 2);
+        std::uint64_t drained = 0;
+        int guard = 0;
+        while ((!done1.load() || !done2.load() || audio.availableFrames() > 0U) && guard < 100000) {
+            drained += audio.readSamples(chunk.data(), 512);
+            ++guard;
+        }
+        t1.join();
+        t2.join();
+        const std::uint64_t attempted =
+            static_cast<std::uint64_t>(2) * kWriteChunks * kChunkFrames;
+        CHECK(guard < 100000);
+        CHECK(audio.writtenFrames() + audio.overrunFrames() == attempted);
+        CHECK(audio.readFrames() == drained);
+        CHECK(drained <= audio.writtenFrames());
+        CHECK(audio.availableFrames() == 0U);
+    }
+}
+
+void testSessionAudioHooks() {
+    // --- direct HLE dispatch without an attached AudioBuffer ---
+    {
+        GuestMemory memory;
+        CpuState cpu;
+        KernelHle hle(memory, cpu, 0x40000U, kTrampolineBase, 64);
+        constexpr std::uint32_t kFrame = 0x03FFFF00U;
+        cpu.esp = kFrame;
+        putGuest32(memory, kFrame, 0x1000U);
+        putGuest32(memory, kFrame + 4, 440U);
+        putGuest32(memory, kFrame + 8, 100U);
+        const KernelHle::DispatchResult tone = hle.dispatch(kOrdinalCairnAudioTone);
+        CHECK(tone.exit == ExitReason::None);
+        CHECK(cpu.eax == 0U);
+        CHECK(cpu.esp == kFrame + 4U + 8U);
+        CHECK(!hle.hasAudio());
+        CHECK(!hle.apuState().attached());
+        bool sawToneMiss = false;
+        for (const std::string& line : hle.logs()) {
+            if (line.find("CairnAudioTone: no audio buffer attached") != std::string::npos) {
+                sawToneMiss = true;
+            }
+        }
+        CHECK(sawToneMiss);
+
+        cpu.esp = kFrame;
+        putGuest32(memory, kFrame, 0x1000U);
+        putGuest32(memory, kFrame + 4, 0x00080000U);
+        putGuest32(memory, kFrame + 8, 10U);
+        putGuest32(memory, kFrame + 12, 48000U);
+        const KernelHle::DispatchResult submit = hle.dispatch(kOrdinalCairnAudioSubmit);
+        CHECK(submit.exit == ExitReason::None);
+        CHECK(cpu.eax == 0U);
+        CHECK(cpu.esp == kFrame + 4U + 12U);
+        bool sawSubmitMiss = false;
+        for (const std::string& line : hle.logs()) {
+            if (line.find("CairnAudioSubmit: no audio buffer attached") != std::string::npos) {
+                sawSubmitMiss = true;
+            }
+        }
+        CHECK(sawSubmitMiss);
+        CHECK(KernelHle::isImplementedOrdinal(kOrdinalCairnAudioTone));
+        CHECK(KernelHle::isImplementedOrdinal(kOrdinalCairnAudioSubmit));
+    }
+
+    // --- direct HLE dispatch with an attached AudioBuffer ---
+    {
+        GuestMemory memory;
+        CpuState cpu;
+        KernelHle hle(memory, cpu, 0x40000U, kTrampolineBase, 64);
+        AudioBuffer audio(48000);
+        hle.attachAudio(&audio);
+        CHECK(hle.hasAudio());
+        CHECK(hle.apuState().attached());
+        CHECK(hle.apuState().readRegister(ApuState::kRegStatus) == 1U);
+        constexpr std::uint32_t kFrame = 0x03FFFF00U;
+        auto prepare = [&](std::initializer_list<std::uint32_t> args) {
+            cpu.esp = kFrame;
+            putGuest32(memory, kFrame, 0x1000U);
+            std::uint32_t index = 0;
+            for (std::uint32_t value : args) {
+                putGuest32(memory, kFrame + 4U + index * 4U, value);
+                ++index;
+            }
+        };
+
+        // CairnAudioTone(440, 100) -> 4800 frames of a 440 Hz sine.
+        prepare({440U, 100U});
+        KernelHle::DispatchResult r = hle.dispatch(kOrdinalCairnAudioTone);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eax == 4800U);
+        CHECK(cpu.esp == kFrame + 4U + 8U);
+        CHECK(audio.availableFrames() == 4800U);
+        CHECK(audio.writtenFrames() == 4800U);
+        CHECK(hle.audioToneCount() == 1U);
+        CHECK(hle.apuState().sampleRate() == 48000U);
+        CHECK(hle.apuState().enabled());
+        std::vector<int16_t> pcm(4800 * 2, 0);
+        CHECK(audio.readSamples(pcm.data(), 4800) == 4800U);
+        int nonzero = 0;
+        int peak = 0;
+        bool stereoEqual = true;
+        for (int i = 0; i < 4800; ++i) {
+            if (pcm[i * 2] != pcm[i * 2 + 1]) {
+                stereoEqual = false;
+            }
+            if (pcm[i * 2] != 0) {
+                ++nonzero;
+            }
+            peak = std::max(peak, std::abs(static_cast<int>(pcm[i * 2])));
+        }
+        CHECK(stereoEqual);
+        CHECK(nonzero > 4000);
+        CHECK(peak >= 11460 && peak <= 11475);
+        bool sawToneLog = false;
+        for (const std::string& line : hle.logs()) {
+            if (line.find("[AUDIO] CairnAudioTone(freq=440 Hz, ms=100) -> 4800 frames") !=
+                std::string::npos) {
+                sawToneLog = true;
+            }
+        }
+        CHECK(sawToneLog);
+
+        // Frequency clamps to 20 Hz and duration to the 5000 ms safety cap
+        // (240000 frames requested, ring holds 48000 -> 192000 overrun).
+        prepare({5U, 99999U});
+        r = hle.dispatch(kOrdinalCairnAudioTone);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eax == 48000U);
+        CHECK(audio.overrunFrames() == 192000U);
+        CHECK(hle.audioToneCount() == 2U);
+        bool sawClampLog = false;
+        for (const std::string& line : hle.logs()) {
+            if (line.find("CairnAudioTone(freq=20 Hz, ms=5000) -> 48000 frames") !=
+                std::string::npos) {
+                sawClampLog = true;
+            }
+        }
+        CHECK(sawClampLog);
+        audio.reset();
+        CHECK(audio.availableFrames() == 0U);
+        CHECK(audio.overrunFrames() == 0U);
+
+        // Zero duration is a no-op.
+        prepare({440U, 0U});
+        r = hle.dispatch(kOrdinalCairnAudioTone);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eax == 0U);
+        CHECK(hle.audioToneCount() == 2U);
+
+        // CairnAudioSubmit(guest PCM, 100 frames, 48000 Hz).
+        std::vector<int16_t> guest(100 * 2);
+        for (int i = 0; i < 100; ++i) {
+            guest[i * 2] = static_cast<int16_t>(i * 200);
+            guest[i * 2 + 1] = static_cast<int16_t>(-i * 200);
+        }
+        CHECK(memory.write(0x00080000U, std::span<const std::byte>(
+                                            reinterpret_cast<const std::byte*>(guest.data()),
+                                            guest.size() * sizeof(int16_t))));
+        prepare({0x00080000U, 100U, 48000U});
+        r = hle.dispatch(kOrdinalCairnAudioSubmit);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eax == 100U);
+        CHECK(cpu.esp == kFrame + 4U + 12U);
+        CHECK(audio.availableFrames() == 100U);
+        CHECK(hle.audioSubmitCount() == 1U);
+        std::vector<int16_t> got(100 * 2, 0);
+        CHECK(audio.readSamples(got.data(), 100) == 100U);
+        bool pcmMatch = true;
+        for (int i = 0; i < 100; ++i) {
+            if (got[i * 2] != i * 200 || got[i * 2 + 1] != -i * 200) {
+                pcmMatch = false;
+            }
+        }
+        CHECK(pcmMatch);
+        bool sawSubmitLog = false;
+        for (const std::string& line : hle.logs()) {
+            if (line.find("[AUDIO] CairnAudioSubmit(frames=100, rate=48000) -> 100 frames @48kHz") !=
+                std::string::npos) {
+                sawSubmitLog = true;
+            }
+        }
+        CHECK(sawSubmitLog);
+
+        // sampleRate 0 defaults to 48 kHz.
+        prepare({0x00080000U, 100U, 0U});
+        r = hle.dispatch(kOrdinalCairnAudioSubmit);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eax == 100U);
+        CHECK(hle.audioSubmitCount() == 2U);
+        audio.reset();
+
+        // 24 kHz input is linearly resampled to 48 kHz (100 -> 200 frames).
+        prepare({0x00080000U, 100U, 24000U});
+        r = hle.dispatch(kOrdinalCairnAudioSubmit);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eax == 200U);
+        CHECK(audio.availableFrames() == 200U);
+        CHECK(hle.apuState().sampleRate() == 24000U);
+        CHECK(hle.audioSubmitCount() == 3U);
+        std::vector<int16_t> resampled(200 * 2, 0);
+        CHECK(audio.readSamples(resampled.data(), 200) == 200U);
+        CHECK(resampled[0] == 0 && resampled[1] == 0);
+        CHECK(resampled[2] == 100 && resampled[3] == -100);
+        CHECK(resampled[4] == 200 && resampled[5] == -200);
+        CHECK(resampled[199 * 2] == 19800 && resampled[199 * 2 + 1] == -19800);
+        audio.reset();
+
+        // Invalid requests are rejected without touching the ring buffer.
+        prepare({0x00080000U, 100U, 1000U});  // rate below 8000 Hz
+        r = hle.dispatch(kOrdinalCairnAudioSubmit);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eax == 0U);
+        CHECK(audio.availableFrames() == 0U);
+
+        prepare({0x00080000U, 0U, 48000U});  // zero frames
+        r = hle.dispatch(kOrdinalCairnAudioSubmit);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eax == 0U);
+
+        prepare({0U, 100U, 48000U});  // null guest pointer
+        r = hle.dispatch(kOrdinalCairnAudioSubmit);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eax == 0U);
+
+        prepare({0x03FFFF00U, 100U, 48000U});  // 400 bytes crosses the 64 MiB end
+        r = hle.dispatch(kOrdinalCairnAudioSubmit);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eax == 0U);
+        CHECK(audio.availableFrames() == 0U);
+
+        prepare({0x00080000U, 480001U, 48000U});  // above the 10 s safety cap
+        r = hle.dispatch(kOrdinalCairnAudioSubmit);
+        CHECK(r.exit == ExitReason::None);
+        CHECK(cpu.eax == 0U);
+        bool sawInvalid = false;
+        bool sawOutOfBounds = false;
+        for (const std::string& line : hle.logs()) {
+            if (line.find("CairnAudioSubmit: invalid request") != std::string::npos) {
+                sawInvalid = true;
+            }
+            if (line.find("CairnAudioSubmit: guest buffer out of bounds") != std::string::npos) {
+                sawOutOfBounds = true;
+            }
+        }
+        CHECK(sawInvalid);
+        CHECK(sawOutOfBounds);
+        CHECK(hle.audioSubmitCount() == 3U);  // only the three valid calls counted
+        CHECK(audio.availableFrames() == 0U);
+    }
+
+    // --- guest x86 RuntimeSession: CairnAudioSubmit + CairnAudioTone ---
+    {
+        const std::vector<std::byte> code = buildAudioGuestProgram();
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(code, {403, 404, 402, 49}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+        AudioBuffer audio(48000);
+        Framebuffer fb;
+        RuntimeSession session;
+        session.attachAudio(&audio);
+        session.attachFramebuffer(&fb);
+        CHECK(session.start(reader, "audio-demo.xbe"));
+        int batches = 0;
+        while (session.step(4000) && batches < 100000) {
+            ++batches;
+        }
+        CHECK(batches < 100000);
+        CHECK(session.result().halted);
+        CHECK(session.result().exitReason == "halted");
+        CHECK(fb.guestActive());  // CairnFramePattern colour bars presented too
+        CHECK(audio.availableFrames() == 8U + 2400U);
+        std::vector<int16_t> out((8U + 2400U) * 2, 0);
+        CHECK(audio.readSamples(out.data(), 8U + 2400U) == 8U + 2400U);
+
+        // First 8 frames are the guest-submitted PCM, sample-exact.
+        bool submittedOk = true;
+        for (int i = 0; i < 8; ++i) {
+            if (out[i * 2] != 4000 || out[i * 2 + 1] != -4000) {
+                submittedOk = false;
+            }
+        }
+        CHECK(submittedOk);
+
+        // Next 2400 frames (50 ms) are the 880 Hz tone: non-silent, stereo,
+        // ~44 cycles.
+        int toneNonZero = 0;
+        int tonePeak = 0;
+        int crossings = 0;
+        bool toneEqual = true;
+        for (int i = 0; i < 2400; ++i) {
+            const int l = out[(8 + i) * 2];
+            const int rr = out[(8 + i) * 2 + 1];
+            if (l != rr) {
+                toneEqual = false;
+            }
+            if (l != 0) {
+                ++toneNonZero;
+            }
+            tonePeak = std::max(tonePeak, std::abs(l));
+            if (i > 0 && out[(8 + i - 1) * 2] <= 0 && l > 0) {
+                ++crossings;
+            }
+        }
+        CHECK(toneNonZero > 2000);
+        CHECK(tonePeak > 11000 && tonePeak <= 11500);
+        CHECK(toneEqual);
+        CHECK(crossings >= 43 && crossings <= 45);
+        CHECK(audio.underrunFrames() == 0U);
+        CHECK(audio.overrunFrames() == 0U);
+
+        bool sawSubmitLog = false;
+        bool sawToneLog = false;
+        bool sawPatternLog = false;
+        for (const std::string& line : session.logs()) {
+            if (line.find("[AUDIO] CairnAudioSubmit(frames=8, rate=48000) -> 8 frames @48kHz") !=
+                std::string::npos) {
+                sawSubmitLog = true;
+            }
+            if (line.find("[AUDIO] CairnAudioTone(freq=880 Hz, ms=50) -> 2400 frames") !=
+                std::string::npos) {
+                sawToneLog = true;
+            }
+            if (line.find("[FB] CairnFramePattern(frame=0)") != std::string::npos) {
+                sawPatternLog = true;
+            }
+        }
+        CHECK(sawSubmitLog);
+        CHECK(sawToneLog);
+        CHECK(sawPatternLog);
+
+        // attachAudio after start() also reaches the live HLE; a session with
+        // no buffer logs the miss and still halts cleanly.
+        const MemoryReader lateReader(spanOf(xbeBytes));
+        AudioBuffer lateAudio(48000);
+        RuntimeSession late;
+        CHECK(late.start(lateReader, "audio-late.xbe"));
+        late.attachAudio(&lateAudio);
+        int lateBatches = 0;
+        while (late.step(4000) && lateBatches < 100000) {
+            ++lateBatches;
+        }
+        CHECK(lateBatches < 100000);
+        CHECK(late.result().halted);
+        CHECK(lateAudio.availableFrames() == 8U + 2400U);
+
+        const MemoryReader noneReader(spanOf(xbeBytes));
+        RuntimeSession none;
+        CHECK(none.start(noneReader, "audio-none.xbe"));
+        int noneBatches = 0;
+        while (none.step(4000) && noneBatches < 100000) {
+            ++noneBatches;
+        }
+        CHECK(noneBatches < 100000);
+        CHECK(none.result().halted);
+        bool sawNoneLog = false;
+        for (const std::string& line : none.logs()) {
+            if (line.find("no audio buffer attached") != std::string::npos) {
+                sawNoneLog = true;
+            }
+        }
+        CHECK(sawNoneLog);
+    }
+}
+
 int main() {
     testReaderBasics();
     testXbeRetail();
@@ -5899,6 +6738,8 @@ int main() {
     testKernelTimersAndMemory();
     testKernelFileIoUnit();
     testVfsGuestProgramAndSession();
+    testAudioBuffer();
+    testSessionAudioHooks();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

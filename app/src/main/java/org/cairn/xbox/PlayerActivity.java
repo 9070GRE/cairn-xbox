@@ -15,6 +15,9 @@ import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.input.InputManager;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -47,6 +50,7 @@ import android.widget.Toast;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Phase-4 player screen: a live RuntimeSession (nativeStartSessionFd ->
@@ -59,6 +63,13 @@ import java.util.Set;
  * USB/Bluetooth pad + shared native input backend), the translucent CAIRNX
  * quick-menu button (now including the video/quality settings dialog), and
  * the top-left status HUD.
+ *
+ * Phase 8 adds the audio output pipeline: a lightweight `cairn-audio` thread
+ * reads 48 kHz stereo 16-bit PCM frames from the native AudioBuffer
+ * (nativeReadAudio) and writes them to an Android `AudioTrack` in MODE_STREAM,
+ * and the quick menu gains a `♪ Audio settings` dialog (mute ON/OFF, volume
+ * 0/25/50/75/100 %, test tone) persisted in SharedPreferences. Real Xbox MCPX
+ * APU / AC'97 / DirectSound emulation is still future work.
  *
  * Demo (preview) mode: launch with EXTRA_DEMO = true and no EXTRA_URI to open
  * the player without loading a game file. The live status screen, controllers
@@ -81,6 +92,14 @@ public final class PlayerActivity extends Activity {
     private static final int STEP_BATCH = 20_000;
     private static final float STICK_DEADZONE = 0.15f;
 
+    // Phase-8 audio output: fixed 48 kHz stereo 16-bit PCM, 1024-frame chunks
+    // (21.3 ms) read into a reused short[] and streamed through AudioTrack.
+    private static final int AUDIO_SAMPLE_RATE = 48000;
+    private static final int AUDIO_CHUNK_FRAMES = 1024;
+    private static final int AUDIO_TEST_TONE_FREQ = 440;
+    private static final int AUDIO_TEST_TONE_MS = 500;
+    private static final int[] AUDIO_VOLUME_STEPS = {0, 25, 50, 75, 100};
+
     private static final String PREFS_NAME = "cairn_player";
     private static final String KEY_VIRTUAL_CONTROLLER = "virtual_controller_enabled";
     private static final String KEY_AUTO_HIDE = "auto_hide_on_physical_pad";
@@ -90,6 +109,8 @@ public final class PlayerActivity extends Activity {
     private static final String KEY_VIDEO_INTERP = "video_frame_interp";
     private static final String KEY_VIDEO_FILTER = "video_filter";
     private static final String KEY_VIDEO_WIDESCREEN = "video_widescreen";
+    private static final String KEY_AUDIO_MUTED = "audio_muted";
+    private static final String KEY_AUDIO_VOLUME = "audio_volume_percent";
 
     // Must stay in sync with cairn::VideoSettings::targetSize() in
     // include/cairn/video_settings.hpp (4:3 sizes and 16:9 wide sizes).
@@ -151,6 +172,19 @@ public final class PlayerActivity extends Activity {
     private volatile boolean videoFrameInterp = false;
     private volatile int videoFilter = 0;
     private volatile boolean videoWidescreen = false;
+
+    // Phase-8 audio settings and the cairn-audio AudioTrack thread state.
+    private volatile boolean audioMuted = false;
+    private volatile int audioVolumePercent = 100;
+    private volatile boolean audioRunning = false;
+    private Thread audioThread;
+    private AudioTrack audioTrack;
+    // Test tone request counter (incremented on the UI thread, consumed by
+    // the audio thread which owns the phase / remaining-frame fields below).
+    private final AtomicInteger testToneRequests = new AtomicInteger(0);
+    private int testToneSeenRequests = 0;
+    private int testToneFramesRemaining = 0;
+    private double testTonePhase = 0.0;
 
     private InputManager inputManager;
     private final Set<Integer> gamepadIds = new HashSet<>();
@@ -223,6 +257,9 @@ public final class PlayerActivity extends Activity {
             videoFilter = clampInt(prefs.getInt(KEY_VIDEO_FILTER, 0), 0, 2);
             videoWidescreen = prefs.getBoolean(KEY_VIDEO_WIDESCREEN, false);
             applyVideoSettingsToNative();
+            audioMuted = prefs.getBoolean(KEY_AUDIO_MUTED, false);
+            audioVolumePercent = clampInt(prefs.getInt(KEY_AUDIO_VOLUME, 100), 0, 100);
+            applyAudioSettingsToNative();
 
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
@@ -261,6 +298,7 @@ public final class PlayerActivity extends Activity {
             if (surfaceReady) {
                 startRenderThread();
             }
+            startAudioThread();
         } catch (Throwable error) {
             handleCrash("onResume", error);
         }
@@ -271,6 +309,7 @@ public final class PlayerActivity extends Activity {
         super.onPause();
         resumed = false;
         stopRenderThread();
+        stopAudioThread();
         try {
             if (inputManager != null) {
                 inputManager.unregisterInputDeviceListener(inputDeviceListener);
@@ -285,6 +324,7 @@ public final class PlayerActivity extends Activity {
     protected void onDestroy() {
         stopRunSession();
         stopRenderThread();
+        stopAudioThread();
         releaseAllInputs();
         super.onDestroy();
     }
@@ -370,6 +410,7 @@ public final class PlayerActivity extends Activity {
                 surfaceReady = true;
                 if (resumed) {
                     startRenderThread();
+                    startAudioThread();
                 }
             }
 
@@ -382,6 +423,7 @@ public final class PlayerActivity extends Activity {
             public void surfaceDestroyed(SurfaceHolder holder) {
                 surfaceReady = false;
                 stopRenderThread();
+                stopAudioThread();
                 stopRunSession();
             }
         });
@@ -898,6 +940,7 @@ public final class PlayerActivity extends Activity {
             final Button videoButton = menuButton(getString(R.string.quick_menu_video), Color.rgb(45, 58, 86));
             final Button virtualButton = menuButton(virtualControllerLabel(), Color.rgb(45, 58, 86));
             final Button autoHideButton = menuButton(autoHideLabel(), Color.rgb(45, 58, 86));
+            final Button audioButton = menuButton(getString(R.string.quick_menu_audio), Color.rgb(45, 58, 86));
             final Button logsButton = menuButton(getString(R.string.quick_menu_logs), Color.rgb(45, 58, 86));
             final Button exitButton = menuButton(getString(R.string.quick_menu_exit), Color.rgb(86, 42, 52));
 
@@ -905,6 +948,7 @@ public final class PlayerActivity extends Activity {
             box.addView(videoButton, menuButtonParams(8, false));
             box.addView(virtualButton, menuButtonParams(8, false));
             box.addView(autoHideButton, menuButtonParams(8, false));
+            box.addView(audioButton, menuButtonParams(8, false));
             box.addView(logsButton, menuButtonParams(8, false));
             box.addView(exitButton, menuButtonParams(12, false));
 
@@ -933,6 +977,10 @@ public final class PlayerActivity extends Activity {
             logsButton.setOnClickListener(view -> {
                 dialog.dismiss();
                 showRunLogDialog();
+            });
+            audioButton.setOnClickListener(view -> {
+                dialog.dismiss();
+                showAudioSettingsDialog();
             });
             exitButton.setOnClickListener(view -> {
                 dialog.dismiss();
@@ -1023,6 +1071,269 @@ public final class PlayerActivity extends Activity {
             dialog.show();
         } catch (Throwable error) {
             handleCrash("showVideoSettingsDialog", error);
+        }
+    }
+
+    // --- Phase-8 audio output pipeline and audio settings dialog -----------
+
+    private void showAudioSettingsDialog() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        try {
+            final LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(dp(20), dp(8), dp(20), dp(12));
+
+            final Button muteButton = menuButton(audioMuteLabel(), Color.rgb(45, 58, 86));
+            final Button volumeButton = menuButton(audioVolumeLabel(), Color.rgb(45, 58, 86));
+            final Button testToneButton = menuButton(getString(R.string.audio_test_tone), Color.rgb(45, 58, 86));
+
+            final TextView notice = new TextView(this);
+            notice.setText(R.string.audio_notice);
+            notice.setTextColor(COLOR_MUTED);
+            notice.setTextSize(11);
+            notice.setPadding(dp(4), dp(8), dp(4), dp(10));
+
+            final Button closeButton = menuButton(getString(R.string.action_close), COLOR_ACCENT);
+
+            box.addView(muteButton, menuButtonParams(0, true));
+            box.addView(volumeButton, menuButtonParams(8, false));
+            box.addView(testToneButton, menuButtonParams(8, false));
+            box.addView(notice, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+            box.addView(closeButton, menuButtonParams(12, false));
+
+            final ScrollView scroll = new ScrollView(this);
+            scroll.addView(box);
+
+            final AlertDialog dialog = new AlertDialog.Builder(this)
+                    .setTitle(R.string.audio_dialog_title)
+                    .setView(scroll)
+                    .create();
+
+            muteButton.setOnClickListener(view -> {
+                audioMuted = !audioMuted;
+                saveAudioPrefs();
+                muteButton.setText(audioMuteLabel());
+            });
+            volumeButton.setOnClickListener(view -> {
+                audioVolumePercent = nextAudioVolumeStep(audioVolumePercent);
+                saveAudioPrefs();
+                volumeButton.setText(audioVolumeLabel());
+            });
+            testToneButton.setOnClickListener(view -> {
+                // The audio thread notices the request, resets the phase and
+                // synthesises 440 Hz for AUDIO_TEST_TONE_MS through the same
+                // AudioTrack (works in demo mode without a guest session).
+                testToneRequests.incrementAndGet();
+            });
+            closeButton.setOnClickListener(view -> dialog.dismiss());
+            dialog.show();
+        } catch (Throwable error) {
+            handleCrash("showAudioSettingsDialog", error);
+        }
+    }
+
+    private static int nextAudioVolumeStep(int current) {
+        for (int step : AUDIO_VOLUME_STEPS) {
+            if (step > current) {
+                return step;
+            }
+        }
+        return AUDIO_VOLUME_STEPS[0];
+    }
+
+    private String audioMuteLabel() {
+        return getString(R.string.audio_mute_label,
+                getString(audioMuted ? R.string.audio_on : R.string.audio_off));
+    }
+
+    private String audioVolumeLabel() {
+        return getString(R.string.audio_volume_label, clampInt(audioVolumePercent, 0, 100));
+    }
+
+    private void saveAudioPrefs() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putBoolean(KEY_AUDIO_MUTED, audioMuted)
+                .putInt(KEY_AUDIO_VOLUME, clampInt(audioVolumePercent, 0, 100))
+                .apply();
+        applyAudioSettingsToNative();
+    }
+
+    private void applyAudioSettingsToNative() {
+        try {
+            NativeBridge.nativeSetAudioSettings(audioMuted, clampInt(audioVolumePercent, 0, 100));
+        } catch (Throwable error) {
+            handleCrash("nativeSetAudioSettings", error);
+        }
+    }
+
+    // Starts the cairn-audio thread and its streaming AudioTrack (48 kHz,
+    // stereo, signed 16-bit). Buffer size is 2x the device minimum (at least
+    // two 1024-frame chunks) so low-end phones do not underrun easily.
+    private void startAudioThread() {
+        if (audioRunning || audioThread != null) {
+            return;
+        }
+        try {
+            final int minBuffer = AudioTrack.getMinBufferSize(AUDIO_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+            if (minBuffer <= 0) {
+                Log.w(TAG, "AudioTrack.getMinBufferSize returned " + minBuffer);
+                return;
+            }
+            final int bufferBytes = Math.max(minBuffer * 2, AUDIO_CHUNK_FRAMES * 4 * 2);
+            final AudioTrack track = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(AUDIO_SAMPLE_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .build())
+                    .setBufferSizeInBytes(bufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+            if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                Log.w(TAG, "AudioTrack not initialized (state=" + track.getState() + ")");
+                releaseAudioTrack(track);
+                return;
+            }
+            try {
+                track.play();
+            } catch (Throwable error) {
+                Log.w(TAG, "AudioTrack.play failed", error);
+                releaseAudioTrack(track);
+                return;
+            }
+            audioTrack = track;
+            audioRunning = true;
+            audioThread = new Thread(() -> audioLoop(track), "cairn-audio");
+            audioThread.setDaemon(true);
+            audioThread.start();
+        } catch (Throwable error) {
+            Log.w(TAG, "startAudioThread failed", error);
+            audioRunning = false;
+            stopAudioThread();
+        }
+    }
+
+    private void stopAudioThread() {
+        audioRunning = false;
+        final Thread thread = audioThread;
+        audioThread = null;
+        if (thread != null && thread != Thread.currentThread()) {
+            try {
+                thread.join(500L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        final AudioTrack track = audioTrack;
+        audioTrack = null;
+        if (track != null) {
+            releaseAudioTrack(track);
+        }
+    }
+
+    private static void releaseAudioTrack(AudioTrack track) {
+        if (track == null) {
+            return;
+        }
+        try {
+            if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+                track.pause();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            track.flush();
+        } catch (Throwable ignored) {
+        }
+        try {
+            track.stop();
+        } catch (Throwable ignored) {
+        }
+        try {
+            track.release();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // Lightweight audio thread: reads native ring-buffer audio into one reused
+    // short[] (1024 frames = 21.3 ms) and streams it to AudioTrack. When no
+    // frames are available it sleeps briefly instead of busy-spinning. The
+    // test tone is synthesised on this thread (bypasses the native ring) and
+    // respects the current mute/volume settings.
+    private void audioLoop(AudioTrack track) {
+        final short[] chunk = new short[AUDIO_CHUNK_FRAMES * 2];
+        try {
+            while (audioRunning) {
+                final int requests = testToneRequests.get();
+                if (requests != testToneSeenRequests) {
+                    testToneSeenRequests = requests;
+                    testTonePhase = 0.0;
+                    testToneFramesRemaining = AUDIO_SAMPLE_RATE * AUDIO_TEST_TONE_MS / 1000;
+                }
+                if (testToneFramesRemaining > 0) {
+                    final int count = Math.min(AUDIO_CHUNK_FRAMES, testToneFramesRemaining);
+                    synthTestTone(chunk, count);
+                    testToneFramesRemaining -= count;
+                    applyTestToneGain(chunk, count);
+                    if (track.write(chunk, 0, count * 2) < 0) {
+                        break;
+                    }
+                    continue;
+                }
+                final int real = NativeBridge.nativeReadAudio(chunk, AUDIO_CHUNK_FRAMES);
+                if (real > 0) {
+                    if (track.write(chunk, 0, AUDIO_CHUNK_FRAMES * 2) < 0) {
+                        break;
+                    }
+                } else {
+                    try {
+                        Thread.sleep(4L);
+                    } catch (InterruptedException e) {
+                        if (!audioRunning) {
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable error) {
+            if (audioRunning) {
+                Log.w(TAG, "audioLoop stopped", error);
+            }
+        }
+    }
+
+    private void synthTestTone(short[] out, int frames) {
+        final double step = 2.0 * Math.PI * AUDIO_TEST_TONE_FREQ / AUDIO_SAMPLE_RATE;
+        for (int i = 0; i < frames; ++i) {
+            final short value = (short) Math.round(Math.sin(testTonePhase) * 0.35 * 32767.0);
+            testTonePhase += step;
+            if (testTonePhase > 2.0 * Math.PI) {
+                testTonePhase -= 2.0 * Math.PI;
+            }
+            out[i * 2] = value;
+            out[i * 2 + 1] = value;
+        }
+    }
+
+    private void applyTestToneGain(short[] chunk, int frames) {
+        if (audioMuted || audioVolumePercent <= 0) {
+            for (int i = 0; i < frames * 2; ++i) {
+                chunk[i] = 0;
+            }
+        } else if (audioVolumePercent < 100) {
+            final float gain = audioVolumePercent / 100f;
+            for (int i = 0; i < frames * 2; ++i) {
+                chunk[i] = (short) Math.max(Short.MIN_VALUE,
+                        Math.min(Short.MAX_VALUE, Math.round(chunk[i] * gain)));
+            }
         }
     }
 

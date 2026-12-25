@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "cairn/audio.hpp"
 #include "cairn/guest_memory.hpp"
 #include "cairn/loader.hpp"
 #include "cairn/vfs.hpp"
@@ -66,6 +67,13 @@ inline constexpr std::uint32_t kOrdinalCairnXidRead = 400;        // ULONG Cairn
 inline constexpr std::uint32_t kOrdinalCairnFramePresent = 401;   // ULONG CairnFramePresent(const void* pixels, ULONG w, ULONG h)
 inline constexpr std::uint32_t kOrdinalCairnFramePattern = 402;   // ULONG CairnFramePattern(ULONG frameIndex)
 
+// CAIRNX phase-8 audio hooks. Like the 400..402 hooks these are NOT real
+// xboxkrnl exports: they sit in an unused ordinal range so test XBEs can drive
+// the CAIRNX 48 kHz stereo AudioBuffer without a real MCPX APU / AC'97 codec /
+// DirectSound implementation (which is future work).
+inline constexpr std::uint32_t kOrdinalCairnAudioSubmit = 403;  // ULONG CairnAudioSubmit(const int16_t* pcm, ULONG frames, ULONG sampleRate)
+inline constexpr std::uint32_t kOrdinalCairnAudioTone = 404;    // ULONG CairnAudioTone(ULONG freqHz, ULONG durationMs)
+
 // Minimal single-threaded Xbox kernel HLE. The XBE loader patches kernel thunk
 // slots to per-ordinal trampoline addresses; the runtime calls dispatch() when
 // guest EIP reaches one of those addresses. Calls are emulated with their real
@@ -101,6 +109,17 @@ public:
     [[nodiscard]] bool hasInput() const noexcept { return input_ != nullptr; }
     [[nodiscard]] bool hasFramebuffer() const noexcept { return framebuffer_ != nullptr; }
     [[nodiscard]] std::uint32_t framePresentCount() const noexcept { return framePresentCount_; }
+
+    // Phase-8 audio attachment: CairnAudioSubmit / CairnAudioTone write into
+    // this 48 kHz stereo AudioBuffer (owned by the caller).
+    void attachAudio(AudioBuffer* audio) noexcept {
+        audio_ = audio;
+        apu_.setAttached(audio != nullptr);
+    }
+    [[nodiscard]] bool hasAudio() const noexcept { return audio_ != nullptr; }
+    [[nodiscard]] std::uint32_t audioSubmitCount() const noexcept { return audioSubmitCount_; }
+    [[nodiscard]] std::uint32_t audioToneCount() const noexcept { return audioToneCount_; }
+    [[nodiscard]] const ApuState& apuState() const noexcept { return apu_; }
 
     // Phase-6 virtual file system (D:\ .xiso read-only, T:\/U:\ memory).
     // attachVfs also records the mount state in the log ([VFS] lines).
@@ -184,6 +203,10 @@ private:
     Framebuffer* framebuffer_ = nullptr;
     std::uint32_t framePresentCount_ = 0;
     std::uint32_t patternCount_ = 0;
+    AudioBuffer* audio_ = nullptr;
+    std::uint32_t audioSubmitCount_ = 0;
+    std::uint32_t audioToneCount_ = 0;
+    ApuState apu_;
     VirtualFileSystem* vfs_ = nullptr;
     std::chrono::steady_clock::time_point perfEpoch_;
     std::uint64_t lastPerformanceCounter_ = 0;

@@ -13,6 +13,7 @@ add_library(cairn_core STATIC
     src/x86.cpp
     src/kernel_hle.cpp
     src/runtime.cpp
+    src/audio.cpp
     src/input.cpp
     src/display.cpp
     src/nv2a.cpp

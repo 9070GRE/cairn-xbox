@@ -364,6 +364,8 @@ bool KernelHle::isImplementedOrdinal(std::uint32_t ordinal) noexcept {
         case kOrdinalCairnXidRead:
         case kOrdinalCairnFramePresent:
         case kOrdinalCairnFramePattern:
+        case kOrdinalCairnAudioSubmit:
+        case kOrdinalCairnAudioTone:
             return true;
         default:
             return false;
@@ -1943,6 +1945,100 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                        std::to_string(patternCount_));
             }
             finishStdCall(esp, returnAddress, 4, 1);
+            return result;
+        }
+        case kOrdinalCairnAudioSubmit: {
+            // Phase-8 CAIRNX audio hook (NOT a real xboxkrnl export): copies
+            // interleaved signed 16-bit stereo PCM from guest RAM and submits
+            // it to the attached 48 kHz AudioBuffer (linear resample if the
+            // guest rate differs).
+            std::uint32_t pcmAddress = 0;
+            std::uint32_t frames = 0;
+            std::uint32_t sampleRate = 0;
+            if (!readArg(0, pcmAddress) || !readArg(1, frames) || !readArg(2, sampleRate)) {
+                return result;
+            }
+            if (audio_ == nullptr) {
+                addLog("[AUDIO] CairnAudioSubmit: no audio buffer attached");
+                finishStdCall(esp, returnAddress, 12, 0);
+                return result;
+            }
+            if (sampleRate == 0) {
+                sampleRate = kAudioSampleRate;
+            }
+            constexpr std::uint32_t kMaxSubmitFrames = kAudioSampleRate * 10U;  // 10 s safety cap
+            if (pcmAddress == 0 || frames == 0 || frames > kMaxSubmitFrames ||
+                sampleRate < ApuState::kMinSampleRate || sampleRate > ApuState::kMaxSampleRate) {
+                addLog("[AUDIO] CairnAudioSubmit: invalid request frames=" + std::to_string(frames) +
+                       " rate=" + std::to_string(sampleRate));
+                finishStdCall(esp, returnAddress, 12, 0);
+                return result;
+            }
+            const std::uint64_t bytes =
+                static_cast<std::uint64_t>(frames) * static_cast<std::uint64_t>(kAudioBytesPerFrame);
+            const std::uint64_t end = static_cast<std::uint64_t>(pcmAddress) + bytes;
+            if (bytes > memory_.size() || end > memory_.size()) {
+                addLog("[AUDIO] CairnAudioSubmit: guest buffer out of bounds at " +
+                       hex32(pcmAddress));
+                finishStdCall(esp, returnAddress, 12, 0);
+                return result;
+            }
+            std::vector<int16_t> pcm(static_cast<std::size_t>(frames) * kAudioChannels);
+            if (!memory_.read(pcmAddress,
+                              std::span<std::byte>(reinterpret_cast<std::byte*>(pcm.data()),
+                                                   static_cast<std::size_t>(bytes)))) {
+                addLog("[AUDIO] CairnAudioSubmit: guest buffer unreadable at " +
+                       hex32(pcmAddress));
+                finishStdCall(esp, returnAddress, 12, 0);
+                return result;
+            }
+            apu_.setEnabled(true);
+            apu_.setSampleRate(sampleRate);
+            std::size_t written = 0;
+            if (sampleRate == kAudioSampleRate) {
+                written = audio_->writeSamples(pcm.data(), static_cast<std::size_t>(frames));
+            } else {
+                const std::vector<int16_t> resampled =
+                    resampleStereoLinear(pcm.data(), static_cast<std::size_t>(frames), sampleRate,
+                                         kAudioSampleRate);
+                written = audio_->writeSamples(resampled.data(), resampled.size() / kAudioChannels);
+            }
+            ++audioSubmitCount_;
+            addLog("[AUDIO] CairnAudioSubmit(frames=" + std::to_string(frames) + ", rate=" +
+                   std::to_string(sampleRate) + ") -> " + std::to_string(written) +
+                   " frames @48kHz");
+            finishStdCall(esp, returnAddress, 12, static_cast<std::uint32_t>(written));
+            return result;
+        }
+        case kOrdinalCairnAudioTone: {
+            // Phase-8 CAIRNX audio hook (NOT a real xboxkrnl export): generates
+            // a sine test tone from frequency and duration and queues it into
+            // the attached AudioBuffer.
+            std::uint32_t freqHz = 0;
+            std::uint32_t durationMs = 0;
+            if (!readArg(0, freqHz) || !readArg(1, durationMs)) {
+                return result;
+            }
+            if (audio_ == nullptr) {
+                addLog("[AUDIO] CairnAudioTone: no audio buffer attached");
+                finishStdCall(esp, returnAddress, 8, 0);
+                return result;
+            }
+            constexpr std::uint32_t kMaxToneDurationMs = 5000U;
+            const std::uint32_t freq = std::clamp<std::uint32_t>(freqHz, 20U, 20000U);
+            const std::uint32_t duration = std::min<std::uint32_t>(durationMs, kMaxToneDurationMs);
+            if (duration == 0) {
+                addLog("[AUDIO] CairnAudioTone: zero duration");
+                finishStdCall(esp, returnAddress, 8, 0);
+                return result;
+            }
+            apu_.setEnabled(true);
+            apu_.setSampleRate(kAudioSampleRate);
+            const std::size_t written = audio_->generateTestTone(freq, duration);
+            ++audioToneCount_;
+            addLog("[AUDIO] CairnAudioTone(freq=" + std::to_string(freq) + " Hz, ms=" +
+                   std::to_string(duration) + ") -> " + std::to_string(written) + " frames");
+            finishStdCall(esp, returnAddress, 8, static_cast<std::uint32_t>(written));
             return result;
         }
         default:

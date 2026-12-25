@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   添加游戏文件"</string>
     <string name="supported_types">"XBE 可执行文件   •   XISO 光盘映像   •   ISO 光盘转储"</string>
     <string name="library_heading">"游戏库  ·  %1$d"</string>
-    <string name="native_status">"Cairn 原生核心 %1$s 已加载；第七阶段 NV2A PGRAPH 推送缓冲解码器、NV097 3D 状态、软件 3D 光栅化器、实时会话、D:/T:/U: 虚拟文件系统、XID 输入、来宾帧缓冲与视频设置已就绪。"</string>
+    <string name="native_status">"Cairn 原生核心 %1$s 已加载；第八阶段音频输出管线（48 kHz 立体声 AudioBuffer、CairnAudioSubmit/CairnAudioTone HLE 钩子）、第七阶段 NV2A PGRAPH 推送缓冲解码器、NV097 3D 状态、软件 3D 光栅化器、实时会话、D:/T:/U: 虚拟文件系统、XID 输入、来宾帧缓冲与视频设置已就绪。"</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"还没有游戏"</string>
@@ -73,7 +73,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe：未找到\n"</string>
     <string name="dialog_status_parsed">"已解析"</string>
     <string name="dialog_status_failed">"失败"</string>
-    <string name="dialog_phase2_notice">"\n第七阶段说明：点击运行会打开实时 RuntimeSession 播放器，提供虚拟触摸控制器、实体 USB/蓝牙手柄支持、快捷菜单以及视频/画质设置（0.5x–1080p、16:9 宽屏、跳帧、帧插值、Nearest/Bilinear/Sharpen 滤镜），并加入第一条 NV2A 3D 路径（PFIFO 推送缓冲解码器、基础 NV097 状态（CLEAR_SURFACE、深度测试、内联顶点、2D 纹理 0）与 640×480 软件光栅化器）。完整的 NV2A 顶点着色器（VP）、寄存器组合器（RC）、硬件绘制调用和音频尚未实现。"</string>
+    <string name="dialog_phase2_notice">"\n第八阶段说明：点击运行会打开实时 RuntimeSession 播放器，提供虚拟触摸控制器、实体 USB/蓝牙手柄支持、快捷菜单、视频/画质设置（0.5x–1080p、16:9 宽屏、跳帧、帧插值、Nearest/Bilinear/Sharpen 滤镜）、音频设置（静音 ON/OFF、音量 0–100%、测试音）与 48 kHz 立体声 16-bit AudioTrack 输出管线、第七阶段 NV2A 3D 路径（PFIFO 推送缓冲解码器、CLEAR_SURFACE、深度测试、内联顶点、2D 纹理 0 等基础 NV097 状态与 640×480 软件光栅化器）以及第六阶段 .xiso D:/T:/U: 虚拟文件系统。当前音频仅实现了 CAIRNX 自有的环形缓冲和测试钩子（CairnAudioSubmit 403 / CairnAudioTone 404）；真正的 Xbox MCPX APU DSP、AC'97 编解码器、完整 DirectSound、NV2A 顶点着色器（VP）、寄存器组合器（RC）、硬件绘制调用和商业游戏启动仍未实现。"</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"所选的游戏文件"</string>
@@ -167,4 +167,14 @@
     <string name="player_preview_button">"▶  播放器预览"</string>
     <string name="preview_session_title">"播放器预览（演示）"</string>
     <string name="crash_dialog_title">"CAIRNX 错误报告"</string>
+
+    <!-- 第八阶段音频输出管线与音频设置对话框 -->
+    <string name="quick_menu_audio">"♪ 音频设置"</string>
+    <string name="audio_dialog_title">"音频设置"</string>
+    <string name="audio_mute_label">"音频静音：%1$s"</string>
+    <string name="audio_on">"开启"</string>
+    <string name="audio_off">"关闭"</string>
+    <string name="audio_volume_label">"音量：%1$d%%"</string>
+    <string name="audio_test_tone">"▶ 播放测试音（440 Hz，0.5 秒）"</string>
+    <string name="audio_notice">"※ 第八阶段：目前仅实现了 CAIRNX 自有的 48 kHz 立体声 16 位 AudioBuffer（AudioTrack MODE_STREAM）以及 CairnAudioSubmit / CairnAudioTone 测试钩子。真正的 Xbox MCPX APU DSP、AC'97 编解码器和完整 DirectSound 模拟仍未实现。"</string>
 </resources>

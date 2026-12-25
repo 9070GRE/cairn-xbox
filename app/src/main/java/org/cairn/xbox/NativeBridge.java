@@ -60,4 +60,17 @@ public final class NativeBridge {
     // guest framebuffer when active, otherwise the live status screen, with
     // frame interpolation and the selected output filter applied.
     public static native void nativeRenderFrame(int[] outArgb, int width, int height, long frameIndex);
+
+    // --- Phase 8: audio output pipeline (48 kHz stereo 16-bit PCM) ---
+
+    // Reads up to `frames` interleaved stereo frames into a caller-reused
+    // short[] (length >= frames * 2). Shortfalls are filled with silence and
+    // counted as an underrun. Returns the number of real buffered frames read.
+    public static native int nativeReadAudio(short[] outInterleavedStereo, int frames);
+
+    // Mute flag and volume percent 0..100 applied immediately to the output.
+    public static native void nativeSetAudioSettings(boolean muted, int volumePercent);
+
+    // Clears the audio ring buffer and statistics (mute/volume settings stay).
+    public static native void nativeResetAudio();
 }

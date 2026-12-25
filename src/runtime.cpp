@@ -349,6 +349,7 @@ struct RuntimeSession::Impl {
     std::size_t drainedLogs = 0;
     InputState* input = nullptr;
     Framebuffer* framebuffer = nullptr;
+    AudioBuffer* audio = nullptr;
     bool loaded = false;
 
     void finalize(ExitReason reason, const std::string& error) {
@@ -488,6 +489,7 @@ bool RuntimeSession::startFromReader(const ByteReader& reader,
                                                  image.heapLimit, kSessionMaxLogLines);
         impl_->hle->attachInput(impl_->input);
         impl_->hle->attachFramebuffer(impl_->framebuffer);
+        impl_->hle->attachAudio(impl_->audio);
         impl_->hle->attachVfs(impl_->vfs.get());
         CpuLimits limits;
         limits.stackLow = image.stackBottom;
@@ -546,6 +548,13 @@ void RuntimeSession::attachFramebuffer(Framebuffer* framebuffer) {
     impl_->framebuffer = framebuffer;
     if (impl_->hle) {
         impl_->hle->attachFramebuffer(framebuffer);
+    }
+}
+
+void RuntimeSession::attachAudio(AudioBuffer* audio) {
+    impl_->audio = audio;
+    if (impl_->hle) {
+        impl_->hle->attachAudio(audio);
     }
 }
 

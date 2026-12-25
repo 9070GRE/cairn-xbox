@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string>
 
+#include "cairn/audio.hpp"
 #include "cairn/display.hpp"
 #include "cairn/input.hpp"
 #include "cairn/inspect.hpp"
@@ -67,6 +68,41 @@ private:
     jint* elements_ = nullptr;
 };
 
+// RAII wrapper around a caller-owned Java short[] (used by nativeReadAudio).
+// Validates the length before pinning the elements and always releases them
+// (copying back the PCM written by C++), even if an exception is thrown.
+class ShortArrayElements {
+public:
+    ShortArrayElements(JNIEnv* env, jshortArray array, jsize minimumLength)
+        : env_(env), array_(array) {
+        if (env_ == nullptr || array_ == nullptr) {
+            return;
+        }
+        const jsize length = env_->GetArrayLength(array_);
+        if (length < minimumLength) {
+            return;
+        }
+        elements_ = env_->GetShortArrayElements(array_, nullptr);
+    }
+
+    ~ShortArrayElements() {
+        if (env_ != nullptr && array_ != nullptr && elements_ != nullptr) {
+            env_->ReleaseShortArrayElements(array_, elements_, 0);
+        }
+    }
+
+    ShortArrayElements(const ShortArrayElements&) = delete;
+    ShortArrayElements& operator=(const ShortArrayElements&) = delete;
+
+    jshort* data() const noexcept { return elements_; }
+    bool valid() const noexcept { return elements_ != nullptr; }
+
+private:
+    JNIEnv* env_ = nullptr;
+    jshortArray array_ = nullptr;
+    jshort* elements_ = nullptr;
+};
+
 std::string describeException(const std::exception& error) {
     const char* what = error.what();
     return (what != nullptr && what[0] != '\0') ? std::string(what)
@@ -103,6 +139,13 @@ cairn::Framebuffer g_guestFramebuffer;
 // Active video/quality settings applied from the Android settings dialog.
 cairn::VideoSettings g_videoSettings;
 
+// Phase-8 audio ring buffer shared between the guest audio HLE hooks
+// (CairnAudioSubmit / CairnAudioTone, producer) and the Android AudioTrack
+// thread (consumer, nativeReadAudio). Fixed 48 kHz stereo signed 16-bit PCM,
+// 1 second capacity; AudioBuffer is internally synchronized so the guest step
+// thread, render thread and Android audio thread can all touch it safely.
+cairn::AudioBuffer g_audioBuffer;
+
 void appendNewSessionLogsLocked() {
     if (!g_session) {
         return;
@@ -134,7 +177,7 @@ Java_org_cairn_xbox_NativeBridge_nativeStatus(JNIEnv* env, jclass /* clazz */) {
     try {
         const std::string status =
             "Cairn native core " CAIRN_VERSION
-            " loaded; phase 7 NV2A PGRAPH pushbuffer decoder, NV097 3D state, software 3D rasteriser, live session, D:/T:/U: VFS, XID input, guest framebuffer, and video settings ready.";
+            " loaded; phase 8 audio output pipeline (48 kHz stereo AudioBuffer, CairnAudioSubmit/CairnAudioTone HLE hooks), phase 7 NV2A PGRAPH pushbuffer decoder, NV097 3D state, software 3D rasteriser, live session, D:/T:/U: VFS, XID input, guest framebuffer, and video settings ready.";
         return env->NewStringUTF(status.c_str());
     } catch (...) {
         return env->NewStringUTF("Cairn native core " CAIRN_VERSION " loaded");
@@ -399,6 +442,9 @@ Java_org_cairn_xbox_NativeBridge_nativeStartSessionFd(JNIEnv* env,
         auto session = std::make_unique<cairn::RuntimeSession>();
         session->attachInput(&g_inputState);
         session->attachFramebuffer(&g_guestFramebuffer);
+        // Phase 8: fresh audio ring for every session (mute/volume prefs kept).
+        g_audioBuffer.reset();
+        session->attachAudio(&g_audioBuffer);
         std::string error;
         if (!session->startOwned(std::move(reader), name, &error)) {
             g_sessionLogText = "[SESSION] load_error: " +
@@ -669,6 +715,67 @@ Java_org_cairn_xbox_NativeBridge_nativeRenderFrame(JNIEnv* env,
         }
     } catch (const std::exception&) {
         // Never let a C++ exception cross the JNI boundary.
+    } catch (...) {
+    }
+}
+
+// --- Phase 8: audio output pipeline ---------------------------------------
+
+// Reads up to `frames` interleaved stereo 16-bit frames from the global
+// 48 kHz AudioBuffer into the caller-reused short[] (length >= frames * 2).
+// Any shortfall is filled with silence and counted as an underrun. Returns
+// the number of real buffered frames read (0 when only silence was produced
+// or the arguments are invalid). Performs no Java allocations.
+extern "C" JNIEXPORT jint JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeReadAudio(JNIEnv* env,
+                                                 jclass /* clazz */,
+                                                 jshortArray outInterleavedStereo,
+                                                 jint frames) {
+    try {
+        if (outInterleavedStereo == nullptr || frames <= 0 ||
+            frames > static_cast<jint>(cairn::AudioBuffer::kMaxCapacityFrames)) {
+            return 0;
+        }
+        const jsize needed = static_cast<jsize>(frames) * 2;
+        ShortArrayElements elements(env, outInterleavedStereo, needed);
+        if (!elements.valid()) {
+            return 0;
+        }
+        static_assert(sizeof(jshort) == sizeof(int16_t), "jshort must be 16-bit");
+        const std::size_t real = g_audioBuffer.readSamples(
+            reinterpret_cast<int16_t*>(elements.data()), static_cast<std::size_t>(frames));
+        return static_cast<jint>(real);
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Applies the quick-menu audio settings: muted flag and volume 0..100 %
+// (clamped), effective immediately on the next nativeReadAudio().
+extern "C" JNIEXPORT void JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeSetAudioSettings(JNIEnv* /* env */,
+                                                        jclass /* clazz */,
+                                                        jboolean muted,
+                                                        jint volumePercent) {
+    try {
+        int percent = static_cast<int>(volumePercent);
+        if (percent < 0) {
+            percent = 0;
+        } else if (percent > 100) {
+            percent = 100;
+        }
+        g_audioBuffer.setMuted(muted != JNI_FALSE);
+        g_audioBuffer.setVolume(static_cast<float>(percent) / 100.0f);
+    } catch (...) {
+    }
+}
+
+// Clears the audio ring buffer and its statistics (keeps mute/volume prefs).
+extern "C" JNIEXPORT void JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeResetAudio(JNIEnv* /* env */,
+                                                  jclass /* clazz */) {
+    try {
+        g_audioBuffer.reset();
     } catch (...) {
     }
 }

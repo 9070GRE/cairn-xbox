@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   ゲームファイルを追加"</string>
     <string name="supported_types">"XBE 実行ファイル   •   XISO ディスクイメージ   •   ISO ディスクダンプ"</string>
     <string name="library_heading">"ゲームライブラリ  ·  %1$d"</string>
-    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。フェーズ 7 の NV2A PGRAPH プッシュバッファデコーダー・NV097 3D ステート・ソフトウェア 3D ラスタライザー・リアルタイムセッション・D:/T:/U: 仮想ファイルシステム・XID 入力・ゲストフレームバッファ・ビデオ設定の準備ができました。"</string>
+    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。フェーズ 8 のオーディオ出力パイプライン（48 kHz ステレオ AudioBuffer、CairnAudioSubmit/CairnAudioTone HLE フック）、フェーズ 7 の NV2A PGRAPH プッシュバッファデコーダー・NV097 3D ステート・ソフトウェア 3D ラスタライザー・リアルタイムセッション・D:/T:/U: 仮想ファイルシステム・XID 入力・ゲストフレームバッファ・ビデオ設定の準備ができました。"</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"ゲームはまだありません"</string>
@@ -73,7 +73,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: 見つかりません\n"</string>
     <string name="dialog_status_parsed">"解析済み"</string>
     <string name="dialog_status_failed">"失敗"</string>
-    <string name="dialog_phase2_notice">"\nフェーズ 7 の案内: 実行を押すとリアルタイム RuntimeSession プレーヤーが開き、仮想タッチコントローラー、物理 USB/Bluetooth パッド対応、クイックメニュー、ビデオ/画質設定（0.5x〜1080p、16:9 ワイド、フレームスキップ、フレーム補間、Nearest/Bilinear/Sharpen フィルター）、さらに NV2A 3D の最初の経路（PFIFO プッシュバッファデコーダー、基本 NV097 ステート（CLEAR_SURFACE・深度テスト・インライン頂点・2D テクスチャ 0）、640×480 ソフトウェアラスタライザー）が使えます。完全な NV2A 頂点シェーダー（VP）・レジスタコンバイナー（RC）・ハードウェア描画コール・オーディオは未実装です。"</string>
+    <string name="dialog_phase2_notice">"\nフェーズ 8 の案内: 実行を押すとリアルタイム RuntimeSession プレーヤーが開き、仮想タッチコントローラー、物理 USB/Bluetooth パッド対応、クイックメニュー、ビデオ/画質設定（0.5x〜1080p、16:9 ワイド、フレームスキップ、フレーム補間、Nearest/Bilinear/Sharpen フィルター）、オーディオ設定（ミュート ON/OFF、音量 0〜100%、テストトーン）と 48 kHz ステレオ 16-bit AudioTrack 出力パイプライン、フェーズ 7 の NV2A 3D 経路（PFIFO プッシュバッファデコーダー、CLEAR_SURFACE・深度テスト・インライン頂点・2D テクスチャ 0 などの基本 NV097 ステート、640×480 ソフトウェアラスタライザー）、フェーズ 6 の .xiso D:/T:/U: 仮想ファイルシステムが使えます。現在のオーディオは CAIRNX 独自のリングバッファとテストフック（CairnAudioSubmit 403 / CairnAudioTone 404）のみで、実際の Xbox MCPX APU DSP・AC'97 コーデック・DirectSound 全体、NV2A 頂点シェーダー（VP）・レジスタコンバイナー（RC）・ハードウェア描画コール・市販ゲームの起動はまだ未実装です。"</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"選択されたゲームファイル"</string>
@@ -167,4 +167,14 @@
     <string name="player_preview_button">"▶  プレーヤー プレビュー"</string>
     <string name="preview_session_title">"プレーヤー プレビュー (デモ)"</string>
     <string name="crash_dialog_title">"CAIRNX エラー レポート"</string>
+
+    <!-- フェーズ 8 オーディオ出力パイプラインとオーディオ設定ダイアログ -->
+    <string name="quick_menu_audio">"♪ オーディオ設定"</string>
+    <string name="audio_dialog_title">"オーディオ設定"</string>
+    <string name="audio_mute_label">"オーディオミュート: %1$s"</string>
+    <string name="audio_on">"オン"</string>
+    <string name="audio_off">"オフ"</string>
+    <string name="audio_volume_label">"音量: %1$d%%"</string>
+    <string name="audio_test_tone">"▶ テストトーンを再生 (440 Hz、0.5 秒)"</string>
+    <string name="audio_notice">"※ フェーズ 8：CAIRNX 独自の 48 kHz ステレオ 16-bit AudioBuffer（AudioTrack MODE_STREAM）と CairnAudioSubmit / CairnAudioTone テストフックのみ実装されています。実際の Xbox MCPX APU DSP・AC'97 コーデック・DirectSound 全体のエミュレーションはまだ次の段階です。"</string>
 </resources>
