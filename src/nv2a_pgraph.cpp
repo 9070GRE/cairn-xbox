@@ -430,6 +430,20 @@ void Nv2aPgraph::reset() noexcept {
     textureHeight_ = 0;
     textureEnabled_ = false;
 
+    // Phase-15: register combiner state powers on cleared (no combiners).
+    combinerColorIcw_.fill(0U);
+    combinerAlphaIcw_.fill(0U);
+    combinerColorOcw_.fill(0U);
+    combinerAlphaOcw_.fill(0U);
+    combinerFactor0_.fill(0U);
+    combinerFactor1_.fill(0U);
+    combinerControl_ = 0U;
+    finalCombinerColor_ = 0U;
+    finalCombinerAlpha_ = 0U;
+    specFogFactor_.fill(0U);
+    shaderStageProgram_ = 0U;
+    shaderOtherStageInput_ = 0U;
+
     std::memset(inlineAttributes_, 0, sizeof(inlineAttributes_));
     inlineAttributes_[kNv2aVertexAttrPosition][0] = 0.0F;
     inlineAttributes_[kNv2aVertexAttrPosition][1] = 0.0F;
@@ -808,6 +822,62 @@ void Nv2aPgraph::processMethod(std::uint32_t method,
             break;
     }
 
+    // Phase-15 register combiner state (NV097 SET_COMBINER_*; 8 general stages).
+    if (method >= kNv097SetCombinerAlphaIcw &&
+        method < kNv097SetCombinerAlphaIcw + kNv2aCombinerStageCount * 4U) {
+        combinerAlphaIcw_[(method - kNv097SetCombinerAlphaIcw) / 4U] = parameter;
+        return;
+    }
+    if (method == kNv097SetCombinerSpecularFogCw0) {
+        finalCombinerColor_ = parameter;
+        return;
+    }
+    if (method == kNv097SetCombinerSpecularFogCw1) {
+        finalCombinerAlpha_ = parameter;
+        return;
+    }
+    if (method >= kNv097SetCombinerFactor0 &&
+        method < kNv097SetCombinerFactor0 + kNv2aCombinerStageCount * 4U) {
+        combinerFactor0_[(method - kNv097SetCombinerFactor0) / 4U] = parameter;
+        return;
+    }
+    if (method >= kNv097SetCombinerFactor1 &&
+        method < kNv097SetCombinerFactor1 + kNv2aCombinerStageCount * 4U) {
+        combinerFactor1_[(method - kNv097SetCombinerFactor1) / 4U] = parameter;
+        return;
+    }
+    if (method >= kNv097SetCombinerAlphaOcw &&
+        method < kNv097SetCombinerAlphaOcw + kNv2aCombinerStageCount * 4U) {
+        combinerAlphaOcw_[(method - kNv097SetCombinerAlphaOcw) / 4U] = parameter;
+        return;
+    }
+    if (method >= kNv097SetCombinerColorIcw &&
+        method < kNv097SetCombinerColorIcw + kNv2aCombinerStageCount * 4U) {
+        combinerColorIcw_[(method - kNv097SetCombinerColorIcw) / 4U] = parameter;
+        return;
+    }
+    if (method >= kNv097SetCombinerColorOcw &&
+        method < kNv097SetCombinerColorOcw + kNv2aCombinerStageCount * 4U) {
+        combinerColorOcw_[(method - kNv097SetCombinerColorOcw) / 4U] = parameter;
+        return;
+    }
+    if (method == kNv097SetCombinerControl) {
+        combinerControl_ = parameter;
+        return;
+    }
+    if (method == kNv097SetShaderStageProgram) {
+        shaderStageProgram_ = parameter;
+        return;
+    }
+    if (method == kNv097SetShaderOtherStageInput) {
+        shaderOtherStageInput_ = parameter;
+        return;
+    }
+    if (method >= kNv097SetSpecularFogFactor && method < kNv097SetSpecularFogFactor + 8U) {
+        specFogFactor_[(method - kNv097SetSpecularFogFactor) / 4U] = parameter;
+        return;
+    }
+
     // Inline vertex array: SET_VERTEX_DATA4F_M covers 64 increasing method
     // slots (16 attributes x 4 components), SET_VERTEX_DATA2F_M covers 32 slots.
     if (method >= kNv097SetVertexData4F_M && method < kNv097SetVertexData4F_M + 0x100U) {
@@ -1025,31 +1095,7 @@ void Nv2aPgraph::ensureSurface() {
 }
 
 float Nv2aPgraph::quantizeDepth(float z) const noexcept {
-    if (!(z == z)) {  // NaN
-        return 0.0F;
-    }
-    if (z < 0.0F) {
-        z = 0.0F;
-    } else if (z > 1.0F) {
-        z = 1.0F;
-    }
-    switch (zetaFormat()) {
-        case PgraphZetaFormat::Z16: {
-            const double quantized = std::floor(static_cast<double>(z) * 65535.0 + 0.5) / 65535.0;
-            const float result = static_cast<float>(quantized);
-            return result > 1.0F ? 1.0F : result;
-        }
-        case PgraphZetaFormat::Z24S8: {
-            const double quantized = std::floor(static_cast<double>(z) * 16777215.0 + 0.5) / 16777215.0;
-            const float result = static_cast<float>(quantized);
-            return result > 1.0F ? 1.0F : result;
-        }
-        case PgraphZetaFormat::Z32Float:
-            return z;
-        case PgraphZetaFormat::None:
-        default:
-            return z;  // internal float depth when no zeta format is configured
-    }
+    return nv2aQuantizeDepthFor(zetaFormat(), z);
 }
 
 float Nv2aPgraph::depthClearValue() const noexcept {
@@ -1073,26 +1119,7 @@ float Nv2aPgraph::depthClearValue() const noexcept {
 }
 
 bool Nv2aPgraph::depthCompare(float incoming, float existing) const noexcept {
-    switch (depthFunc_) {
-        case PgraphDepthFunc::Never:
-            return false;
-        case PgraphDepthFunc::Less:
-            return incoming < existing;
-        case PgraphDepthFunc::Equal:
-            return incoming == existing;
-        case PgraphDepthFunc::Lequal:
-            return incoming <= existing;
-        case PgraphDepthFunc::Greater:
-            return incoming > existing;
-        case PgraphDepthFunc::Notequal:
-            return incoming != existing;
-        case PgraphDepthFunc::Gequal:
-            return incoming >= existing;
-        case PgraphDepthFunc::Always:
-            return true;
-        default:
-            return false;
-    }
+    return nv2aDepthCompareFor(depthFunc_, incoming, existing);
 }
 
 void Nv2aPgraph::clear(std::uint32_t mask) {
@@ -1112,26 +1139,37 @@ void Nv2aPgraph::clear(std::uint32_t mask) {
     if (xmax >= xmin && ymax >= ymin) {
         const std::uint32_t clearColorValue = 0xFF000000U | (colorClearValue_ & 0x00FFFFFFU);
         const float depthValue = depthClearValue();
+        // Phase-15: when every RGB channel is cleared (the common CLEAR_SURFACE
+        // case) the result is the flat opaque colour for the whole rectangle,
+        // so each row is a single fill instead of per-pixel channel tests.
+        // Partial-channel masks keep the original per-channel path.
+        const bool fullRgbClear = (mask & (kNv097ClearSurfaceR | kNv097ClearSurfaceG |
+                                           kNv097ClearSurfaceB)) ==
+                                  (kNv097ClearSurfaceR | kNv097ClearSurfaceG | kNv097ClearSurfaceB);
+        const std::size_t span = static_cast<std::size_t>(xmax - xmin) + 1U;
         for (std::uint32_t y = ymin; y <= ymax; ++y) {
             const std::size_t row = static_cast<std::size_t>(y) * kNv2aPgraphWidth;
-            for (std::uint32_t x = xmin; x <= xmax; ++x) {
-                const std::size_t index = row + x;
-                if (clearColor) {
-                    std::uint32_t& dst = color_[index];
-                    if ((mask & kNv097ClearSurfaceR) != 0U) {
-                        dst = (dst & ~0x00FF0000U) | (clearColorValue & 0x00FF0000U);
+            if (clearColor) {
+                if (fullRgbClear) {
+                    std::fill_n(color_.data() + row + xmin, span, clearColorValue);
+                } else {
+                    for (std::uint32_t x = xmin; x <= xmax; ++x) {
+                        std::uint32_t& dst = color_[row + x];
+                        if ((mask & kNv097ClearSurfaceR) != 0U) {
+                            dst = (dst & ~0x00FF0000U) | (clearColorValue & 0x00FF0000U);
+                        }
+                        if ((mask & kNv097ClearSurfaceG) != 0U) {
+                            dst = (dst & ~0x0000FF00U) | (clearColorValue & 0x0000FF00U);
+                        }
+                        if ((mask & kNv097ClearSurfaceB) != 0U) {
+                            dst = (dst & ~0x000000FFU) | (clearColorValue & 0x000000FFU);
+                        }
+                        dst |= 0xFF000000U;  // CAIRNX output is opaque (no destination alpha yet)
                     }
-                    if ((mask & kNv097ClearSurfaceG) != 0U) {
-                        dst = (dst & ~0x0000FF00U) | (clearColorValue & 0x0000FF00U);
-                    }
-                    if ((mask & kNv097ClearSurfaceB) != 0U) {
-                        dst = (dst & ~0x000000FFU) | (clearColorValue & 0x000000FFU);
-                    }
-                    dst |= 0xFF000000U;  // CAIRNX output is opaque (no destination alpha yet)
                 }
-                if (clearDepth) {
-                    depth_[index] = depthValue;
-                }
+            }
+            if (clearDepth) {
+                std::fill_n(depth_.data() + row + xmin, span, depthValue);
             }
         }
     }
@@ -1162,47 +1200,60 @@ bool Nv2aPgraph::guestSurfaceEnabled() const noexcept {
     return true;
 }
 
+Nv2aPgraph::GuestSurfaceTarget Nv2aPgraph::resolveGuestSurface() const noexcept {
+    GuestSurfaceTarget target{};
+    if (activeMemory_ == nullptr || !guestSurfaceEnabled()) {
+        return target;
+    }
+    const std::uint32_t base = guestColorSurfaceOffset();
+    const std::size_t bytes = static_cast<std::size_t>(kNv2aPgraphHeight) * colorPitch_;
+    std::byte* pointer = activeMemory_->ramWritePointer(base, bytes);
+    if (pointer == nullptr) {
+        return target;
+    }
+    target.pixels = reinterpret_cast<std::uint8_t*>(pointer);
+    target.base = base;
+    target.pitch = colorPitch_;
+    return target;
+}
+
 void Nv2aPgraph::writeGuestPixel(int x, int y, std::uint32_t argb) noexcept {
-    if (!guestSurfaceEnabled() || activeMemory_ == nullptr) {
+    const GuestSurfaceTarget guest = resolveGuestSurface();
+    if (guest.pixels == nullptr) {
         return;
     }
     if (x < 0 || y < 0 || x >= static_cast<int>(kNv2aPgraphWidth) ||
         y >= static_cast<int>(kNv2aPgraphHeight)) {
         return;
     }
-    const std::uint32_t address =
-        guestColorSurfaceOffset() + static_cast<std::uint32_t>(y) * colorPitch_ +
-        static_cast<std::uint32_t>(x) * 4U;
-    std::array<std::byte, 4> raw{};
-    raw[0] = static_cast<std::byte>(argb & 0xFFU);
-    raw[1] = static_cast<std::byte>((argb >> 8) & 0xFFU);
-    raw[2] = static_cast<std::byte>((argb >> 16) & 0xFFU);
-    raw[3] = static_cast<std::byte>((argb >> 24) & 0xFFU);
-    if (activeMemory_->write(address, std::span<const std::byte>(raw.data(), raw.size()))) {
-        guestSurfaceActive_ = true;
-        ++stats_.guestPixelsWritten;
-    }
+    const std::uint32_t address = guest.base + static_cast<std::uint32_t>(y) * guest.pitch +
+                                  static_cast<std::uint32_t>(x) * 4U;
+    // Guest pixels are little-endian ARGB words (same as the original byte
+    // stores raw[0]=B .. raw[3]=A).
+    std::memcpy(guest.pixels + (address - guest.base), &argb, sizeof(argb));
+    activeMemory_->notifyRamWrite(address, 4U);
+    guestSurfaceActive_ = true;
+    ++stats_.guestPixelsWritten;
 }
 
 void Nv2aPgraph::clearGuestColor(std::uint32_t xmin, std::uint32_t xmax, std::uint32_t ymin,
                                  std::uint32_t ymax, std::uint32_t argb) noexcept {
-    if (!guestSurfaceEnabled() || activeMemory_ == nullptr) {
+    const GuestSurfaceTarget guest = resolveGuestSurface();
+    if (guest.pixels == nullptr) {
         return;
     }
+    // Phase-15: one reusable row buffer + direct pointer stores (was one
+    // std::vector allocation and one GuestMemory::write() per row).
+    const std::size_t pixelsPerRow = static_cast<std::size_t>(xmax - xmin) + 1U;
+    const std::size_t lineBytes = pixelsPerRow * 4U;
+    std::vector<std::uint32_t> line(pixelsPerRow, argb);
     for (std::uint32_t y = ymin; y <= ymax; ++y) {
-        const std::uint32_t row =
-            guestColorSurfaceOffset() + y * colorPitch_;
-        std::vector<std::byte> line(static_cast<std::size_t>(xmax - xmin + 1U) * 4U);
-        for (std::uint32_t x = xmin; x <= xmax; ++x) {
-            const std::size_t o = static_cast<std::size_t>(x - xmin) * 4U;
-            line[o] = static_cast<std::byte>(argb & 0xFFU);
-            line[o + 1U] = static_cast<std::byte>((argb >> 8) & 0xFFU);
-            line[o + 2U] = static_cast<std::byte>((argb >> 16) & 0xFFU);
-            line[o + 3U] = static_cast<std::byte>((argb >> 24) & 0xFFU);
-        }
-        if (activeMemory_->write(row + xmin * 4U, std::span<const std::byte>(line.data(), line.size()))) {
-            ++stats_.guestPixelsWritten;
-        }
+        const std::uint32_t row = guest.base + y * guest.pitch;
+        const std::uint32_t address = row + xmin * 4U;
+        std::memcpy(guest.pixels + (row - guest.base) + static_cast<std::size_t>(xmin) * 4U,
+                    line.data(), lineBytes);
+        activeMemory_->notifyRamWrite(address, lineBytes);
+        ++stats_.guestPixelsWritten;
     }
     guestSurfaceActive_ = true;
     ++stats_.guestClears;
@@ -1259,10 +1310,10 @@ float Nv2aPgraph::depthPixel(std::uint32_t x, std::uint32_t y) const noexcept {
     return depth_[static_cast<std::size_t>(y) * kNv2aPgraphWidth + x];
 }
 
-void Nv2aPgraph::drawTriangle(const PgraphVertex& a,
-                              const PgraphVertex& b,
-                              const PgraphVertex& c,
-                              const GuestMemory* memory) {
+void Nv2aPgraph::drawTriangleLegacy(const PgraphVertex& a,
+                                     const PgraphVertex& b,
+                                     const PgraphVertex& c,
+                                     const GuestMemory* memory) {
     ensureSurface();
     hasFrame_ = true;
     dirty_ = true;
@@ -1312,72 +1363,142 @@ void Nv2aPgraph::drawTriangle(const PgraphVertex& a,
     }
 
     const bool perspective = (a.w != 1.0F || b.w != 1.0F || c.w != 1.0F);
+
     const double invWa = 1.0 / static_cast<double>((a.w > 1e-6F) ? a.w : 1.0F);
     const double invWb = 1.0 / static_cast<double>((b.w > 1e-6F) ? b.w : 1.0F);
     const double invWc = 1.0 / static_cast<double>((c.w > 1e-6F) ? c.w : 1.0F);
-
-    for (int y = minY; y <= maxY; ++y) {
-        const double py = static_cast<double>(y) + 0.5;
-        for (int x = minX; x <= maxX; ++x) {
-            const double px = static_cast<double>(x) + 0.5;
-            // Edge functions: w0 for vertex a (edge b->c), w1 for b (c->a), w2 for c (a->b).
-            const double w0 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
-            const double w1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
-            const double w2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
-            // Both windings are accepted (no face culling in phase 7).
-            if (area > 0.0) {
-                if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) {
+    // Phase-15 hot-loop hoisting: resolve the guest surface pointer once,
+    // cache the depth/colour-mask state, and inline writeShadedPixel()'s work
+    // (the loop bounds are already clipped to the surface, so the per-pixel
+    // clip/bounds checks and the guestSurfaceEnabled() + GuestMemory::write()
+    // round trip per pixel are no longer needed).
+    const GuestSurfaceTarget guest = resolveGuestSurface();
+    std::uint8_t* const guestPixels = guest.pixels;
+    const std::uint32_t guestPitch = guest.pitch;
+    const std::uint32_t colorMask = colorMask_;
+    const bool fullColorMask = (colorMask & (kNv097ColorMaskRed | kNv097ColorMaskGreen |
+                                              kNv097ColorMaskBlue)) ==
+                               (kNv097ColorMaskRed | kNv097ColorMaskGreen | kNv097ColorMaskBlue);
+    const bool depthTest = depthTestEnable_;
+    const bool depthWrite = depthMask_;
+    const PgraphDepthFunc depthFunc = depthFunc_;
+    const PgraphZetaFormat depthFormat = zetaFormat();
+    std::uint64_t shaded = 0;
+    std::uint64_t guestWrites = 0;
+        for (int y = minY; y <= maxY; ++y) {
+            const double py = static_cast<double>(y) + 0.5;
+            const std::size_t rowBase = static_cast<std::size_t>(y) * kNv2aPgraphWidth;
+            std::uint8_t* const guestRow = guestPixels != nullptr
+                                               ? guestPixels + static_cast<std::size_t>(y) * guestPitch
+                                               : nullptr;
+            for (int x = minX; x <= maxX; ++x) {
+                const double px = static_cast<double>(x) + 0.5;
+                // Edge functions: w0 for vertex a (edge b->c), w1 for b (c->a), w2 for c (a->b).
+                const double w0 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+                const double w1 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+                const double w2 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+                // Both windings are accepted (no face culling in phase 7).
+                if (area > 0.0) {
+                    if (w0 < 0.0 || w1 < 0.0 || w2 < 0.0) {
+                        continue;
+                    }
+                } else if (w0 > 0.0 || w1 > 0.0 || w2 > 0.0) {
                     continue;
                 }
-            } else if (w0 > 0.0 || w1 > 0.0 || w2 > 0.0) {
-                continue;
-            }
-            const double l0 = w0 / area;
-            const double l1 = w1 / area;
-            const double l2 = w2 / area;
+                const double l0 = w0 / area;
+                const double l1 = w1 / area;
+                const double l2 = w2 / area;
 
-            double p0 = l0;
-            double p1 = l1;
-            double p2 = l2;
-            if (perspective) {
-                p0 = l0 * invWa;
-                p1 = l1 * invWb;
-                p2 = l2 * invWc;
-                const double sum = p0 + p1 + p2;
-                if (!(sum > 1e-12)) {
-                    continue;
+                double p0 = l0;
+                double p1 = l1;
+                double p2 = l2;
+                if (perspective) {
+                    p0 = l0 * invWa;
+                    p1 = l1 * invWb;
+                    p2 = l2 * invWc;
+                    const double sum = p0 + p1 + p2;
+                    if (!(sum > 1e-12)) {
+                        continue;
+                    }
+                    p0 /= sum;
+                    p1 /= sum;
+                    p2 /= sum;
                 }
-                p0 /= sum;
-                p1 /= sum;
-                p2 /= sum;
-            }
 
-            // Z is interpolated linearly in screen space (vertices supply NDC z).
-            const double z = l0 * static_cast<double>(a.z) + l1 * static_cast<double>(b.z) +
-                             l2 * static_cast<double>(c.z);
-            double r = p0 * a.r + p1 * b.r + p2 * c.r;
-            double g = p0 * a.g + p1 * b.g + p2 * c.g;
-            double bl = p0 * a.b + p1 * b.b + p2 * c.b;
-            double al = p0 * a.a + p1 * b.a + p2 * c.a;
+                // Z is interpolated linearly in screen space (vertices supply NDC z).
+                const double z = l0 * static_cast<double>(a.z) + l1 * static_cast<double>(b.z) +
+                                 l2 * static_cast<double>(c.z);
+                double r = p0 * a.r + p1 * b.r + p2 * c.r;
+                double g = p0 * a.g + p1 * b.g + p2 * c.g;
+                double bl = p0 * a.b + p1 * b.b + p2 * c.b;
+                double al = p0 * a.a + p1 * b.a + p2 * c.a;
 
-            if (textureEnabled_ && memory != nullptr) {
-                const float u = static_cast<float>(p0 * a.u + p1 * b.u + p2 * c.u);
-                const float v = static_cast<float>(p0 * a.v + p1 * b.v + p2 * c.v);
-                std::uint32_t texel = 0;
-                if (sampleTexture(*memory, u, v, texel)) {
-                    r *= byteToUnit((texel >> 16) & 0xFFU);
-                    g *= byteToUnit((texel >> 8) & 0xFFU);
-                    bl *= byteToUnit(texel & 0xFFU);
-                    al *= byteToUnit((texel >> 24) & 0xFFU);
+                if (textureEnabled_ && memory != nullptr) {
+                    const float u = static_cast<float>(p0 * a.u + p1 * b.u + p2 * c.u);
+                    const float v = static_cast<float>(p0 * a.v + p1 * b.v + p2 * c.v);
+                    std::uint32_t texel = 0;
+                    if (sampleTexture(*memory, u, v, texel)) {
+                        r *= byteToUnit((texel >> 16) & 0xFFU);
+                        g *= byteToUnit((texel >> 8) & 0xFFU);
+                        bl *= byteToUnit(texel & 0xFFU);
+                        al *= byteToUnit((texel >> 24) & 0xFFU);
+                    }
+                }
+                const std::uint32_t argb =
+                    (static_cast<std::uint32_t>(floatToByte(static_cast<float>(al))) << 24) |
+                    (static_cast<std::uint32_t>(floatToByte(static_cast<float>(r))) << 16) |
+                    (static_cast<std::uint32_t>(floatToByte(static_cast<float>(g))) << 8) |
+                    static_cast<std::uint32_t>(floatToByte(static_cast<float>(bl)));
+
+                const std::size_t index = rowBase + static_cast<std::size_t>(x);
+                const float depth = nv2aQuantizeDepthFor(depthFormat, static_cast<float>(z));
+                if (depthTest) {
+                    if (!nv2aDepthCompareFor(depthFunc, depth, depth_[index])) {
+                        continue;
+                    }
+                    if (depthWrite) {
+                        depth_[index] = depth;
+                    }
+                }
+                const std::uint32_t color = 0xFF000000U | (argb & 0x00FFFFFFU);
+                if (fullColorMask) {
+                    color_[index] = color;
+                } else {
+                    std::uint32_t& dst = color_[index];
+                    if ((colorMask & kNv097ColorMaskRed) != 0U) {
+                        dst = (dst & ~0x00FF0000U) | (color & 0x00FF0000U);
+                    }
+                    if ((colorMask & kNv097ColorMaskGreen) != 0U) {
+                        dst = (dst & ~0x0000FF00U) | (color & 0x0000FF00U);
+                    }
+                    if ((colorMask & kNv097ColorMaskBlue) != 0U) {
+                        dst = (dst & ~0x000000FFU) | (color & 0x000000FFU);
+                    }
+                    dst |= 0xFF000000U;
+                }
+                ++shaded;
+                if (guestRow != nullptr) {
+                    std::memcpy(guestRow + static_cast<std::size_t>(x) * 4U, &color, sizeof(color));
+                    ++guestWrites;
                 }
             }
-
-            const std::uint32_t argb = (static_cast<std::uint32_t>(floatToByte(static_cast<float>(al))) << 24) |
-                                       (static_cast<std::uint32_t>(floatToByte(static_cast<float>(r))) << 16) |
-                                       (static_cast<std::uint32_t>(floatToByte(static_cast<float>(g))) << 8) |
-                                       static_cast<std::uint32_t>(floatToByte(static_cast<float>(bl)));
-            writeShadedPixel(x, y, argb, static_cast<float>(z));
         }
+    if (shaded > 0U) {
+        stats_.shadedPixels += shaded;
+    }
+    if (guestWrites > 0U && guestPixels != nullptr && activeMemory_ != nullptr) {
+        guestSurfaceActive_ = true;
+        stats_.guestPixelsWritten += guestWrites;
+        // One block-cache notification for the drawn bounding-box rows
+        // (the old per-pixel path notified the cache for each written pixel;
+        // framebuffer pages never hold code, so this is equivalent).
+        const std::uint32_t firstAddress = guest.base +
+                                           static_cast<std::uint32_t>(minY) * guestPitch +
+                                           static_cast<std::uint32_t>(minX) * 4U;
+        const std::uint32_t endAddress = guest.base +
+                                         static_cast<std::uint32_t>(maxY) * guestPitch +
+                                         (static_cast<std::uint32_t>(maxX) + 1U) * 4U;
+        activeMemory_->notifyRamWrite(firstAddress, static_cast<std::size_t>(endAddress - firstAddress));
     }
 }
 
@@ -1489,147 +1610,6 @@ std::uint32_t Nv2aPgraph::mortonIndex2D(std::uint32_t x,
         return result;
     };
     return deposit(x, maskX) | deposit(y, maskY);
-}
-
-bool Nv2aPgraph::sampleTexture(const GuestMemory& memory,
-                               float u,
-                               float v,
-                               std::uint32_t& outArgb) const {
-    if (!textureEnabled_) {
-        return false;
-    }
-    const std::uint32_t colorFormat = (textureFormat_ & kNv097TextureFormatColorMask) >> 8;
-    std::uint32_t bytesPerPixel = 0U;
-    bool swizzled = false;
-    switch (colorFormat) {
-        case kNv097TextureColorLuImageA8R8G8B8:
-            bytesPerPixel = 4U;
-            break;
-        case kNv097TextureColorLuImageR5G6B5:
-            bytesPerPixel = 2U;
-            break;
-        case kNv097TextureColorSzA8R8G8B8:
-            bytesPerPixel = 4U;
-            swizzled = true;
-            break;
-        case kNv097TextureColorSzR5G6B5:
-            bytesPerPixel = 2U;
-            swizzled = true;
-            break;
-        default:
-            return false;  // unsupported texture format (DXT, paletted, YUV...): fall back to vertex colour
-    }
-    const std::uint32_t texWidth = textureWidth_;
-    const std::uint32_t texHeight = textureHeight_;
-    if (texWidth == 0U || texHeight == 0U || texWidth > kNv2aPgraphMaxTextureSize ||
-        texHeight > kNv2aPgraphMaxTextureSize) {
-        return false;
-    }
-    if (swizzled && (((texWidth & (texWidth - 1U)) != 0U) || ((texHeight & (texHeight - 1U)) != 0U))) {
-        return false;  // Z-order swizzled textures require power-of-two dimensions
-    }
-    const std::uint64_t textureBytes =
-        static_cast<std::uint64_t>(texWidth) * static_cast<std::uint64_t>(texHeight) * bytesPerPixel;
-    const std::uint64_t base = static_cast<std::uint64_t>(textureOffset_);
-    if (textureBytes > static_cast<std::uint64_t>(ramSize_) ||
-        base + textureBytes < base || base + textureBytes > static_cast<std::uint64_t>(ramSize_) ||
-        base + textureBytes > static_cast<std::uint64_t>(memory.size())) {
-        return false;
-    }
-
-    auto fetchTexel = [&](std::uint32_t x, std::uint32_t y, std::uint32_t& pixel) -> bool {
-        const std::uint32_t cx = std::min(x, texWidth - 1U);
-        const std::uint32_t cy = std::min(y, texHeight - 1U);
-        const std::uint32_t index =
-            swizzled ? mortonIndex2D(cx, cy, texWidth, texHeight) : (cy * texWidth + cx);
-        const std::uint32_t address =
-            static_cast<std::uint32_t>(base + static_cast<std::uint64_t>(index) * bytesPerPixel);
-        if (bytesPerPixel == 4U) {
-            std::array<std::byte, 4> raw{};
-            if (!memory.read(address, std::span<std::byte>(raw.data(), raw.size()))) {
-                return false;
-            }
-            const std::uint32_t word =
-                static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[0])) |
-                (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[1])) << 8) |
-                (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[2])) << 16) |
-                (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[3])) << 24);
-            pixel = 0xFF000000U | (word & 0x00FFFFFFU);
-            return true;
-        }
-        std::array<std::byte, 2> raw{};
-        if (!memory.read(address, std::span<std::byte>(raw.data(), raw.size()))) {
-            return false;
-        }
-        const std::uint32_t word16 = static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[0])) |
-                                     (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[1])) << 8);
-        const std::uint32_t r5 = (word16 >> 11) & 0x1FU;
-        const std::uint32_t g6 = (word16 >> 5) & 0x3FU;
-        const std::uint32_t b5 = word16 & 0x1FU;
-        const std::uint32_t r8 = (r5 << 3) | (r5 >> 2);
-        const std::uint32_t g8 = (g6 << 2) | (g6 >> 4);
-        const std::uint32_t b8 = (b5 << 3) | (b5 >> 2);
-        pixel = 0xFF000000U | (r8 << 16) | (g8 << 8) | b8;
-        return true;
-    };
-
-    if (!textureBilinear()) {
-        const float cu = std::clamp(u, 0.0F, 0.999999F);
-        const float cv = std::clamp(v, 0.0F, 0.999999F);
-        const std::uint32_t tx = std::min<std::uint32_t>(static_cast<std::uint32_t>(cu * static_cast<float>(texWidth)), texWidth - 1U);
-        const std::uint32_t ty = std::min<std::uint32_t>(static_cast<std::uint32_t>(cv * static_cast<float>(texHeight)), texHeight - 1U);
-        return fetchTexel(tx, ty, outArgb);
-    }
-
-    // Bilinear: 4 clamped taps with 8-bit fixed-point weights.
-    const float cu = std::clamp(u, 0.0F, 0.999999F);
-    const float cv = std::clamp(v, 0.0F, 0.999999F);
-    const float fx = cu * static_cast<float>(texWidth) - 0.5F;
-    const float fy = cv * static_cast<float>(texHeight) - 0.5F;
-    const int x0 = static_cast<int>(std::floor(fx));
-    const int y0 = static_cast<int>(std::floor(fy));
-    const float fracX = fx - static_cast<float>(x0);
-    const float fracY = fy - static_cast<float>(y0);
-    const std::uint32_t w00 = static_cast<std::uint32_t>((1.0F - fracX) * (1.0F - fracY) * 256.0F + 0.5F);
-    const std::uint32_t w10 = static_cast<std::uint32_t>(fracX * (1.0F - fracY) * 256.0F + 0.5F);
-    const std::uint32_t w01 = static_cast<std::uint32_t>((1.0F - fracX) * fracY * 256.0F + 0.5F);
-    const std::uint32_t w11 = static_cast<std::uint32_t>(fracX * fracY * 256.0F + 0.5F);
-    auto clampCoord = [](int value, int maxIndex) -> std::uint32_t {
-        if (value < 0) {
-            return 0U;
-        }
-        if (value > maxIndex) {
-            return static_cast<std::uint32_t>(maxIndex);
-        }
-        return static_cast<std::uint32_t>(value);
-    };
-    const std::uint32_t tx0 = clampCoord(x0, static_cast<int>(texWidth) - 1);
-    const std::uint32_t tx1 = clampCoord(x0 + 1, static_cast<int>(texWidth) - 1);
-    const std::uint32_t ty0 = clampCoord(y0, static_cast<int>(texHeight) - 1);
-    const std::uint32_t ty1 = clampCoord(y0 + 1, static_cast<int>(texHeight) - 1);
-    std::uint32_t t00 = 0U;
-    std::uint32_t t10 = 0U;
-    std::uint32_t t01 = 0U;
-    std::uint32_t t11 = 0U;
-    if (!fetchTexel(tx0, ty0, t00) || !fetchTexel(tx1, ty0, t10) ||
-        !fetchTexel(tx0, ty1, t01) || !fetchTexel(tx1, ty1, t11)) {
-        return false;
-    }
-    const std::uint32_t weightSum = w00 + w10 + w01 + w11;
-    if (weightSum == 0U) {
-        outArgb = t00;
-        return true;
-    }
-    auto blendChannel = [&](int shift) -> std::uint32_t {
-        const std::uint32_t c00 = (t00 >> shift) & 0xFFU;
-        const std::uint32_t c10 = (t10 >> shift) & 0xFFU;
-        const std::uint32_t c01 = (t01 >> shift) & 0xFFU;
-        const std::uint32_t c11 = (t11 >> shift) & 0xFFU;
-        const std::uint32_t sum = c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
-        return std::min<std::uint32_t>(255U, (sum + weightSum / 2U) / weightSum);
-    };
-    outArgb = 0xFF000000U | (blendChannel(16) << 16) | (blendChannel(8) << 8) | blendChannel(0);
-    return true;
 }
 
 // --- Phase 14: PGRAPH MMIO, array draws, vertex program ---------------------

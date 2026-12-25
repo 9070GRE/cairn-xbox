@@ -92,4 +92,30 @@ void GuestMemory::invalidateCodeCacheAll() noexcept {
     }
 }
 
+std::byte* GuestMemory::ramWritePointer(std::uint32_t address, std::size_t length) noexcept {
+    if (length == 0U || !contains(address, length)) {
+        return nullptr;
+    }
+    if (nv2a_ != nullptr && Nv2a2D::isMmioRange(address, length)) {
+        return nullptr;
+    }
+    return ram_.data() + address;
+}
+
+const std::byte* GuestMemory::ramReadPointer(std::uint32_t address, std::size_t length) const noexcept {
+    if (length == 0U || !contains(address, length)) {
+        return nullptr;
+    }
+    if (nv2a_ != nullptr && Nv2a2D::isMmioRange(address, length)) {
+        return nullptr;
+    }
+    return ram_.data() + address;
+}
+
+void GuestMemory::notifyRamWrite(std::uint32_t address, std::size_t length) noexcept {
+    if (blockCache_ != nullptr && length > 0U) {
+        blockCache_->invalidateRange(address, static_cast<std::uint32_t>(length));
+    }
+}
+
 }  // namespace cairn

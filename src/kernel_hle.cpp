@@ -838,11 +838,79 @@ bool KernelHle::formatPrintf(const std::string& format,
 }
 
 void KernelHle::addLog(const std::string& line) {
-    if (logs_.size() >= maxLogLines_) {
+    if (maxLogLines_ == 0U) {
         ++droppedLogs_;
         return;
     }
+    // Phase-15: ring semantics — once the cap is reached the OLDEST line is
+    // evicted so the session always keeps the newest diagnostics (long runs
+    // no longer lose their tail to early IRQ noise and the log never grows
+    // past maxLogLines_).
+    while (logs_.size() >= maxLogLines_) {
+        logs_.erase(logs_.begin());
+        ++logFirstSequence_;
+        ++droppedLogs_;
+    }
     logs_.push_back(line);
+}
+
+bool KernelHle::throttleRepeatLog(RepeatLogKind kind) {
+    const auto index = static_cast<std::size_t>(kind);
+    if (index >= static_cast<std::size_t>(RepeatLogKind::KindCount)) {
+        return true;
+    }
+    ++repeatLogTotals_[index];
+    if (repeatLogTotals_[index] <= kRepeatLogFirstVerbatim) {
+        return true;  // first few occurrences keep their detailed line
+    }
+    ++repeatLogPending_[index];
+    ++repeatLogPendingTotal_;
+    if (repeatLogPendingTotal_ >= kRepeatLogSummaryInterval) {
+        std::string summary = "[HLE] GPU IRQ/DPC summary: isr=" +
+                              std::to_string(repeatLogPending_[static_cast<std::size_t>(RepeatLogKind::GpuIsr)]) +
+                              " dpc=" +
+                              std::to_string(repeatLogPending_[static_cast<std::size_t>(RepeatLogKind::GpuDpc)]) +
+                              " queued=" +
+                              std::to_string(repeatLogPending_[static_cast<std::size_t>(RepeatLogKind::DpcQueued)]) +
+                              " pulse=" +
+                              std::to_string(repeatLogPending_[static_cast<std::size_t>(RepeatLogKind::EventPulse)]) +
+                              " waits=" +
+                              std::to_string(repeatLogPending_[static_cast<std::size_t>(RepeatLogKind::EventWaitIdle)]);
+        repeatLogPending_.fill(0U);
+        repeatLogPendingTotal_ = 0;
+        ++repeatSummaries_;
+        addLog(summary);
+    }
+    return false;
+}
+
+void KernelHle::flushRepeatLogSummary() {
+    if (repeatLogPendingTotal_ == 0U) {
+        return;
+    }
+    std::string summary = "[HLE] GPU IRQ/DPC summary: isr=" +
+                          std::to_string(repeatLogPending_[static_cast<std::size_t>(RepeatLogKind::GpuIsr)]) +
+                          " dpc=" + std::to_string(repeatLogPending_[static_cast<std::size_t>(RepeatLogKind::GpuDpc)]) +
+                          " queued=" +
+                          std::to_string(repeatLogPending_[static_cast<std::size_t>(RepeatLogKind::DpcQueued)]) +
+                          " pulse=" +
+                          std::to_string(repeatLogPending_[static_cast<std::size_t>(RepeatLogKind::EventPulse)]) +
+                          " waits=" +
+                          std::to_string(repeatLogPending_[static_cast<std::size_t>(RepeatLogKind::EventWaitIdle)]);
+    repeatLogPending_.fill(0U);
+    repeatLogPendingTotal_ = 0;
+    ++repeatSummaries_;
+    addLog(summary);
+}
+
+std::uint64_t KernelHle::suppressedRepeatLogs() const noexcept {
+    std::uint64_t total = 0;
+    for (const std::uint64_t count : repeatLogTotals_) {
+        if (count > kRepeatLogFirstVerbatim) {
+            total += count - kRepeatLogFirstVerbatim;
+        }
+    }
+    return total;
 }
 
 void KernelHle::addDbgPrintOutput(const std::string& output) {
@@ -3562,7 +3630,9 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 (void)writeU32(prevStatePtr, previous ? 1U : 0U);
             }
             wakeThreadsWaitingOn(handle);
-            addLog("[HLE] NtPulseEvent(" + hex32(handle) + ") -> " + (previous ? "1" : "0"));
+            if (throttleRepeatLog(RepeatLogKind::EventPulse)) {
+                addLog("[HLE] NtPulseEvent(" + hex32(handle) + ") -> " + (previous ? "1" : "0"));
+            }
             finishStdCall(esp, returnAddress, 8, kStatusSuccess);
             return result;
         }
@@ -3633,7 +3703,9 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                     // No runnable thread: the runtime advances device time and
                     // delivers the GPU interrupt that eventually pulses us.
                     result.idle = true;
-                    addLog("[HLE] NtWaitForSingleObject(" + hex32(handle) + ") -> blocked on event (idle)");
+                    if (throttleRepeatLog(RepeatLogKind::EventWaitIdle)) {
+                        addLog("[HLE] NtWaitForSingleObject(" + hex32(handle) + ") -> blocked on event (idle)");
+                    }
                     return result;
                 }
                 // Files and unknown stub handles are already signaled.
@@ -3850,7 +3922,9 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 return result;
             }
             dpcQueue_.push_back(QueuedDpc{dpc, arg1, arg2});
-            addLog("[HLE] KeInsertQueueDpc(" + hex32(dpc) + ") -> TRUE");
+            if (throttleRepeatLog(RepeatLogKind::DpcQueued)) {
+                addLog("[HLE] KeInsertQueueDpc(" + hex32(dpc) + ") -> TRUE");
+            }
             finishStdCall(esp, returnAddress, 12, 1);
             return result;
         }
@@ -4082,7 +4156,9 @@ bool KernelHle::deliverPendingInterrupt() noexcept {
     cpu_.esp = newEsp;
     cpu_.eip = state.isr;
     ++interruptsDelivered_;
-    addLog("[HLE] GPU IRQ -> ISR " + hex32(state.isr) + " (vector " + std::to_string(state.vector) + ")");
+    if (throttleRepeatLog(RepeatLogKind::GpuIsr)) {
+        addLog("[HLE] GPU IRQ -> ISR " + hex32(state.isr) + " (vector " + std::to_string(state.vector) + ")");
+    }
     return true;
 }
 
@@ -4109,7 +4185,9 @@ bool KernelHle::deliverNextDpc() noexcept {
     cpu_.esp = newEsp;
     cpu_.eip = it->second.routine;
     ++dpcsDelivered_;
-    addLog("[HLE] GPU IRQ -> DPC " + hex32(it->second.routine));
+    if (throttleRepeatLog(RepeatLogKind::GpuDpc)) {
+        addLog("[HLE] GPU IRQ -> DPC " + hex32(it->second.routine));
+    }
     return true;
 }
 

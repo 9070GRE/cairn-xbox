@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <span>
 #include <vector>
 
@@ -672,13 +673,23 @@ bool Nv2a2D::flushToFramebuffer(const GuestMemory& memory, Framebuffer& framebuf
         return false;
     }
     const std::size_t rowBytes = static_cast<std::size_t>(w) * sizeof(std::uint32_t);
-    for (std::uint32_t y = 0; y < h; ++y) {
-        const std::uint32_t rowAddress =
-            static_cast<std::uint32_t>(start + static_cast<std::uint64_t>(y) * rowBytes);
-        std::byte* row = reinterpret_cast<std::byte*>(scratch_.data()) +
-                         static_cast<std::size_t>(y) * rowBytes;
-        if (!memory.read(rowAddress, std::span<std::byte>(row, rowBytes))) {
-            return false;
+    // Phase-15: when the scan-out framebuffer is plain main RAM (the normal
+    // case) copy it with one memcpy instead of one bounds/alias/MMIO-checked
+    // GuestMemory::read() per row. Anything else (MMIO / alias / out of RAM)
+    // keeps the per-row checked path.
+    const std::byte* source = memory.ramReadPointer(static_cast<std::uint32_t>(start),
+                                                    static_cast<std::size_t>(bytes));
+    if (source != nullptr) {
+        std::memcpy(scratch_.data(), source, static_cast<std::size_t>(bytes));
+    } else {
+        for (std::uint32_t y = 0; y < h; ++y) {
+            const std::uint32_t rowAddress =
+                static_cast<std::uint32_t>(start + static_cast<std::uint64_t>(y) * rowBytes);
+            std::byte* row = reinterpret_cast<std::byte*>(scratch_.data()) +
+                             static_cast<std::size_t>(y) * rowBytes;
+            if (!memory.read(rowAddress, std::span<std::byte>(row, rowBytes))) {
+                return false;
+            }
         }
     }
     // XRGB8888 leaves the top byte clear; the display pipeline expects opaque

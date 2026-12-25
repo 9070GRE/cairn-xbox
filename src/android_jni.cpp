@@ -18,6 +18,7 @@
 #include "cairn/reader.hpp"
 #include "cairn/runtime.hpp"
 #include "cairn/savestate.hpp"
+#include "cairn/session_log.hpp"
 #include "cairn/video_settings.hpp"
 #include "cairn/vfs.hpp"
 
@@ -178,7 +179,9 @@ std::string sanitizeProfileKey(const std::string& displayName) {
 //   g_sessionMutex -> g_framebufferMutex -> g_runMetaMutex
 std::mutex g_sessionMutex;
 std::unique_ptr<cairn::RuntimeSession> g_session;
-std::string g_sessionLogText;
+// Phase 15: bounded to the newest cairn::SessionLogBuffer::kMaxLines (400)
+// lines — older lines are trimmed from the front as new ones arrive.
+cairn::SessionLogBuffer g_sessionLogText;
 
 // Guest-driven output framebuffer (kept separate from the diagnostic status
 // framebuffer). presentGuestBuffer() fills it from the XID/frame HLE hooks.

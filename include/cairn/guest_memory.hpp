@@ -33,6 +33,21 @@ public:
     [[nodiscard]] bool read(std::uint32_t address, std::span<std::byte> destination) const noexcept;
     [[nodiscard]] bool write(std::uint32_t address, std::span<const std::byte> source) noexcept;
 
+    // --- Phase-15 bulk-access fast paths ------------------------------------
+    // Direct host pointers into plain main RAM (addresses below size()); never
+    // valid for the NV2A MMIO aperture or (because those are above 64 MiB and
+    // therefore outside ram_) for the Shadow RAM / kernel-RAM alias windows.
+    // Returns nullptr when the whole [address, address + length) range is not
+    // plain main RAM. Used by the software rasteriser's per-pixel guest
+    // surface writes and the framebuffer scan-out copy, which used to call
+    // read()/write() (bounds + alias + MMIO checks, per-call block-cache
+    // invalidation) once per pixel.
+    [[nodiscard]] std::byte* ramWritePointer(std::uint32_t address, std::size_t length) noexcept;
+    [[nodiscard]] const std::byte* ramReadPointer(std::uint32_t address, std::size_t length) const noexcept;
+    // Tells the attached x86 block cache that [address, address + length) of
+    // main RAM was modified through a ramWritePointer() fast path.
+    void notifyRamWrite(std::uint32_t address, std::size_t length) noexcept;
+
     // NV2A MMIO hook (not owned; must outlive this GuestMemory or be detached).
     void attachNv2a(Nv2a2D* device) noexcept { nv2a_ = device; }
     [[nodiscard]] Nv2a2D* nv2a() const noexcept { return nv2a_; }

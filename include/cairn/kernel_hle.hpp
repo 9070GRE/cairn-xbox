@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -216,9 +217,48 @@ public:
 
     [[nodiscard]] DispatchResult dispatch(std::uint32_t ordinal);
 
+    // Phase-15: logs_ is a fixed-capacity ring that keeps the NEWEST lines
+    // (the oldest line is evicted once maxLogLines_ is reached).
     [[nodiscard]] const std::vector<std::string>& logs() const noexcept { return logs_; }
     [[nodiscard]] std::uint32_t droppedLogs() const noexcept { return droppedLogs_; }
+    // Sequence numbers assigned to every log line ever appended (never reused).
+    // firstLogSequence() + logs().size() == nextLogSequence().
+    [[nodiscard]] std::uint64_t firstLogSequence() const noexcept { return logFirstSequence_; }
+    [[nodiscard]] std::uint64_t nextLogSequence() const noexcept {
+        return logFirstSequence_ + static_cast<std::uint64_t>(logs_.size());
+    }
     [[nodiscard]] std::uint64_t kernelCalls() const noexcept { return kernelCalls_; }
+
+    // --- Phase-15 repeated-log throttling ----------------------------------
+    // High-frequency kernel events (GPU IRQ ISR/DPC entry, queued DPCs, event
+    // pulses, idle event waits) are logged verbatim only for the first
+    // kRepeatLogFirstVerbatim occurrences of each kind; every further
+    // occurrence is folded into a counter and one summary line
+    //   [HLE] GPU IRQ/DPC summary: isr=N dpc=N queued=N pulse=N waits=N
+    // is emitted per kRepeatLogSummaryInterval suppressed events. The line is
+    // also emitted early by flushRepeatLogSummary().
+    enum class RepeatLogKind : std::uint8_t {
+        GpuIsr = 0,
+        GpuDpc,
+        DpcQueued,
+        EventPulse,
+        EventWaitIdle,
+        KindCount
+    };
+    static constexpr std::uint32_t kRepeatLogFirstVerbatim = 3;
+    static constexpr std::uint32_t kRepeatLogSummaryInterval = 100;
+    // Returns true when the caller should append the detailed line verbatim;
+    // returns false when the event was counted instead (the summary line is
+    // appended from here once kRepeatLogSummaryInterval events accumulated).
+    bool throttleRepeatLog(RepeatLogKind kind);
+    // Appends any pending summary line now (e.g. session stop).
+    void flushRepeatLogSummary();
+    [[nodiscard]] std::uint64_t repeatLogCount(RepeatLogKind kind) const noexcept {
+        const auto index = static_cast<std::size_t>(kind);
+        return index < static_cast<std::size_t>(RepeatLogKind::KindCount) ? repeatLogTotals_[index] : 0U;
+    }
+    [[nodiscard]] std::uint64_t repeatSummaryLines() const noexcept { return repeatSummaries_; }
+    [[nodiscard]] std::uint64_t suppressedRepeatLogs() const noexcept;
     // Phase 13: called by the runtime when the current thread's EIP reaches
     // the host exit sentinel (the boot/entry thread returned from its entry
     // point). Terminates the current guest thread and switches to the next
@@ -345,6 +385,11 @@ private:
     std::vector<std::string> logs_;
     std::size_t maxLogLines_ = 256;
     std::uint32_t droppedLogs_ = 0;
+    std::uint64_t logFirstSequence_ = 0;  // phase 15: sequence number of logs_[0]
+    std::array<std::uint64_t, static_cast<std::size_t>(RepeatLogKind::KindCount)> repeatLogTotals_{};
+    std::array<std::uint64_t, static_cast<std::size_t>(RepeatLogKind::KindCount)> repeatLogPending_{};
+    std::uint64_t repeatLogPendingTotal_ = 0;
+    std::uint64_t repeatSummaries_ = 0;
     std::uint64_t kernelCalls_ = 0;
     std::uint64_t tickCount_ = 0;
     std::uint64_t systemTime_ = 0x01DC000000000000ULL;  // monotonic 100 ns counter (FILETIME-like base)

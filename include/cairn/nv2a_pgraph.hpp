@@ -1,9 +1,14 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cmath>
 #include <cstdint>
+#include <span>
 #include <vector>
+
+#include "cairn/guest_memory.hpp"
 
 namespace cairn {
 
@@ -90,6 +95,32 @@ inline constexpr std::uint32_t kNv097SetTransformProgramCxtWriteEn = 0x1E98U;
 inline constexpr std::uint32_t kNv097SetTransformProgramLoad = 0x1E9CU;
 inline constexpr std::uint32_t kNv097SetTransformProgramStart = 0x1EA0U;
 inline constexpr std::uint32_t kNv097SetTransformConstantLoad = 0x1EA4U;
+
+// Phase-15 NV097 register-combiner methods (numbers/bit layouts from
+// nxdk lib/pbkit/nv_regs.h and xemu hw/xbox/nv2a; see psh_regs.h there for the
+// NV_register_combiners source/mapping/output enumerations).
+inline constexpr std::uint32_t kNv097SetCombinerAlphaIcw = 0x0260U;          // 8 stages, stride 4
+inline constexpr std::uint32_t kNv097SetCombinerSpecularFogCw0 = 0x0288U;     // final combiner inputs A..D
+inline constexpr std::uint32_t kNv097SetCombinerSpecularFogCw1 = 0x028CU;     // final E,F,G + settings
+inline constexpr std::uint32_t kNv097SetCombinerFactor0 = 0x0A60U;           // 8 ARGB constants (C0)
+inline constexpr std::uint32_t kNv097SetCombinerFactor1 = 0x0A80U;           // 8 ARGB constants (C1)
+inline constexpr std::uint32_t kNv097SetCombinerAlphaOcw = 0x0AA0U;          // 8 stages, stride 4
+inline constexpr std::uint32_t kNv097SetCombinerColorIcw = 0x0AC0U;          // 8 stages, stride 4
+inline constexpr std::uint32_t kNv097SetCombinerColorOcw = 0x1E40U;          // 8 stages, stride 4
+inline constexpr std::uint32_t kNv097SetCombinerControl = 0x1E60U;
+inline constexpr std::uint32_t kNv097SetShaderStageProgram = 0x1E70U;
+inline constexpr std::uint32_t kNv097SetShaderOtherStageInput = 0x1E78U;
+inline constexpr std::uint32_t kNv097SetSpecularFogFactor = 0x1E20U;         // 2 ARGB constants (final C0/C1)
+inline constexpr std::uint32_t kNv2aCombinerStageCount = 8U;
+// SET_COMBINER_CONTROL fields (nxdk nv_regs.h).
+inline constexpr std::uint32_t kNv097CombinerControlIterationMask = 0x000000FFU;
+inline constexpr std::uint32_t kNv097CombinerControlMuxSelect = 0x00000F00U;  // bit0 LSB, bit1 MSB
+inline constexpr std::uint32_t kNv097CombinerControlFactor0 = 0x0000F000U;    // 1 = each stage
+inline constexpr std::uint32_t kNv097CombinerControlFactor1 = 0xFFFF0000U;    // 1 = each stage
+// Final-combiner settings in SET_COMBINER_SPECULAR_FOG_CW1 low byte.
+inline constexpr std::uint32_t kNv097FinalCombinerClampSum = 0x80U;
+inline constexpr std::uint32_t kNv097FinalCombinerComplementV1 = 0x40U;
+inline constexpr std::uint32_t kNv097FinalCombinerComplementR0 = 0x20U;
 
 // PGRAPH interrupt enable mask (bits defined in nv2a.hpp).
 inline constexpr std::uint32_t kNv2aPgraphIntrMask = 0x011137D1U;
@@ -232,6 +263,60 @@ enum class PgraphZetaFormat : std::uint32_t {
     Z32Float = 3,  // Z24S8 selected together with SET_CONTROL0.Z_FORMAT (bit 12)
 };
 
+// Phase-15 free-function depth helpers (inline in the header so both the
+// legacy rasteriser TU and the register-combiner TU can use them without a
+// per-pixel call). Nv2aPgraph::quantizeDepth()/depthCompare() delegate here.
+inline float nv2aQuantizeDepthFor(PgraphZetaFormat format, float z) noexcept {
+    if (!(z == z)) {  // NaN
+        return 0.0F;
+    }
+    if (z < 0.0F) {
+        z = 0.0F;
+    } else if (z > 1.0F) {
+        z = 1.0F;
+    }
+    switch (format) {
+        case PgraphZetaFormat::Z16: {
+            const double quantized = std::floor(static_cast<double>(z) * 65535.0 + 0.5) / 65535.0;
+            const float result = static_cast<float>(quantized);
+            return result > 1.0F ? 1.0F : result;
+        }
+        case PgraphZetaFormat::Z24S8: {
+            const double quantized = std::floor(static_cast<double>(z) * 16777215.0 + 0.5) / 16777215.0;
+            const float result = static_cast<float>(quantized);
+            return result > 1.0F ? 1.0F : result;
+        }
+        case PgraphZetaFormat::Z32Float:
+            return z;
+        case PgraphZetaFormat::None:
+        default:
+            return z;  // internal float depth when no zeta format is configured
+    }
+}
+
+inline bool nv2aDepthCompareFor(PgraphDepthFunc func, float incoming, float existing) noexcept {
+    switch (func) {
+        case PgraphDepthFunc::Never:
+            return false;
+        case PgraphDepthFunc::Less:
+            return incoming < existing;
+        case PgraphDepthFunc::Equal:
+            return incoming == existing;
+        case PgraphDepthFunc::Lequal:
+            return incoming <= existing;
+        case PgraphDepthFunc::Greater:
+            return incoming > existing;
+        case PgraphDepthFunc::Notequal:
+            return incoming != existing;
+        case PgraphDepthFunc::Gequal:
+            return incoming >= existing;
+        case PgraphDepthFunc::Always:
+            return true;
+        default:
+            return false;
+    }
+}
+
 struct PgraphStats {
     std::uint64_t pushBuffersSubmitted = 0;
     std::uint64_t pushBuffersRejected = 0;
@@ -259,6 +344,7 @@ struct PgraphStats {
 // updates the NV097 state subset, and rasterises triangles/quads/points/lines
 // into a host-side 640x480 colour + depth surface. Rendering happens only when
 // RuntimeSession::syncFramebuffer() runs at render rate, never per guest step.
+
 class Nv2aPgraph final {
 public:
     explicit Nv2aPgraph(std::size_t guestRamSize = 64U * 1024U * 1024U) noexcept;
@@ -349,6 +435,52 @@ public:
                       const GuestMemory* memory = nullptr);
     void drawLine(const PgraphVertex& a, const PgraphVertex& b, const GuestMemory* memory = nullptr);
     void drawPoint(const PgraphVertex& vertex, const GuestMemory* memory = nullptr);
+
+    // --- Phase-15 register combiner state (public for tests) -------------
+    [[nodiscard]] std::uint32_t combinerColorIcw(std::uint32_t stage) const noexcept {
+        return stage < kNv2aCombinerStageCount ? combinerColorIcw_[stage] : 0U;
+    }
+    [[nodiscard]] std::uint32_t combinerAlphaIcw(std::uint32_t stage) const noexcept {
+        return stage < kNv2aCombinerStageCount ? combinerAlphaIcw_[stage] : 0U;
+    }
+    [[nodiscard]] std::uint32_t combinerColorOcw(std::uint32_t stage) const noexcept {
+        return stage < kNv2aCombinerStageCount ? combinerColorOcw_[stage] : 0U;
+    }
+    [[nodiscard]] std::uint32_t combinerAlphaOcw(std::uint32_t stage) const noexcept {
+        return stage < kNv2aCombinerStageCount ? combinerAlphaOcw_[stage] : 0U;
+    }
+    [[nodiscard]] std::uint32_t combinerFactor0(std::uint32_t stage) const noexcept {
+        return stage < kNv2aCombinerStageCount ? combinerFactor0_[stage] : 0U;
+    }
+    [[nodiscard]] std::uint32_t combinerFactor1(std::uint32_t stage) const noexcept {
+        return stage < kNv2aCombinerStageCount ? combinerFactor1_[stage] : 0U;
+    }
+    [[nodiscard]] std::uint32_t combinerControl() const noexcept { return combinerControl_; }
+    [[nodiscard]] std::uint32_t finalCombinerColor() const noexcept { return finalCombinerColor_; }
+    [[nodiscard]] std::uint32_t finalCombinerAlpha() const noexcept { return finalCombinerAlpha_; }
+    [[nodiscard]] std::uint32_t specularFogFactor(std::uint32_t index) const noexcept {
+        return index < 2U ? specFogFactor_[index] : 0U;
+    }
+    [[nodiscard]] std::uint32_t shaderStageProgram() const noexcept { return shaderStageProgram_; }
+    [[nodiscard]] std::uint32_t shaderOtherStageInput() const noexcept { return shaderOtherStageInput_; }
+    // True once the guest programmed the final combiner words or any general
+    // combiner stage. When false the rasteriser keeps the phase-7/14 diffuse
+    // (x) texture path untouched.
+    [[nodiscard]] bool registerCombinerEnabled() const noexcept;
+    // Evaluates the programmed register-combiner chain (general stages +
+    // final combiner) for one pixel. `diffuse` is the primary vertex colour
+    // (v0, RGBA floats), `texel` the sampled texture-0 colour (t0 when
+    // hasTexel). Returns false when no combiner state is programmed. Output
+    // floats are not clamped (hardware clamps at the framebuffer write).
+    bool runRegisterCombiner(const float diffuse[4], bool hasTexel, const float texel[4],
+                             float outRgba[4]) const noexcept;
+    // Fast-path classification: true when the programmed combiner chain is the
+    // classic pbkit default "final combiner passes V0 straight through"
+    // (A = B = C = ZERO, D = V0.rgb, G = V0.a with identity mapping, and no
+    // general stage writes V0). The rasteriser then skips the generic
+    // per-pixel combiner evaluation because the result is exactly the diffuse
+    // vertex colour. Real nxdk pbkit samples program exactly this state.
+    [[nodiscard]] bool registerCombinerIsDiffusePassthrough() const noexcept;
 
     // Presents the current 3D surface into a host Framebuffer through
     // Framebuffer::presentGuestBuffer() (guestActive becomes true, so the
@@ -452,6 +584,13 @@ private:
     [[nodiscard]] float depthClearValue() const noexcept;
     [[nodiscard]] bool depthCompare(float incoming, float existing) const noexcept;
     void writeShadedPixel(int x, int y, std::uint32_t argb, float z) noexcept;
+    // Phase-15: drawTriangle() (defined in nv2a_combiner.cpp) dispatches to
+    // the register-combiner rasteriser when the guest programmed combiners,
+    // otherwise to the legacy diffuse rasteriser in nv2a_pgraph.cpp.
+    void drawTriangleLegacy(const PgraphVertex& a, const PgraphVertex& b,
+                            const PgraphVertex& c, const GuestMemory* memory);
+    void rasterizeCombinedTriangle(const PgraphVertex& a, const PgraphVertex& b,
+                                   const PgraphVertex& c, const GuestMemory* memory);
 
     void beginEnd(std::uint32_t op);
     void finishInlineVertex(const GuestMemory* memory);
@@ -459,14 +598,28 @@ private:
     [[nodiscard]] PgraphVertex currentInlineVertex() const noexcept;
     void drawArrays(std::uint32_t parameter, const GuestMemory& memory);
     [[nodiscard]] bool guestSurfaceEnabled() const noexcept;
+    // Phase-15: resolves the guest colour surface once per clear/draw call to
+    // a direct host RAM pointer so the inner pixel loop no longer calls
+    // guestSurfaceEnabled() + GuestMemory::write() (checks + block-cache
+    // invalidation) for every pixel. pixels == nullptr when no guest surface
+    // is active.
+    struct GuestSurfaceTarget {
+        std::uint8_t* pixels = nullptr;
+        std::uint32_t base = 0;
+        std::uint32_t pitch = 0;
+    };
+    [[nodiscard]] GuestSurfaceTarget resolveGuestSurface() const noexcept;
     void writeGuestPixel(int x, int y, std::uint32_t argb) noexcept;
     void clearGuestColor(std::uint32_t xmin, std::uint32_t xmax, std::uint32_t ymin,
                          std::uint32_t ymax, std::uint32_t argb) noexcept;
 
+    // Phase-15: always_inline keeps the legacy rasteriser's inner loop free of
+    // a per-pixel sampleTexture() call (the out-of-line call + spill reloads
+    // cost about half of the triangle step time in the x86-64 host benchmark).
     [[nodiscard]] bool sampleTexture(const GuestMemory& memory,
-                                     float u,
-                                     float v,
-                                     std::uint32_t& outArgb) const;
+                                                               float u,
+                                                               float v,
+                                                               std::uint32_t& outArgb) const;
 
     std::size_t ramSize_;
     std::vector<std::uint32_t> color_;
@@ -493,6 +646,20 @@ private:
     bool depthTestEnable_ = false;
     PgraphDepthFunc depthFunc_ = PgraphDepthFunc::Lequal;
     bool depthMask_ = true;
+
+    // Phase-15 register combiner registers (NV097 SET_COMBINER_*).
+    std::array<std::uint32_t, kNv2aCombinerStageCount> combinerColorIcw_{};
+    std::array<std::uint32_t, kNv2aCombinerStageCount> combinerAlphaIcw_{};
+    std::array<std::uint32_t, kNv2aCombinerStageCount> combinerColorOcw_{};
+    std::array<std::uint32_t, kNv2aCombinerStageCount> combinerAlphaOcw_{};
+    std::array<std::uint32_t, kNv2aCombinerStageCount> combinerFactor0_{};
+    std::array<std::uint32_t, kNv2aCombinerStageCount> combinerFactor1_{};
+    std::uint32_t combinerControl_ = 0;
+    std::uint32_t finalCombinerColor_ = 0;  // SET_COMBINER_SPECULAR_FOG_CW0
+    std::uint32_t finalCombinerAlpha_ = 0;  // SET_COMBINER_SPECULAR_FOG_CW1
+    std::array<std::uint32_t, 2> specFogFactor_{};
+    std::uint32_t shaderStageProgram_ = 0;
+    std::uint32_t shaderOtherStageInput_ = 0;
 
     // Texture slot 0.
     std::uint32_t textureOffset_ = 0;
@@ -565,5 +732,147 @@ private:
 
     PgraphStats stats_;
 };
+
+inline bool Nv2aPgraph::sampleTexture(const GuestMemory& memory,
+                                      float u,
+                               float v,
+                               std::uint32_t& outArgb) const {
+    if (!textureEnabled_) {
+        return false;
+    }
+    const std::uint32_t colorFormat = (textureFormat_ & kNv097TextureFormatColorMask) >> 8;
+    std::uint32_t bytesPerPixel = 0U;
+    bool swizzled = false;
+    switch (colorFormat) {
+        case kNv097TextureColorLuImageA8R8G8B8:
+            bytesPerPixel = 4U;
+            break;
+        case kNv097TextureColorLuImageR5G6B5:
+            bytesPerPixel = 2U;
+            break;
+        case kNv097TextureColorSzA8R8G8B8:
+            bytesPerPixel = 4U;
+            swizzled = true;
+            break;
+        case kNv097TextureColorSzR5G6B5:
+            bytesPerPixel = 2U;
+            swizzled = true;
+            break;
+        default:
+            return false;  // unsupported texture format (DXT, paletted, YUV...): fall back to vertex colour
+    }
+    const std::uint32_t texWidth = textureWidth_;
+    const std::uint32_t texHeight = textureHeight_;
+    if (texWidth == 0U || texHeight == 0U || texWidth > kNv2aPgraphMaxTextureSize ||
+        texHeight > kNv2aPgraphMaxTextureSize) {
+        return false;
+    }
+    if (swizzled && (((texWidth & (texWidth - 1U)) != 0U) || ((texHeight & (texHeight - 1U)) != 0U))) {
+        return false;  // Z-order swizzled textures require power-of-two dimensions
+    }
+    const std::uint64_t textureBytes =
+        static_cast<std::uint64_t>(texWidth) * static_cast<std::uint64_t>(texHeight) * bytesPerPixel;
+    const std::uint64_t base = static_cast<std::uint64_t>(textureOffset_);
+    if (textureBytes > static_cast<std::uint64_t>(ramSize_) ||
+        base + textureBytes < base || base + textureBytes > static_cast<std::uint64_t>(ramSize_) ||
+        base + textureBytes > static_cast<std::uint64_t>(memory.size())) {
+        return false;
+    }
+
+    auto fetchTexel = [&](std::uint32_t x, std::uint32_t y, std::uint32_t& pixel) -> bool {
+        const std::uint32_t cx = std::min(x, texWidth - 1U);
+        const std::uint32_t cy = std::min(y, texHeight - 1U);
+        const std::uint32_t index =
+            swizzled ? mortonIndex2D(cx, cy, texWidth, texHeight) : (cy * texWidth + cx);
+        const std::uint32_t address =
+            static_cast<std::uint32_t>(base + static_cast<std::uint64_t>(index) * bytesPerPixel);
+        if (bytesPerPixel == 4U) {
+            std::array<std::byte, 4> raw{};
+            if (!memory.read(address, std::span<std::byte>(raw.data(), raw.size()))) {
+                return false;
+            }
+            const std::uint32_t word =
+                static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[0])) |
+                (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[1])) << 8) |
+                (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[2])) << 16) |
+                (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[3])) << 24);
+            pixel = 0xFF000000U | (word & 0x00FFFFFFU);
+            return true;
+        }
+        std::array<std::byte, 2> raw{};
+        if (!memory.read(address, std::span<std::byte>(raw.data(), raw.size()))) {
+            return false;
+        }
+        const std::uint32_t word16 = static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[0])) |
+                                     (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw[1])) << 8);
+        const std::uint32_t r5 = (word16 >> 11) & 0x1FU;
+        const std::uint32_t g6 = (word16 >> 5) & 0x3FU;
+        const std::uint32_t b5 = word16 & 0x1FU;
+        const std::uint32_t r8 = (r5 << 3) | (r5 >> 2);
+        const std::uint32_t g8 = (g6 << 2) | (g6 >> 4);
+        const std::uint32_t b8 = (b5 << 3) | (b5 >> 2);
+        pixel = 0xFF000000U | (r8 << 16) | (g8 << 8) | b8;
+        return true;
+    };
+
+    if (!textureBilinear()) {
+        const float cu = std::clamp(u, 0.0F, 0.999999F);
+        const float cv = std::clamp(v, 0.0F, 0.999999F);
+        const std::uint32_t tx = std::min<std::uint32_t>(static_cast<std::uint32_t>(cu * static_cast<float>(texWidth)), texWidth - 1U);
+        const std::uint32_t ty = std::min<std::uint32_t>(static_cast<std::uint32_t>(cv * static_cast<float>(texHeight)), texHeight - 1U);
+        return fetchTexel(tx, ty, outArgb);
+    }
+
+    // Bilinear: 4 clamped taps with 8-bit fixed-point weights.
+    const float cu = std::clamp(u, 0.0F, 0.999999F);
+    const float cv = std::clamp(v, 0.0F, 0.999999F);
+    const float fx = cu * static_cast<float>(texWidth) - 0.5F;
+    const float fy = cv * static_cast<float>(texHeight) - 0.5F;
+    const int x0 = static_cast<int>(std::floor(fx));
+    const int y0 = static_cast<int>(std::floor(fy));
+    const float fracX = fx - static_cast<float>(x0);
+    const float fracY = fy - static_cast<float>(y0);
+    const std::uint32_t w00 = static_cast<std::uint32_t>((1.0F - fracX) * (1.0F - fracY) * 256.0F + 0.5F);
+    const std::uint32_t w10 = static_cast<std::uint32_t>(fracX * (1.0F - fracY) * 256.0F + 0.5F);
+    const std::uint32_t w01 = static_cast<std::uint32_t>((1.0F - fracX) * fracY * 256.0F + 0.5F);
+    const std::uint32_t w11 = static_cast<std::uint32_t>(fracX * fracY * 256.0F + 0.5F);
+    auto clampCoord = [](int value, int maxIndex) -> std::uint32_t {
+        if (value < 0) {
+            return 0U;
+        }
+        if (value > maxIndex) {
+            return static_cast<std::uint32_t>(maxIndex);
+        }
+        return static_cast<std::uint32_t>(value);
+    };
+    const std::uint32_t tx0 = clampCoord(x0, static_cast<int>(texWidth) - 1);
+    const std::uint32_t tx1 = clampCoord(x0 + 1, static_cast<int>(texWidth) - 1);
+    const std::uint32_t ty0 = clampCoord(y0, static_cast<int>(texHeight) - 1);
+    const std::uint32_t ty1 = clampCoord(y0 + 1, static_cast<int>(texHeight) - 1);
+    std::uint32_t t00 = 0U;
+    std::uint32_t t10 = 0U;
+    std::uint32_t t01 = 0U;
+    std::uint32_t t11 = 0U;
+    if (!fetchTexel(tx0, ty0, t00) || !fetchTexel(tx1, ty0, t10) ||
+        !fetchTexel(tx0, ty1, t01) || !fetchTexel(tx1, ty1, t11)) {
+        return false;
+    }
+    const std::uint32_t weightSum = w00 + w10 + w01 + w11;
+    if (weightSum == 0U) {
+        outArgb = t00;
+        return true;
+    }
+    auto blendChannel = [&](int shift) -> std::uint32_t {
+        const std::uint32_t c00 = (t00 >> shift) & 0xFFU;
+        const std::uint32_t c10 = (t10 >> shift) & 0xFFU;
+        const std::uint32_t c01 = (t01 >> shift) & 0xFFU;
+        const std::uint32_t c11 = (t11 >> shift) & 0xFFU;
+        const std::uint32_t sum = c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11;
+        return std::min<std::uint32_t>(255U, (sum + weightSum / 2U) / weightSum);
+    };
+    outArgb = 0xFF000000U | (blendChannel(16) << 16) | (blendChannel(8) << 8) | blendChannel(0);
+    return true;
+}
+
 
 }  // namespace cairn

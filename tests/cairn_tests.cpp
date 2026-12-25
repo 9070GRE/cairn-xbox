@@ -31,6 +31,7 @@
 #include "cairn/reader.hpp"
 #include "cairn/runtime.hpp"
 #include "cairn/savestate.hpp"
+#include "cairn/session_log.hpp"
 #include "cairn/vfs.hpp"
 #include "cairn/xbe.hpp"
 #include "cairn/xiso.hpp"
@@ -10803,6 +10804,572 @@ void testPhase14KernelGpuOrdinals() {
     CHECK(hle.activeAllocations() == 0U);
 }
 
+
+// ---------------------------------------------------------------------------
+// Phase 15: repeated-log throttling, log ring buffer and session log cap.
+// ---------------------------------------------------------------------------
+void testPhase15LogThrottleAndRing() {
+    constexpr std::uint32_t kFrameBase = 0x03FFFF00U;
+
+    // Ring semantics: the newest lines are kept, the oldest are evicted.
+    {
+        GuestMemory memory;
+        CpuState cpu;
+        KernelHle hle(memory, cpu, 0x20000U, kTrampolineBase, 4);
+        for (std::uint32_t i = 0; i < 6U; ++i) {
+            cpu.esp = kFrameBase;
+            putGuest32(memory, cpu.esp, 0x1000U);              // return address
+            putGuest32(memory, cpu.esp + 4U, 0x2000U + i);     // Object
+            putGuest32(memory, cpu.esp + 8U, 0U);
+            putGuest32(memory, cpu.esp + 12U, 0U);
+            putGuest32(memory, cpu.esp + 16U, 0U);
+            putGuest32(memory, cpu.esp + 20U, 0U);
+            const KernelHle::DispatchResult r = hle.dispatch(kOrdinalKeWaitForSingleObject);
+            CHECK(r.exit == ExitReason::None);
+        }
+        CHECK(hle.logs().size() == 4U);
+        CHECK(hle.droppedLogs() == 2U);
+        CHECK(hle.firstLogSequence() == 2U);
+        CHECK(hle.nextLogSequence() == 6U);
+        CHECK(hle.firstLogSequence() + hle.logs().size() == hle.nextLogSequence());
+        CHECK(hle.logs()[0].find("0x00002002") != std::string::npos);
+        CHECK(hle.logs()[3].find("0x00002005") != std::string::npos);
+        CHECK(hle.logs()[0].find("0x00002001") == std::string::npos);
+    }
+
+    // DPC queue flood: first 3 verbatim, then one summary per 100 folded events.
+    {
+        GuestMemory memory;
+        CpuState cpu;
+        KernelHle hle(memory, cpu, 0x20000U, kTrampolineBase, 64);
+        for (int i = 0; i < 250; ++i) {
+            cpu.esp = kFrameBase;
+            putGuest32(memory, cpu.esp, 0x1000U);
+            putGuest32(memory, cpu.esp + 4U, 0x3000U);  // dpc
+            putGuest32(memory, cpu.esp + 8U, 0U);
+            putGuest32(memory, cpu.esp + 12U, 0U);
+            const KernelHle::DispatchResult r = hle.dispatch(kOrdinalKeInsertQueueDpc);
+            CHECK(r.exit == ExitReason::None);
+        }
+        CHECK(hle.repeatLogCount(KernelHle::RepeatLogKind::DpcQueued) == 250U);
+        CHECK(hle.suppressedRepeatLogs() == 247U);
+        CHECK(hle.repeatSummaryLines() == 2U);
+        auto occurrences = [&hle](const std::string& needle) {
+            std::size_t n = 0;
+            for (const std::string& line : hle.logs()) {
+                if (line.find(needle) != std::string::npos) {
+                    ++n;
+                }
+            }
+            return n;
+        };
+        CHECK(occurrences("[HLE] KeInsertQueueDpc(0x00003000) -> TRUE") == 3U);
+        const std::string summary100 =
+            "[HLE] GPU IRQ/DPC summary: isr=0 dpc=0 queued=100 pulse=0 waits=0";
+        CHECK(occurrences(summary100) == 2U);
+        // Flush emits the remaining 47-event summary exactly once.
+        hle.flushRepeatLogSummary();
+        CHECK(hle.repeatSummaryLines() == 3U);
+        CHECK(occurrences("[HLE] GPU IRQ/DPC summary: isr=0 dpc=0 queued=47 pulse=0 waits=0") == 1U);
+        const std::size_t linesAfterFlush = hle.logs().size();
+        hle.flushRepeatLogSummary();
+        CHECK(hle.logs().size() == linesAfterFlush);
+    }
+
+    // Mixed categories share one 100-event summary window.
+    {
+        GuestMemory memory;
+        CpuState cpu;
+        KernelHle hle(memory, cpu, 0x20000U, kTrampolineBase, 256);
+        using K = KernelHle::RepeatLogKind;
+        for (int i = 0; i < 3; ++i) {
+            CHECK(hle.throttleRepeatLog(K::GpuIsr));
+        }
+        for (int i = 0; i < 50; ++i) {
+            CHECK(!hle.throttleRepeatLog(K::GpuIsr));  // pending isr = 50
+        }
+        for (int i = 0; i < 30; ++i) {
+            const bool verbatim = hle.throttleRepeatLog(K::GpuDpc);
+            CHECK(verbatim == (i < 3));  // 3 verbatim + 27 pending
+        }
+        for (int i = 0; i < 4; ++i) {
+            const bool verbatim = hle.throttleRepeatLog(K::EventPulse);
+            CHECK(verbatim == (i < 3));  // 3 verbatim + 1 pending
+        }
+        for (int i = 0; i < 22; ++i) {
+            const bool verbatim = hle.throttleRepeatLog(K::EventWaitIdle);
+            CHECK(verbatim == (i < 3));  // 3 verbatim + 19 pending
+        }
+        for (int i = 0; i < 3; ++i) {
+            CHECK(hle.throttleRepeatLog(K::DpcQueued));
+        }
+        CHECK(hle.repeatSummaryLines() == 0U);
+        // pending = 50 + 27 + 1 + 19 = 97; three more ISRs cross 100.
+        CHECK(!hle.throttleRepeatLog(K::GpuIsr));  // 98
+        CHECK(!hle.throttleRepeatLog(K::GpuIsr));  // 99
+        CHECK(!hle.throttleRepeatLog(K::GpuIsr));  // 100 -> summary
+        CHECK(hle.repeatSummaryLines() == 1U);
+        CHECK(hle.logs().back() ==
+              "[HLE] GPU IRQ/DPC summary: isr=53 dpc=27 queued=0 pulse=1 waits=19");
+        CHECK(!hle.throttleRepeatLog(K::GpuIsr));  // pending isr = 1
+        hle.flushRepeatLogSummary();
+        CHECK(hle.repeatSummaryLines() == 2U);
+        CHECK(hle.logs().size() == 2U);  // direct throttle calls only emit summaries
+        CHECK(hle.logs().back() ==
+              "[HLE] GPU IRQ/DPC summary: isr=1 dpc=0 queued=0 pulse=0 waits=0");
+        CHECK(hle.repeatLogCount(K::GpuIsr) == 57U);  // 3 + 50 + 3 + 1
+        CHECK(hle.suppressedRepeatLogs() == (57U - 3U) + (30U - 3U) + (4U - 3U) + (22U - 3U));
+    }
+
+    // NtPulseEvent through the real dispatch path: first 3 verbatim, then folded.
+    {
+        GuestMemory memory;
+        CpuState cpu;
+        KernelHle hle(memory, cpu, 0x20000U, kTrampolineBase, 128);
+        cpu.esp = kFrameBase;
+        putGuest32(memory, cpu.esp, 0x1000U);
+        putGuest32(memory, cpu.esp + 4U, 0x00050010U);  // PHANDLE
+        putGuest32(memory, cpu.esp + 8U, 0U);
+        putGuest32(memory, cpu.esp + 12U, 0U);
+        putGuest32(memory, cpu.esp + 16U, 0U);
+        const KernelHle::DispatchResult cr = hle.dispatch(kOrdinalNtCreateEvent);
+        CHECK(cr.exit == ExitReason::None);
+        const std::uint32_t eventHandle = guestRead32(memory, 0x00050010U);
+        CHECK(eventHandle != 0U);
+        for (int i = 0; i < 5; ++i) {
+            cpu.esp = kFrameBase;
+            putGuest32(memory, cpu.esp, 0x1000U);
+            putGuest32(memory, cpu.esp + 4U, eventHandle);
+            putGuest32(memory, cpu.esp + 8U, 0U);
+            const KernelHle::DispatchResult pr = hle.dispatch(kOrdinalNtPulseEvent);
+            CHECK(pr.exit == ExitReason::None);
+        }
+        CHECK(hle.repeatLogCount(KernelHle::RepeatLogKind::EventPulse) == 5U);
+        std::size_t pulseLines = 0;
+        std::size_t pulseVerbatim = 0;
+        for (const std::string& line : hle.logs()) {
+            if (line.find("NtPulseEvent(") != std::string::npos) {
+                ++pulseLines;
+                if (line.find(" -> ") != std::string::npos) {
+                    ++pulseVerbatim;
+                }
+            }
+        }
+        CHECK(pulseLines == 3U);
+        CHECK(pulseVerbatim == 3U);
+    }
+}
+
+void testPhase15SessionLogBuffer() {
+    SessionLogBuffer log;
+    CHECK(log.empty());
+    CHECK(log.lineCount() == 0U);
+    CHECK(!log.headerPresent());
+    for (int i = 0; i < 450; ++i) {
+        log.append("L" + std::to_string(i) + "\n");
+    }
+    CHECK(log.lineCount() == SessionLogBuffer::kMaxLines);
+    CHECK(log.headerPresent());
+    CHECK(log.trimmedLines() == 51U);
+    const std::string text = log.text();
+    CHECK(text.rfind("[SESSION] showing latest 399 log lines (51 older lines trimmed)\n", 0) == 0);
+    CHECK(text.find("\nL50\n") == std::string::npos);
+    CHECK(text.find("\nL51\n") != std::string::npos);
+    CHECK(text.find("\nL449\n") != std::string::npos);
+    std::size_t newlines = 0;
+    for (const char c : text) {
+        if (c == '\n') {
+            ++newlines;
+        }
+    }
+    CHECK(newlines == SessionLogBuffer::kMaxLines);
+    // One more line trims one more old line and updates the header.
+    log.append("L450\n");
+    CHECK(log.lineCount() == SessionLogBuffer::kMaxLines);
+    CHECK(log.trimmedLines() == 52U);
+    CHECK(log.text().find("(52 older lines trimmed)") != std::string::npos);
+    CHECK(log.text().find("\nL51\n") == std::string::npos);
+    CHECK(log.text().find("\nL52\n") != std::string::npos);
+    CHECK(log.text().find("\nL450\n") != std::string::npos);
+    // Assignment / += / clear.
+    SessionLogBuffer small;
+    small += std::string("A\n");
+    small += "B\n";
+    small += 'C';
+    CHECK(small.lineCount() == 2U);
+    CHECK(small.text() == "A\nB\nC");
+    small = std::string("X\nY\n");
+    CHECK(small.text() == "X\nY\n");
+    CHECK(small.lineCount() == 2U);
+    CHECK(small.trimmedLines() == 0U);
+    const std::string asString = small;
+    CHECK(asString == "X\nY\n");
+    small.clear();
+    CHECK(small.empty());
+    CHECK(small.lineCount() == 0U);
+    CHECK(!small.headerPresent());
+}
+
+// ---------------------------------------------------------------------------
+// Phase 15: NV097 register combiner state + evaluation basics.
+// ---------------------------------------------------------------------------
+void testPhase15RegisterCombiners() {
+    GuestMemory memory(kGuestRamSize);
+    Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+
+    // --- Input / output word helpers (NV_register_combiners bit layout) -----
+    auto inp = [](std::uint32_t reg, bool alphaChan, std::uint32_t mapping = 0U) {
+        return reg | (alphaChan ? 0x10U : 0x00U) | mapping;
+    };
+    auto icw = [](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
+        return (a << 24) | (b << 16) | (c << 8) | d;
+    };
+    auto ocw = [](std::uint32_t cdDst, std::uint32_t abDst, std::uint32_t sumDst, std::uint32_t flags) {
+        return cdDst | (abDst << 4) | (sumDst << 8) | (flags << 12);
+    };
+    constexpr std::uint32_t kZero = 0x00U;
+    constexpr std::uint32_t kC0 = 0x01U;
+    constexpr std::uint32_t kC1 = 0x02U;
+    constexpr std::uint32_t kFog = 0x03U;
+    constexpr std::uint32_t kV0 = 0x04U;
+    constexpr std::uint32_t kT0 = 0x08U;
+    constexpr std::uint32_t kR0 = 0x0CU;
+    constexpr std::uint32_t kV1R0Sum = 0x0EU;
+    constexpr std::uint32_t kEfProd = 0x0FU;
+    constexpr std::uint32_t kMapIdentity = 0x00U;
+    constexpr std::uint32_t kMapInvert = 0x20U;
+    constexpr std::uint32_t kMapHalfBiasNegate = 0xA0U;
+    constexpr std::uint32_t kOpBias = 0x08U;        // OCW OP: x - 0.5
+    constexpr std::uint32_t kOpShiftLeft1 = 0x10U;  // OCW OP: x * 2
+    constexpr std::uint32_t kAbDot = 0x02U;         // AB dot product (RGB)
+    constexpr std::uint32_t kBlueToAlphaAb = 0x80U; // AB blue -> destination alpha
+    auto near = [](float a, float b) { return std::fabs(a - b) < 1e-4F; };
+    auto floatToByteRef = [](float v) {
+        if (!(v == v)) v = 0.0F;
+        if (v < 0.0F) v = 0.0F;
+        if (v > 1.0F) v = 1.0F;
+        return static_cast<std::uint32_t>(v * 255.0F + 0.5F);
+    };
+    auto eval = [&pgraph](const float diffuse[4], bool hasTexel, const float texel[4], float out[4]) {
+        out[0] = out[1] = out[2] = out[3] = -99.0F;
+        const bool ok = pgraph.runRegisterCombiner(diffuse, hasTexel, texel, out);
+        CHECK(ok);
+    };
+
+    // --- 1) NV097 method decoding + getters --------------------------------
+    CHECK(!pgraph.registerCombinerEnabled());
+    {
+        float out[4];
+        const float d[4] = {1.0F, 1.0F, 1.0F, 1.0F};
+        CHECK(!pgraph.runRegisterCombiner(d, false, nullptr, out));
+    }
+    pgraph.processMethod(kNv097SetCombinerControl, 0x00001101U, memory);
+    pgraph.processMethod(kNv097SetCombinerColorIcw, 0x04010000U, memory);
+    pgraph.processMethod(kNv097SetCombinerColorIcw + 3U * 4U, 0x04010000U, memory);
+    pgraph.processMethod(kNv097SetCombinerAlphaIcw + 2U * 4U, 0x14110000U, memory);
+    pgraph.processMethod(kNv097SetCombinerColorOcw + 1U * 4U, 0x000000C0U, memory);
+    pgraph.processMethod(kNv097SetCombinerAlphaOcw + 7U * 4U, 0x000000C0U, memory);
+    pgraph.processMethod(kNv097SetCombinerFactor0, 0xFF4080FFU, memory);
+    pgraph.processMethod(kNv097SetCombinerFactor1 + 4U * 4U, 0xFF102030U, memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw0, 0x00000004U, memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw1, 0x00001400U, memory);
+    pgraph.processMethod(kNv097SetShaderStageProgram, 0x00000001U, memory);
+    pgraph.processMethod(kNv097SetShaderOtherStageInput, 0x00210000U, memory);
+    pgraph.processMethod(kNv097SetSpecularFogFactor, 0xFF00FF00U, memory);
+    pgraph.processMethod(kNv097SetSpecularFogFactor + 4U, 0x80FF0000U, memory);
+    CHECK(pgraph.registerCombinerEnabled());
+    CHECK(pgraph.combinerControl() == 0x00001101U);
+    CHECK(pgraph.combinerColorIcw(0) == 0x04010000U);
+    CHECK(pgraph.combinerColorIcw(1) == 0U);
+    CHECK(pgraph.combinerColorIcw(3) == 0x04010000U);
+    CHECK(pgraph.combinerColorIcw(8) == 0U);
+    CHECK(pgraph.combinerAlphaIcw(2) == 0x14110000U);
+    CHECK(pgraph.combinerColorOcw(1) == 0x000000C0U);
+    CHECK(pgraph.combinerAlphaOcw(7) == 0x000000C0U);
+    CHECK(pgraph.combinerFactor0(0) == 0xFF4080FFU);
+    CHECK(pgraph.combinerFactor0(1) == 0U);
+    CHECK(pgraph.combinerFactor1(4) == 0xFF102030U);
+    CHECK(pgraph.finalCombinerColor() == 0x00000004U);
+    CHECK(pgraph.finalCombinerAlpha() == 0x00001400U);
+    CHECK(pgraph.shaderStageProgram() == 0x00000001U);
+    CHECK(pgraph.shaderOtherStageInput() == 0x00210000U);
+    CHECK(pgraph.specularFogFactor(0) == 0xFF00FF00U);
+    CHECK(pgraph.specularFogFactor(1) == 0x80FF0000U);
+    // This is exactly the combiner state the real nxdk pbkit triangle sample
+    // programs at render time: one zeroed discard stage + final combiner
+    // passing V0 straight through.
+    CHECK(pgraph.registerCombinerIsDiffusePassthrough());
+    pgraph.reset();
+    CHECK(!pgraph.registerCombinerEnabled());
+    CHECK(pgraph.combinerControl() == 0U);
+    CHECK(pgraph.finalCombinerColor() == 0U);
+    CHECK(pgraph.combinerColorIcw(0) == 0U);
+    CHECK(!pgraph.registerCombinerIsDiffusePassthrough());
+
+    // --- 2) Final combiner only: A=ONE, B=C0, C=D=0; G=C1.a ---------------
+    pgraph.reset();
+    pgraph.processMethod(kNv097SetSpecularFogFactor, 0xFF336699U, memory);       // final C0
+    pgraph.processMethod(kNv097SetSpecularFogFactor + 4U, 0x11223344U, memory);  // final C1
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw0,
+                         icw(inp(kZero, false, kMapInvert), inp(kC0, false), inp(kZero, false),
+                             inp(kZero, false)),
+                         memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw1, icw(0, 0, inp(kC1, true), 0), memory);
+    {
+        const float diff[4] = {0.25F, 0.5F, 0.75F, 0.5F};
+        float out[4];
+        eval(diff, false, nullptr, out);
+        CHECK(near(out[0], 0x33 / 255.0F));
+        CHECK(near(out[1], 0x66 / 255.0F));
+        CHECK(near(out[2], 0x99 / 255.0F));
+        CHECK(near(out[3], 0x11 / 255.0F));
+        CHECK(!pgraph.registerCombinerIsDiffusePassthrough());
+    }
+
+    // --- 3) General stage: sum = V0*C0 + 1*C0, alpha = V0.a*C0.a ----------
+    pgraph.reset();
+    pgraph.processMethod(kNv097SetCombinerControl, 1U, memory);  // 1 stage, shared factors
+    pgraph.processMethod(kNv097SetCombinerFactor0, 0x80402010U, memory);
+    pgraph.processMethod(kNv097SetCombinerColorIcw,
+                         icw(inp(kV0, false, kMapIdentity), inp(kC0, false, kMapIdentity),
+                             inp(kZero, false, kMapInvert), inp(kC0, false, kMapIdentity)),
+                         memory);
+    pgraph.processMethod(kNv097SetCombinerColorOcw, ocw(0, 0, kR0, 0), memory);
+    pgraph.processMethod(kNv097SetCombinerAlphaIcw,
+                         icw(inp(kV0, true), inp(kC0, true), inp(kZero, true), inp(kZero, true)),
+                         memory);
+    pgraph.processMethod(kNv097SetCombinerAlphaOcw, ocw(0, 0, kR0, 0), memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw0, icw(0, 0, 0, inp(kR0, false)), memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw1, icw(0, 0, inp(kR0, true), 0), memory);
+    {
+        const float diff[4] = {0.5F, 0.25F, 1.0F, 0.5F};
+        float out[4];
+        eval(diff, false, nullptr, out);
+        const float c0r = 0x40 / 255.0F;
+        const float c0g = 0x20 / 255.0F;
+        const float c0b = 0x10 / 255.0F;
+        const float c0a = 0x80 / 255.0F;
+        CHECK(near(out[0], 0.5F * c0r + c0r));
+        CHECK(near(out[1], 0.25F * c0g + c0g));
+        CHECK(near(out[2], 1.0F * c0b + c0b));
+        CHECK(near(out[3], 0.5F * c0a));
+    }
+
+    // --- 4) Output mapping BIAS (x - 0.5) + clamp to [-1, 1] --------------
+    pgraph.reset();
+    pgraph.processMethod(kNv097SetCombinerControl, 1U, memory);
+    pgraph.processMethod(kNv097SetCombinerColorIcw,
+                         icw(inp(kZero, false, kMapInvert), inp(kZero, false, kMapInvert),
+                             inp(kZero, false), inp(kZero, false)),
+                         memory);  // ab = 1*1 = 1, cd = 0
+    pgraph.processMethod(kNv097SetCombinerColorOcw, ocw(0, 0, kR0, kOpBias), memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw0, icw(0, 0, 0, inp(kR0, false)), memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw1,
+                         icw(0, 0, inp(kZero, false, kMapInvert), 0), memory);
+    {
+        const float diff[4] = {0.0F, 0.0F, 0.0F, 1.0F};
+        float out[4];
+        eval(diff, false, nullptr, out);
+        CHECK(near(out[0], 0.5F));
+        CHECK(near(out[1], 0.5F));
+        CHECK(near(out[2], 0.5F));
+        CHECK(near(out[3], 1.0F));
+    }
+    // Same stage with SHIFTLEFT_1 (1 * 2 -> +1, then clamp to 1.0).
+    pgraph.processMethod(kNv097SetCombinerColorOcw, ocw(0, 0, kR0, kOpShiftLeft1), memory);
+    {
+        const float diff[4] = {0.0F, 0.0F, 0.0F, 1.0F};
+        float out[4];
+        eval(diff, false, nullptr, out);
+        CHECK(near(out[0], 1.0F));
+        CHECK(near(out[1], 1.0F));
+        CHECK(near(out[2], 1.0F));
+    }
+
+    // --- 5) AB dot product (replicated to RGB) + BLUE_TO_ALPHA --------------
+    pgraph.reset();
+    pgraph.processMethod(kNv097SetCombinerControl, 1U, memory);
+    pgraph.processMethod(kNv097SetCombinerFactor0, 0xFF808080U, memory);
+    pgraph.processMethod(kNv097SetCombinerColorIcw,
+                         icw(inp(kV0, false), inp(kC0, false), inp(kZero, false), inp(kZero, false)),
+                         memory);
+    pgraph.processMethod(kNv097SetCombinerColorOcw,
+                         ocw(0, kR0, 0, kAbDot | kBlueToAlphaAb), memory);  // AB_DST = R0
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw0, icw(0, 0, 0, inp(kR0, false)), memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw1, icw(0, 0, inp(kR0, true), 0), memory);
+    {
+        const float diff[4] = {0.5F, 0.5F, 0.5F, 1.0F};
+        float out[4];
+        eval(diff, false, nullptr, out);
+        const float dot = 3.0F * 0.5F * (0x80 / 255.0F);
+        CHECK(near(out[0], dot));
+        CHECK(near(out[1], dot));
+        CHECK(near(out[2], dot));
+        CHECK(near(out[3], dot));  // AB_BLUE_TO_ALPHA writes R0.a = ab.b
+    }
+
+    // --- 6) Texture 0 input (t0) and PS_TEXTUREMODES_NONE default ----------
+    pgraph.reset();
+    pgraph.processMethod(kNv097SetCombinerControl, 1U, memory);
+    pgraph.processMethod(kNv097SetShaderStageProgram, 1U, memory);  // stage0 = PROJECT2D
+    pgraph.processMethod(kNv097SetCombinerColorIcw,
+                         icw(inp(kV0, false), inp(kT0, false), inp(kZero, false), inp(kZero, false)),
+                         memory);
+    pgraph.processMethod(kNv097SetCombinerColorOcw, ocw(0, 0, kR0, 0), memory);
+    pgraph.processMethod(kNv097SetCombinerAlphaIcw,
+                         icw(inp(kT0, true), inp(kZero, true, kMapInvert), inp(kZero, true),
+                             inp(kZero, true)),
+                         memory);
+    pgraph.processMethod(kNv097SetCombinerAlphaOcw, ocw(0, 0, kR0, 0), memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw0, icw(0, 0, 0, inp(kR0, false)), memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw1, icw(0, 0, inp(kR0, true), 0), memory);
+    {
+        const float diff[4] = {1.0F, 1.0F, 1.0F, 1.0F};
+        const float texel[4] = {0.5F, 0.25F, 0.75F, 1.0F};
+        float out[4];
+        eval(diff, true, texel, out);
+        CHECK(near(out[0], 0.5F));
+        CHECK(near(out[1], 0.25F));
+        CHECK(near(out[2], 0.75F));
+        CHECK(near(out[3], 1.0F));
+        // shaderStageProgram == NONE: t0 is (0,0,0,1) even when a texture is bound.
+        pgraph.processMethod(kNv097SetShaderStageProgram, 0U, memory);
+        eval(diff, true, texel, out);
+        CHECK(near(out[0], 0.0F));
+        CHECK(near(out[1], 0.0F));
+        CHECK(near(out[2], 0.0F));
+        CHECK(near(out[3], 1.0F));
+        // No sampler result -> t0 stays (0,0,0,1) as well.
+        pgraph.processMethod(kNv097SetShaderStageProgram, 1U, memory);
+        eval(diff, false, texel, out);
+        CHECK(near(out[0], 0.0F));
+        CHECK(near(out[3], 1.0F));
+    }
+
+    // --- 7) V1R0_SUM complement + clamp-sum flag ---------------------------
+    pgraph.reset();
+    pgraph.processMethod(kNv097SetCombinerControl, 1U, memory);
+    // R0 = 0.5 * 0.5 = 0.25 via HALFBIAS_NEGATE mappings on ZERO (0.5).
+    pgraph.processMethod(kNv097SetCombinerColorIcw,
+                         icw(inp(kZero, false, kMapHalfBiasNegate),
+                             inp(kZero, false, kMapHalfBiasNegate), inp(kZero, false),
+                             inp(kZero, false)),
+                         memory);
+    pgraph.processMethod(kNv097SetCombinerColorOcw, ocw(0, 0, kR0, 0), memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw0, icw(0, 0, 0, inp(kV1R0Sum, false)), memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw1,
+                         icw(0, 0, inp(kZero, false, kMapInvert), 0xC0U), memory);  // clamp + complement V1
+    {
+        const float diff[4] = {0.0F, 0.0F, 0.0F, 1.0F};
+        float out[4];
+        eval(diff, false, nullptr, out);
+        // (1 - V1=0) + R0 = 1 + 0.25 -> clamped to 1.0
+        CHECK(near(out[0], 1.0F));
+        CHECK(near(out[1], 1.0F));
+        CHECK(near(out[2], 1.0F));
+        CHECK(near(out[3], 1.0F));
+    }
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw1, icw(0, 0, inp(kZero, false, kMapInvert), 0x40U),
+                         memory);  // complement V1 without clamp
+    {
+        const float diff[4] = {0.0F, 0.0F, 0.0F, 1.0F};
+        float out[4];
+        eval(diff, false, nullptr, out);
+        CHECK(near(out[0], 1.25F));
+        CHECK(near(out[3], 1.0F));
+    }
+
+    // --- 8) EF_PROD final input --------------------------------------------
+    pgraph.reset();
+    pgraph.processMethod(kNv097SetSpecularFogFactor, 0xFF804020U, memory);       // final C0
+    pgraph.processMethod(kNv097SetSpecularFogFactor + 4U, 0xFF102030U, memory);  // final C1
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw0, icw(0, 0, 0, inp(kEfProd, false)), memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw1,
+                         icw(inp(kV0, false), inp(kC0, false), inp(kZero, false, kMapInvert), 0),
+                         memory);
+    {
+        const float diff[4] = {0.5F, 0.25F, 1.0F, 1.0F};
+        float out[4];
+        eval(diff, false, nullptr, out);
+        CHECK(near(out[0], 0.5F * (0x80 / 255.0F)));
+        CHECK(near(out[1], 0.25F * (0x40 / 255.0F)));
+        CHECK(near(out[2], 1.0F * (0x20 / 255.0F)));
+        CHECK(near(out[3], 1.0F));
+    }
+
+    // --- 9) No final combiner word: R0 accumulator convention ---------------
+    pgraph.reset();
+    pgraph.processMethod(kNv097SetCombinerControl, 1U, memory);
+    pgraph.processMethod(kNv097SetCombinerFactor0, 0xFF808080U, memory);
+    pgraph.processMethod(kNv097SetCombinerColorIcw,
+                         icw(inp(kV0, false), inp(kC0, false), inp(kZero, false), inp(kZero, false)),
+                         memory);
+    pgraph.processMethod(kNv097SetCombinerColorOcw, ocw(0, 0, kR0, 0), memory);
+    CHECK(pgraph.registerCombinerEnabled());
+    CHECK(!pgraph.registerCombinerIsDiffusePassthrough());
+    {
+        const float diff[4] = {0.5F, 0.5F, 0.5F, 1.0F};
+        float out[4];
+        eval(diff, false, nullptr, out);
+        CHECK(near(out[0], 0.5F * (0x80 / 255.0F)));
+        CHECK(near(out[1], 0.5F * (0x80 / 255.0F)));
+    }
+
+    // --- 10) Rasteriser integration: combiner path draws the shaded pixel ---
+    pgraph.reset();
+    pgraph.processMethod(kNv097SetCombinerControl, 1U, memory);
+    pgraph.processMethod(kNv097SetCombinerFactor0, 0xFF80C0FFU, memory);
+    pgraph.processMethod(kNv097SetCombinerColorIcw,
+                         icw(inp(kV0, false), inp(kC0, false), inp(kZero, false), inp(kZero, false)),
+                         memory);
+    pgraph.processMethod(kNv097SetCombinerColorOcw, ocw(0, 0, kR0, 0), memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw0, icw(0, 0, 0, inp(kR0, false)), memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw1,
+                         icw(0, 0, inp(kZero, false, kMapInvert), 0), memory);
+    CHECK(pgraph.registerCombinerEnabled());
+    {
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        a.x = 10.0F; a.y = 10.0F; a.z = 0.5F; a.r = 0.5F; a.g = 0.5F; a.b = 0.5F; a.a = 1.0F;
+        b.x = 110.0F; b.y = 10.0F; b.z = 0.5F; b.r = 0.5F; b.g = 0.5F; b.b = 0.5F; b.a = 1.0F;
+        c.x = 10.0F; c.y = 110.0F; c.z = 0.5F; c.r = 0.5F; c.g = 0.5F; c.b = 0.5F; c.a = 1.0F;
+        pgraph.drawTriangle(a, b, c, nullptr);
+        CHECK(pgraph.stats().shadedPixels > 1000U);
+        const std::uint32_t pixel = pgraph.colorPixel(20U, 20U);
+        const std::uint32_t expR = floatToByteRef(0.5F * (0x80 / 255.0F));
+        const std::uint32_t expG = floatToByteRef(0.5F * (0xC0 / 255.0F));
+        const std::uint32_t expB = floatToByteRef(0.5F * (0xFF / 255.0F));
+        CHECK(pixel == (0xFF000000U | (expR << 16) | (expG << 8) | expB));
+    }
+    // The same triangle through the diffuse-passthrough state (pbkit default)
+    // renders the plain diffuse colour without the generic combiner loop.
+    pgraph.reset();
+    pgraph.processMethod(kNv097SetCombinerControl, 1U, memory);
+    pgraph.processMethod(kNv097SetCombinerColorIcw, 0x10101010U, memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw0, 0x00000004U, memory);
+    pgraph.processMethod(kNv097SetCombinerSpecularFogCw1, 0x00001400U, memory);
+    CHECK(pgraph.registerCombinerEnabled());
+    CHECK(pgraph.registerCombinerIsDiffusePassthrough());
+    {
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        a.x = 10.0F; a.y = 10.0F; a.z = 0.5F; a.r = 0.5F; a.g = 0.25F; a.b = 0.75F; a.a = 1.0F;
+        b.x = 110.0F; b.y = 10.0F; b.z = 0.5F; b.r = 0.5F; b.g = 0.25F; b.b = 0.75F; b.a = 1.0F;
+        c.x = 10.0F; c.y = 110.0F; c.z = 0.5F; c.r = 0.5F; c.g = 0.25F; c.b = 0.75F; c.a = 1.0F;
+        const std::uint64_t before = pgraph.stats().shadedPixels;
+        pgraph.drawTriangle(a, b, c, nullptr);
+        CHECK(pgraph.stats().shadedPixels > before);
+        const std::uint32_t pixel = pgraph.colorPixel(20U, 20U);
+        CHECK(pixel == (0xFF000000U | (floatToByteRef(0.5F) << 16) |
+                        (floatToByteRef(0.25F) << 8) | floatToByteRef(0.75F)));
+    }
+    // A general stage writing V0 disables the passthrough classification.
+    pgraph.processMethod(kNv097SetCombinerColorOcw, ocw(0, kV0, 0, 0), memory);  // stage0 AB_DST = V0
+    CHECK(!pgraph.registerCombinerIsDiffusePassthrough());
+}
+
 int main() {
     testReaderBasics();
     testXbeRetail();
@@ -10870,6 +11437,9 @@ int main() {
     testPhase14PfifoPusherAndFireInterrupt();
     testPhase14SseConversions();
     testPhase14KernelGpuOrdinals();
+    testPhase15LogThrottleAndRing();
+    testPhase15SessionLogBuffer();
+    testPhase15RegisterCombiners();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

@@ -18,7 +18,10 @@ namespace cairn {
 namespace {
 
 constexpr std::size_t kMaxLogLines = 256;
-constexpr std::size_t kSessionMaxLogLines = 2048;
+// Phase 15: the live session log is a ring that keeps the newest 400 lines
+// (older lines are evicted) so a long run can neither grow the log without
+// bound nor bury the tail under repeated GPU IRQ/DPC noise.
+constexpr std::size_t kSessionMaxLogLines = 400;
 // Phase-14 virtual vblank period in guest instruction steps (one simulated
 // 60 Hz frame every 500k interpreted instructions).
 constexpr std::uint64_t kVblankStepPeriod = 500000ULL;
@@ -412,6 +415,7 @@ struct RuntimeSession::Impl {
             (reason == ExitReason::Halted || reason == ExitReason::ReturnedFromEntry);
         result.error = error;
         if (hle) {
+            hle->flushRepeatLogSummary();  // phase 15: emit the tail summary
             result.logs = hle->logs();
             result.logsDropped = hle->droppedLogs();
         }
@@ -840,10 +844,20 @@ std::vector<std::string> RuntimeSession::drainNewLogs() {
     if (!impl_->hle) {
         return out;
     }
+    // Phase 15: the HLE log is a ring that evicts the oldest line once full.
+    // Lines are tracked by their monotonic sequence number, so draining stays
+    // exact across evictions (lines evicted before being drained are skipped).
     const std::vector<std::string>& all = impl_->hle->logs();
-    if (impl_->drainedLogs < all.size()) {
-        out.assign(all.begin() + static_cast<std::ptrdiff_t>(impl_->drainedLogs), all.end());
-        impl_->drainedLogs = all.size();
+    const std::uint64_t firstSequence = impl_->hle->firstLogSequence();
+    const std::uint64_t nextSequence = impl_->hle->nextLogSequence();
+    if (impl_->drainedLogs < firstSequence) {
+        impl_->drainedLogs = firstSequence;  // older lines were evicted unseen
+    }
+    if (impl_->drainedLogs < nextSequence) {
+        const std::size_t offset =
+            static_cast<std::size_t>(impl_->drainedLogs - firstSequence);
+        out.assign(all.begin() + static_cast<std::ptrdiff_t>(offset), all.end());
+        impl_->drainedLogs = nextSequence;
     }
     return out;
 }
