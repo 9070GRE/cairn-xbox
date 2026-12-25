@@ -1,8 +1,11 @@
 #include "cairn/runtime.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <exception>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -13,6 +16,7 @@ namespace cairn {
 namespace {
 
 constexpr std::size_t kMaxLogLines = 256;
+constexpr std::size_t kSessionMaxLogLines = 2048;
 
 std::string hex32(std::uint32_t value) {
     char buffer[16] = {};
@@ -293,6 +297,272 @@ std::string toText(const RunResult& result) {
         if (result.logsDropped > 0) {
             line("... " + std::to_string(result.logsDropped) + " log lines dropped");
         }
+    }
+    return out;
+}
+
+// --- Phase-4 live RuntimeSession -----------------------------------------
+
+struct RuntimeSession::Impl {
+    std::unique_ptr<GuestMemory> memory;
+    LoadedImage image;
+    CpuState cpu;
+    std::unique_ptr<KernelHle> hle;
+    std::unique_ptr<X86Interpreter> interpreter;
+    RunProgress progress;
+    RunResult result;
+    std::atomic<bool> running{false};
+    std::atomic<bool> stopRequested{false};
+    std::mutex stepMutex;
+    std::uint64_t steps = 0;
+    std::size_t drainedLogs = 0;
+    InputState* input = nullptr;
+    Framebuffer* framebuffer = nullptr;
+    bool loaded = false;
+
+    void finalize(ExitReason reason, const std::string& error) {
+        running.store(false);
+        result.steps = steps;
+        result.eip = cpu.eip;
+        result.eax = cpu.eax;
+        result.finalEsp = cpu.esp;
+        result.kernelCalls =
+            hle ? static_cast<std::uint32_t>(hle->kernelCalls()) : 0U;
+        result.exitReason = exitReasonToString(reason);
+        result.halted =
+            (reason == ExitReason::Halted || reason == ExitReason::ReturnedFromEntry);
+        result.error = error;
+        if (hle) {
+            result.logs = hle->logs();
+            result.logsDropped = hle->droppedLogs();
+        }
+        progress.steps.store(result.steps);
+        progress.eip.store(result.eip);
+        progress.eax.store(result.eax);
+        progress.running.store(false);
+    }
+};
+
+RuntimeSession::RuntimeSession() : impl_(std::make_unique<Impl>()) {}
+
+RuntimeSession::~RuntimeSession() {
+    if (impl_) {
+        impl_->stopRequested.store(true);
+        impl_->running.store(false);
+    }
+}
+
+bool RuntimeSession::start(const ByteReader& reader,
+                           const std::string& displayName,
+                           std::string* error) {
+    std::lock_guard<std::mutex> lock(impl_->stepMutex);
+    impl_->running.store(false);
+    impl_->stopRequested.store(false);
+    impl_->progress.running.store(false);
+    impl_->progress.steps.store(0);
+    impl_->progress.eip.store(0);
+    impl_->progress.eax.store(0);
+    impl_->steps = 0;
+    impl_->drainedLogs = 0;
+    impl_->loaded = false;
+    impl_->hle.reset();
+    impl_->interpreter.reset();
+    impl_->image = LoadedImage{};
+    impl_->cpu = CpuState{};
+    impl_->result = RunResult{};
+    impl_->result.displayName = displayName;
+    impl_->result.format = "ERR";
+
+    try {
+        impl_->memory = std::make_unique<GuestMemory>(kGuestRamSize);
+        std::string loadError;
+        if (!loadXbeImage(reader, displayName, *impl_->memory, impl_->image, loadError)) {
+            impl_->result.ok = false;
+            impl_->result.loaded = false;
+            impl_->result.halted = false;
+            impl_->result.format = impl_->image.format.empty() ? "ERR" : impl_->image.format;
+            impl_->result.exitReason = exitReasonToString(ExitReason::LoadError);
+            impl_->result.error = loadError;
+            if (error != nullptr) {
+                *error = loadError;
+            }
+            return false;
+        }
+        const LoadedImage& image = impl_->image;
+        impl_->result.ok = true;
+        impl_->result.loaded = true;
+        impl_->result.format = image.format.empty() ? "XBE" : image.format;
+        impl_->result.title = image.info.titleName;
+        impl_->result.titleId =
+            image.info.hasTitleId ? formatTitleId(image.info.titleId) : std::string();
+        impl_->result.entryPoint = image.entryPoint;
+        impl_->result.initialEsp = image.initialEsp;
+        impl_->result.finalEsp = image.initialEsp;
+        impl_->result.sectionsLoaded = static_cast<std::uint32_t>(image.info.sections.size());
+        impl_->result.kernelImports = static_cast<std::uint32_t>(image.kernelImports.size());
+        impl_->result.heapBase = image.heapBase;
+        impl_->result.heapLimit = image.heapLimit;
+        impl_->result.exitReason = exitReasonToString(ExitReason::None);
+
+        impl_->cpu.eip = image.entryPoint;
+        impl_->cpu.esp = image.initialEsp;
+        impl_->cpu.eflags = 0x00000202U;
+
+        impl_->hle = std::make_unique<KernelHle>(*impl_->memory, impl_->cpu, image.heapBase,
+                                                 image.heapLimit, kSessionMaxLogLines);
+        impl_->hle->attachInput(impl_->input);
+        impl_->hle->attachFramebuffer(impl_->framebuffer);
+        CpuLimits limits;
+        limits.stackLow = image.stackBottom;
+        limits.stackHigh = image.stackTop;
+        limits.hasStackBounds = true;
+        impl_->interpreter = std::make_unique<X86Interpreter>(*impl_->memory, impl_->cpu, limits);
+
+        impl_->loaded = true;
+        impl_->running.store(true);
+        impl_->result.eip = impl_->cpu.eip;
+        impl_->result.eax = impl_->cpu.eax;
+        impl_->progress.steps.store(0);
+        impl_->progress.eip.store(impl_->cpu.eip);
+        impl_->progress.eax.store(impl_->cpu.eax);
+        impl_->progress.running.store(true);
+        return true;
+    } catch (const std::exception& ex) {
+        const std::string message = std::string("runtime error: ") + ex.what();
+        impl_->result.ok = false;
+        impl_->result.loaded = false;
+        impl_->result.halted = false;
+        impl_->result.exitReason = exitReasonToString(ExitReason::LoadError);
+        impl_->result.error = message;
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    } catch (...) {
+        const std::string message = "runtime error: unknown exception";
+        impl_->result.ok = false;
+        impl_->result.loaded = false;
+        impl_->result.halted = false;
+        impl_->result.exitReason = exitReasonToString(ExitReason::LoadError);
+        impl_->result.error = message;
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    }
+}
+
+bool RuntimeSession::startImage(const ByteReader& reader,
+                                const std::string& displayName,
+                                std::string* error) {
+    return start(reader, displayName, error);
+}
+
+void RuntimeSession::attachInput(InputState* input) {
+    impl_->input = input;
+    if (impl_->hle) {
+        impl_->hle->attachInput(input);
+    }
+}
+
+void RuntimeSession::attachFramebuffer(Framebuffer* framebuffer) {
+    impl_->framebuffer = framebuffer;
+    if (impl_->hle) {
+        impl_->hle->attachFramebuffer(framebuffer);
+    }
+}
+
+bool RuntimeSession::step(std::uint32_t maxSteps) {
+    std::lock_guard<std::mutex> lock(impl_->stepMutex);
+    if (!impl_->running.load() || !impl_->loaded) {
+        return false;
+    }
+    if (maxSteps == 0) {
+        maxSteps = 1;
+    }
+    ExitReason reason = ExitReason::None;
+    std::string error;
+    std::uint32_t executed = 0;
+    while (executed < maxSteps) {
+        if (impl_->stopRequested.load()) {
+            reason = ExitReason::Stopped;
+            error.clear();
+            break;
+        }
+        if (impl_->cpu.eip == kHostExitAddress) {
+            reason = ExitReason::ReturnedFromEntry;
+            break;
+        }
+        std::uint32_t ordinal = 0;
+        if (KernelHle::isTrampolineAddress(impl_->cpu.eip, ordinal)) {
+            const KernelHle::DispatchResult dispatch = impl_->hle->dispatch(ordinal);
+            ++impl_->steps;
+            ++executed;
+            if (dispatch.exit != ExitReason::None) {
+                reason = dispatch.exit;
+                error = dispatch.error;
+                break;
+            }
+            continue;
+        }
+        std::string stepError;
+        const ExitReason stepResult = impl_->interpreter->step(stepError);
+        ++impl_->steps;
+        ++executed;
+        if (stepResult != ExitReason::None) {
+            reason = stepResult;
+            error = stepError;
+            break;
+        }
+    }
+    impl_->result.steps = impl_->steps;
+    impl_->result.eip = impl_->cpu.eip;
+    impl_->result.eax = impl_->cpu.eax;
+    impl_->progress.steps.store(impl_->steps);
+    impl_->progress.eip.store(impl_->cpu.eip);
+    impl_->progress.eax.store(impl_->cpu.eax);
+    if (reason != ExitReason::None) {
+        impl_->finalize(reason, error);
+    } else {
+        impl_->result.kernelCalls = static_cast<std::uint32_t>(impl_->hle->kernelCalls());
+    }
+    return impl_->running.load();
+}
+
+void RuntimeSession::stop() {
+    impl_->stopRequested.store(true);
+    std::unique_lock<std::mutex> lock(impl_->stepMutex, std::try_to_lock);
+    if (lock.owns_lock() && impl_->running.load() && impl_->loaded) {
+        impl_->finalize(ExitReason::Stopped, std::string());
+    }
+}
+
+bool RuntimeSession::isRunning() const {
+    return impl_->running.load();
+}
+
+const RunProgress& RuntimeSession::progress() const {
+    return impl_->progress;
+}
+
+const RunResult& RuntimeSession::result() const {
+    return impl_->result;
+}
+
+const std::vector<std::string>& RuntimeSession::logs() const {
+    static const std::vector<std::string> kEmptyLogs;
+    return impl_->hle ? impl_->hle->logs() : kEmptyLogs;
+}
+
+std::vector<std::string> RuntimeSession::drainNewLogs() {
+    std::vector<std::string> out;
+    if (!impl_->hle) {
+        return out;
+    }
+    const std::vector<std::string>& all = impl_->hle->logs();
+    if (impl_->drainedLogs < all.size()) {
+        out.assign(all.begin() + static_cast<std::ptrdiff_t>(impl_->drainedLogs), all.end());
+        impl_->drainedLogs = all.size();
     }
     return out;
 }

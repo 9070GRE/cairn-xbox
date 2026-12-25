@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -2088,6 +2089,841 @@ void testRunProgress() {
     }
 }
 
+void testVideoSettings() {
+    VideoSettings defaults;
+    CHECK(defaults.scale == ResolutionScale::Native);
+    CHECK(defaults.renderer == RendererBackend::Gles3);
+    CHECK(defaults.frameSkip == FrameSkipMode::Off);
+    CHECK(!defaults.frameInterp);
+    CHECK(defaults.filter == FilterMode::Nearest);
+    CHECK(!defaults.widescreen);
+
+    // 4:3 internal sizes per preset (widescreen must not change them).
+    VideoSettings v;
+    v.scale = ResolutionScale::Half;
+    CHECK(v.internalSize() == (VideoSize{320, 240}));
+    CHECK(v.targetSize() == (VideoSize{320, 240}));
+    v.widescreen = true;
+    CHECK(v.internalSize() == (VideoSize{320, 240}));
+    CHECK(v.targetSize() == (VideoSize{426, 240}));
+    v.scale = ResolutionScale::Native;
+    CHECK(v.internalSize() == (VideoSize{640, 480}));
+    CHECK(v.targetSize() == (VideoSize{854, 480}));
+    v.scale = ResolutionScale::Hd;
+    CHECK(v.internalSize() == (VideoSize{960, 720}));
+    CHECK(v.targetSize() == (VideoSize{1280, 720}));
+    v.scale = ResolutionScale::FullHd;
+    CHECK(v.internalSize() == (VideoSize{1440, 1080}));
+    CHECK(v.targetSize() == (VideoSize{1920, 1080}));
+    v.widescreen = false;
+    CHECK(v.targetSize() == (VideoSize{1440, 1080}));
+    CHECK(v.internalSize() == v.targetSize());
+
+    // Memory caps: internal buffer stays 4:3 <= 1440x1080, output <= 1920x1080.
+    for (int s = 0; s <= 3; ++s) {
+        VideoSettings settings;
+        settings.scale = static_cast<ResolutionScale>(s);
+        for (int wide = 0; wide <= 1; ++wide) {
+            settings.widescreen = (wide != 0);
+            const VideoSize in = settings.internalSize();
+            const VideoSize out = settings.targetSize();
+            CHECK(in.valid());
+            CHECK(out.valid());
+            CHECK(in.width <= kMaxInternalWidth);
+            CHECK(in.height <= kMaxInternalHeight);
+            CHECK(out.width <= kMaxOutputWidth);
+            CHECK(out.height <= kMaxOutputHeight);
+            CHECK(in.height == out.height);
+            CHECK(settings.internalBytes() ==
+                  static_cast<std::uint64_t>(in.width) * in.height * 4ULL);
+            CHECK(settings.targetBytes() ==
+                  static_cast<std::uint64_t>(out.width) * out.height * 4ULL);
+            CHECK(settings.targetBytes() <= 1920ULL * 1080ULL * 4ULL);
+        }
+    }
+    {
+        VideoSettings fullHd;
+        fullHd.scale = ResolutionScale::FullHd;
+        CHECK(fullHd.internalBytes() == 6220800ULL);   // 1440 * 1080 * 4
+        fullHd.widescreen = true;
+        CHECK(fullHd.targetBytes() == 8294400ULL);     // 1920 * 1080 * 4
+    }
+
+    // Summary text carries the preset, renderer, skip, interp, filter, aspect.
+    {
+        const std::string base = defaults.summary();
+        CHECK(base.find("1x 480p") != std::string::npos);
+        CHECK(base.find("GLES3") != std::string::npos);
+        CHECK(base.find("SKIP OFF") != std::string::npos);
+        CHECK(base.find("INTERP OFF") != std::string::npos);
+        CHECK(base.find("NEAREST") != std::string::npos);
+        CHECK(base.find("4:3") != std::string::npos);
+        VideoSettings fancy;
+        fancy.scale = ResolutionScale::FullHd;
+        fancy.renderer = RendererBackend::Vulkan;
+        fancy.frameSkip = FrameSkipMode::Auto;
+        fancy.frameInterp = true;
+        fancy.filter = FilterMode::Sharpen;
+        fancy.widescreen = true;
+        const std::string text = fancy.summary();
+        CHECK(text.find("2.25x 1080p") != std::string::npos);
+        CHECK(text.find("VULKAN") != std::string::npos);
+        CHECK(text.find("SKIP AUTO") != std::string::npos);
+        CHECK(text.find("INTERP ON") != std::string::npos);
+        CHECK(text.find("SHARPEN") != std::string::npos);
+        CHECK(text.find("16:9") != std::string::npos);
+    }
+
+    // normalize() clamps out-of-range enum values back to defaults.
+    {
+        VideoSettings wild;
+        wild.scale = static_cast<ResolutionScale>(99);
+        wild.renderer = static_cast<RendererBackend>(-4);
+        wild.frameSkip = static_cast<FrameSkipMode>(77);
+        wild.filter = static_cast<FilterMode>(42);
+        wild.frameInterp = true;
+        wild.widescreen = true;
+        wild.normalize();
+        CHECK(wild.scale == ResolutionScale::Native);
+        CHECK(wild.renderer == RendererBackend::Gles3);
+        CHECK(wild.frameSkip == FrameSkipMode::Off);
+        CHECK(wild.filter == FilterMode::Nearest);
+        CHECK(wild.frameInterp);
+        CHECK(wild.widescreen);
+        VideoSettings valid;
+        valid.scale = ResolutionScale::FullHd;
+        valid.renderer = RendererBackend::Gles2Fallback;
+        valid.frameSkip = FrameSkipMode::Two;
+        valid.filter = FilterMode::Bilinear;
+        valid.normalize();
+        CHECK(valid.scale == ResolutionScale::FullHd);
+        CHECK(valid.renderer == RendererBackend::Gles2Fallback);
+        CHECK(valid.frameSkip == FrameSkipMode::Two);
+        CHECK(valid.filter == FilterMode::Bilinear);
+    }
+
+    // JNI integer mapping: valid values round-trip, invalid ones fall back.
+    {
+        const VideoSettings parsed = videoSettingsFromInts(3, 1, 2, true, 2, true);
+        CHECK(parsed.scale == ResolutionScale::FullHd);
+        CHECK(parsed.renderer == RendererBackend::Vulkan);
+        CHECK(parsed.frameSkip == FrameSkipMode::One);
+        CHECK(parsed.frameInterp);
+        CHECK(parsed.filter == FilterMode::Sharpen);
+        CHECK(parsed.widescreen);
+        CHECK(parsed.targetSize() == (VideoSize{1920, 1080}));
+        const VideoSettings fallback = videoSettingsFromInts(-1, 9, 8, false, 7, false);
+        CHECK(fallback == defaults);
+        CHECK(videoSettingsFromInts(0, 2, 3, false, 1, false).filter == FilterMode::Bilinear);
+        CHECK(videoSettingsFromInts(0, 2, 3, false, 1, false).renderer ==
+              RendererBackend::Gles2Fallback);
+    }
+
+    // Token helpers.
+    CHECK(std::string(resolutionScaleToken(ResolutionScale::Half)) == "0.5x 240p");
+    CHECK(std::string(resolutionScaleToken(ResolutionScale::Native)) == "1x 480p");
+    CHECK(std::string(resolutionScaleToken(ResolutionScale::Hd)) == "1.5x 720p");
+    CHECK(std::string(resolutionScaleToken(ResolutionScale::FullHd)) == "2.25x 1080p");
+    CHECK(std::string(rendererToken(RendererBackend::Gles3)) == "GLES3");
+    CHECK(std::string(rendererToken(RendererBackend::Vulkan)) == "VULKAN");
+    CHECK(std::string(rendererToken(RendererBackend::Gles2Fallback)) == "GLES2");
+    CHECK(std::string(frameSkipToken(FrameSkipMode::Off)) == "OFF");
+    CHECK(std::string(frameSkipToken(FrameSkipMode::Auto)) == "AUTO");
+    CHECK(std::string(frameSkipToken(FrameSkipMode::One)) == "1");
+    CHECK(std::string(frameSkipToken(FrameSkipMode::Two)) == "2");
+    CHECK(std::string(filterToken(FilterMode::Nearest)) == "NEAREST");
+    CHECK(std::string(filterToken(FilterMode::Bilinear)) == "BILINEAR");
+    CHECK(std::string(filterToken(FilterMode::Sharpen)) == "SHARPEN");
+}
+
+void testFramebufferGuestAndFilters() {
+    // Guest activation flag and presentGuestBuffer scaling.
+    {
+        Framebuffer fb;
+        CHECK(!fb.guestActive());
+        fb.presentGuestBuffer(nullptr, 4, 4);
+        CHECK(!fb.guestActive());
+        const std::uint32_t one[4] = {0xFF112233u, 0, 0, 0};
+        fb.presentGuestBuffer(one, 0, 1);
+        fb.presentGuestBuffer(one, 1, 0);
+        CHECK(!fb.guestActive());
+
+        const std::uint32_t quad[4] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu};
+        fb.presentGuestBuffer(quad, 2, 2);
+        CHECK(fb.guestActive());
+        CHECK(fb.getPixel(0, 0) == 0xFFFF0000u);
+        CHECK(fb.getPixel(639, 0) == 0xFF00FF00u);
+        CHECK(fb.getPixel(0, 479) == 0xFF0000FFu);
+        CHECK(fb.getPixel(639, 479) == 0xFFFFFFFFu);
+        CHECK(fb.getPixel(319, 239) == 0xFFFF0000u);
+        CHECK(fb.getPixel(320, 240) == 0xFFFFFFFFu);
+
+        // A 1x1 guest frame fills the whole framebuffer.
+        const std::uint32_t single = 0xFFABCDEFu;
+        fb.presentGuestBuffer(&single, 1, 1);
+        CHECK(fb.getPixel(0, 0) == 0xFFABCDEFu);
+        CHECK(fb.getPixel(639, 479) == 0xFFABCDEFu);
+        fb.setGuestActive(false);
+        CHECK(!fb.guestActive());
+    }
+
+    // 50:50 frame interpolation: off by default, bit-exact integer blending.
+    {
+        Framebuffer fb(4, 4);
+        fb.clear(0xFF102030u);
+        fb.blendWithPrevious();  // disabled -> no-op
+        CHECK(fb.getPixel(0, 0) == 0xFF102030u);
+        fb.setFrameInterpolation(true);
+        CHECK(fb.frameInterpolation());
+        fb.blendWithPrevious();  // first frame is stored as previous, unchanged
+        CHECK(fb.getPixel(0, 0) == 0xFF102030u);
+        fb.clear(0xFF305070u);
+        fb.blendWithPrevious();  // (0x10+0x30)/2=0x20, (0x20+0x50)/2=0x38, (0x30+0x70)/2=0x50
+        CHECK(fb.getPixel(0, 0) == 0xFF203850u);
+        CHECK(fb.getPixel(3, 3) == 0xFF203850u);
+        // Next blend with previous=0x305070 and current=0x203850 (blended output).
+        fb.blendWithPrevious();
+        CHECK(fb.getPixel(0, 0) == 0xFF284460u);  // (30+20)/2=28, (50+38)/2=44, (70+50)/2=60
+        // Turning interpolation off resets the previous frame.
+        fb.setFrameInterpolation(false);
+        CHECK(!fb.frameInterpolation());
+        fb.clear(0xFFFFFFFFu);
+        fb.blendWithPrevious();
+        CHECK(fb.getPixel(0, 0) == 0xFFFFFFFFu);
+        fb.setFrameInterpolation(true);
+        fb.blendWithPrevious();  // fresh previous -> unchanged
+        CHECK(fb.getPixel(0, 0) == 0xFFFFFFFFu);
+        fb.clear(0xFF000000u);
+        fb.blendWithPrevious();
+        CHECK(fb.getPixel(0, 0) == 0xFF7F7F7Fu);
+
+        // presentGuestBuffer blends automatically when interpolation is on.
+        Framebuffer guest(2, 2);
+        guest.setFrameInterpolation(true);
+        const std::uint32_t red = 0xFFFF0000u;
+        const std::uint32_t blue = 0xFF0000FFu;
+        guest.presentGuestBuffer(&red, 1, 1);
+        CHECK(guest.getPixel(0, 0) == 0xFFFF0000u);
+        guest.presentGuestBuffer(&blue, 1, 1);
+        CHECK(guest.getPixel(0, 0) == 0xFF7F007Fu);
+        CHECK(guest.getPixel(0, 0) == guest.getPixel(1, 1));
+    }
+
+    // Filtered blit: Nearest matches copyScaledTo.
+    {
+        Framebuffer src(2, 2);
+        src.setPixel(0, 0, 0xFFFF0000u);
+        src.setPixel(1, 0, 0xFF00FF00u);
+        src.setPixel(0, 1, 0xFF0000FFu);
+        src.setPixel(1, 1, 0xFFFFFFFFu);
+        std::array<std::uint32_t, 64> nearest{};
+        std::array<std::uint32_t, 64> filtered{};
+        src.copyScaledTo(nearest.data(), 8, 8);
+        src.copyScaledToFiltered(filtered.data(), 8, 8, FilterMode::Nearest);
+        CHECK(std::equal(nearest.begin(), nearest.end(), filtered.begin()));
+
+        // Invalid arguments never write.
+        std::array<std::uint32_t, 4> sentinel{0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu};
+        src.copyScaledToFiltered(nullptr, 2, 2, FilterMode::Bilinear);
+        src.copyScaledToFiltered(sentinel.data(), 0, 2, FilterMode::Bilinear);
+        src.copyScaledToFiltered(sentinel.data(), 2, -3, FilterMode::Sharpen);
+        CHECK(sentinel[0] == 0xDEADBEEFu);
+    }
+
+    // Bilinear: fixed-point centre sampling, edge clamping and constant fill.
+    {
+        Framebuffer src(2, 2);
+        src.setPixel(0, 0, 0xFF000000u);
+        src.setPixel(1, 0, 0xFFFFFFFFu);
+        src.setPixel(0, 1, 0xFF000000u);
+        src.setPixel(1, 1, 0xFFFFFFFFu);
+        std::array<std::uint32_t, 16> dst{};
+        src.copyScaledToFiltered(dst.data(), 4, 4, FilterMode::Bilinear);
+        for (int y = 0; y < 4; ++y) {
+            CHECK(dst[static_cast<std::size_t>(y) * 4 + 0] == 0xFF000000u);
+            CHECK(dst[static_cast<std::size_t>(y) * 4 + 1] == 0xFF404040u);
+            CHECK(dst[static_cast<std::size_t>(y) * 4 + 2] == 0xFFBFBFBFu);
+            CHECK(dst[static_cast<std::size_t>(y) * 4 + 3] == 0xFFFFFFFFu);
+        }
+        // 1x1 source: every output pixel equals the single colour.
+        Framebuffer single(1, 1);
+        single.setPixel(0, 0, 0xFF336699u);
+        std::array<std::uint32_t, 12> out{};
+        single.copyScaledToFiltered(out.data(), 4, 3, FilterMode::Bilinear);
+        for (std::uint32_t value : out) {
+            CHECK(value == 0xFF336699u);
+        }
+        // Downscale keeps every channel in range and alpha opaque.
+        Framebuffer big(64, 64);
+        big.clear(0xFF808080u);
+        big.fillRect(0, 0, 32, 64, 0xFFFFFFFFu);
+        std::array<std::uint32_t, 64> small{};
+        big.copyScaledToFiltered(small.data(), 8, 8, FilterMode::Bilinear);
+        for (std::uint32_t value : small) {
+            CHECK((value >> 24) == 0xFFu);
+        }
+    }
+
+    // Sharpen: uniform input is unchanged; edges overshoot then clamp.
+    {
+        Framebuffer uniform(4, 4);
+        uniform.clear(0xFF808080u);
+        std::array<std::uint32_t, 16> dst{};
+        uniform.copyScaledToFiltered(dst.data(), 4, 4, FilterMode::Sharpen);
+        for (std::uint32_t value : dst) {
+            CHECK(value == 0xFF808080u);
+        }
+
+        Framebuffer line(3, 1);
+        line.setPixel(0, 0, 0xFF646464u);  // 100
+        line.setPixel(1, 0, 0xFF646464u);  // 100
+        line.setPixel(2, 0, 0xFFC8C8C8u);  // 200
+        std::array<std::uint32_t, 3> sharp{};
+        line.copyScaledToFiltered(sharp.data(), 3, 1, FilterMode::Sharpen);
+        CHECK(sharp[0] == 0xFF646464u);
+        CHECK(sharp[1] == 0xFF000000u);  // 5*100 - 100 - 200 - 100 - 100 < 0 -> 0
+        CHECK(sharp[2] == 0xFFFFFFFFu);  // 5*200 - 100 - 200 - 200 - 200 > 255 -> 255
+
+        // A 1x1 source stays valid through the sharpen pass.
+        Framebuffer single(1, 1);
+        single.setPixel(0, 0, 0xFF123456u);
+        std::array<std::uint32_t, 4> tiny{};
+        single.copyScaledToFiltered(tiny.data(), 2, 2, FilterMode::Sharpen);
+        for (std::uint32_t value : tiny) {
+            CHECK(value == 0xFF123456u);
+        }
+        // Repeated calls with the same size reuse the preallocated scratch.
+        Framebuffer first;
+        first.clear(0xFF202020u);
+        std::vector<std::uint32_t> a(640 * 480);
+        std::vector<std::uint32_t> b(640 * 480);
+        first.copyScaledToFiltered(a.data(), 640, 480, FilterMode::Sharpen);
+        first.copyScaledToFiltered(b.data(), 640, 480, FilterMode::Sharpen);
+        CHECK(a == b);
+    }
+}
+
+std::vector<std::byte> buildXidReadProgram(std::uint32_t expectedButtons, std::uint32_t expectedLt,
+                                           std::uint32_t expectedRt, std::uint32_t expectedLx,
+                                           std::uint32_t expectedLy, std::uint32_t expectedConnected,
+                                           bool checkValues) {
+    CodeBuilder b;
+    const std::uint32_t outVa = 0x13100U;
+    std::vector<std::size_t> jneOffsets;
+    auto emitJne = [&b, &jneOffsets]() {
+        b.emit8(0x75);
+        jneOffsets.push_back(b.pos());
+        b.emit8(0);
+    };
+    auto expectEax = [&b, &emitJne](std::uint32_t value) {
+        b.emit8(0x3D);
+        b.emit32(value);
+        emitJne();
+    };
+    auto expectMem = [&b, &emitJne](std::uint32_t address, std::uint32_t value) {
+        b.emitBytes({0x8B, 0x05});
+        b.emit32(address);
+        b.emit8(0x3D);
+        b.emit32(value);
+        emitJne();
+    };
+
+    // push outVa; call CairnXidRead
+    b.emit8(0x68);
+    b.emit32(outVa);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12000);
+    expectEax(expectedConnected);
+    if (checkValues) {
+        expectMem(outVa + 0U, expectedButtons);
+        expectMem(outVa + 4U, expectedLt);
+        expectMem(outVa + 8U, expectedRt);
+        expectMem(outVa + 12U, expectedLx);
+        expectMem(outVa + 16U, expectedLy);
+    }
+    // success: eax = 0x55; HalReturnToFirmware(0); hlt
+    b.emit8(0xB8);
+    b.emit32(0x55U);
+    b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+    b.emit32(0x1200C);
+    b.emit8(0xF4);
+    // fail:
+    const std::size_t failLabel = b.pos();
+    for (const std::size_t offset : jneOffsets) {
+        b.patch8(offset, static_cast<std::int8_t>(
+                             static_cast<std::ptrdiff_t>(failLabel) -
+                             static_cast<std::ptrdiff_t>(offset + 1)));
+    }
+    b.emit8(0xB8);
+    b.emit32(0x0BADF00DU);
+    b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+    b.emit32(0x1200C);
+    b.emit8(0xF4);
+    return b.bytes;
+}
+
+std::vector<std::byte> buildFramePresentProgram() {
+    CodeBuilder b;
+    // CairnFramePattern(3) -> slot 0x12008 (ordinal 402)
+    b.emit8(0x68);
+    b.emit32(3U);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12008);
+    // Write a 2x2 guest pixel buffer at VA 0x13200.
+    const std::uint32_t pixelVa = 0x13200U;
+    const std::uint32_t colors[4] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu};
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        b.emitBytes({0xC7, 0x05});
+        b.emit32(pixelVa + i * 4U);
+        b.emit32(colors[i]);
+    }
+    // push h=2; push w=2; push pixelVa; call CairnFramePresent (slot 0x12004)
+    b.emit8(0x6A);
+    b.emit8(2);
+    b.emit8(0x6A);
+    b.emit8(2);
+    b.emit8(0x68);
+    b.emit32(pixelVa);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12004);
+    // Invalid present call should fail cleanly and return 0 in eax.
+    b.emit8(0x6A);
+    b.emit8(1);
+    b.emit8(0x6A);
+    b.emit8(1);
+    b.emit8(0x6A);
+    b.emit8(0);
+    b.emitBytes({0xFF, 0x15});
+    b.emit32(0x12004);
+    b.emitBytes({0x89, 0xC3});  // mov ebx, eax (expect 0)
+    b.emit8(0xF4);
+    return b.bytes;
+}
+
+void testRuntimeSession() {
+    // A bad image fails to start without running.
+    {
+        const std::vector<std::byte> bad(64, std::byte{0});
+        const MemoryReader reader(spanOf(bad));
+        RuntimeSession session;
+        std::string error;
+        CHECK(!session.start(reader, "bad.xbe", &error));
+        CHECK(!error.empty());
+        CHECK(!session.isRunning());
+        CHECK(session.result().exitReason == "load_error");
+        CHECK(!session.result().ok);
+        CHECK(!session.step(10));
+        session.stop();
+        CHECK(session.drainNewLogs().empty());
+    }
+
+    // The hello XBE advances across small step() calls and halts cleanly.
+    {
+        const std::vector<std::byte> code = buildHelloProgram();
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(
+            code, {8, 165, 171, 49},
+            {{kHelloStringVa, "Hello from CAIRNX!\n"},
+             {kFmtStringVa, "alloc ok, sum=%d (0x%X) 100%%\n"},
+             {kFmt2StringVa, "vals: %s|%d|%u|%x|%X|%%\n"},
+             {kStr2Va, "cairn"}});
+        const MemoryReader reader(spanOf(xbeBytes));
+        RuntimeSession session;
+        std::string error = "stale";
+        CHECK(session.start(reader, "hello.xbe", &error));
+        CHECK(error == "stale");  // success leaves the caller's error untouched
+        CHECK(session.isRunning());
+        CHECK(session.result().loaded);
+        CHECK(session.result().format == "XBE");
+        CHECK(session.result().title == "Test Game");
+        CHECK(session.progress().running.load());
+        CHECK(session.progress().steps.load() == 0U);
+        CHECK(session.progress().eip.load() == session.result().entryPoint);
+
+        std::vector<std::string> collected;
+        int batches = 0;
+        bool running = true;
+        while (running && batches < 200000) {
+            running = session.step(3);
+            ++batches;
+            const std::vector<std::string> fresh = session.drainNewLogs();
+            collected.insert(collected.end(), fresh.begin(), fresh.end());
+            if (running && batches == 5) {
+                CHECK(session.isRunning());
+                CHECK(session.progress().steps.load() > 0U);
+                CHECK(session.progress().steps.load() == session.result().steps);
+            }
+        }
+        CHECK(batches < 200000);
+        CHECK(!running);
+        CHECK(!session.step(3));
+        CHECK(!session.isRunning());
+        CHECK(!session.progress().running.load());
+        CHECK(session.result().halted);
+        CHECK(session.result().exitReason == "halted");
+        CHECK(session.result().eax == 55U);
+        CHECK(session.result().steps == session.progress().steps.load());
+        CHECK(session.result().entryPoint == 0x00011200U);
+        CHECK(session.result().initialEsp != 0U);
+        for (const std::string& line : session.drainNewLogs()) {
+            collected.push_back(line);
+        }
+        CHECK(session.drainNewLogs().empty());
+        bool sawHello = false;
+        bool sawXid = false;
+        for (const std::string& line : collected) {
+            if (line.find("Hello from CAIRNX!") != std::string::npos) {
+                sawHello = true;
+            }
+            if (line.find("[XID]") != std::string::npos) {
+                sawXid = true;
+            }
+        }
+        CHECK(sawHello);
+        CHECK(!sawXid);
+        CHECK(session.result().logs.size() == collected.size());
+
+        // startImage resets step/log state and can run the same image again.
+        CHECK(session.startImage(reader, "hello-again.xbe", &error));
+        CHECK(session.isRunning());
+        CHECK(session.result().steps == 0U);
+        CHECK(session.result().displayName == "hello-again.xbe");
+        CHECK(session.drainNewLogs().empty());
+        CHECK(session.logs().empty());
+        int rerunBatches = 0;
+        while (session.step(1000000) && rerunBatches < 100) {
+            ++rerunBatches;
+        }
+        CHECK(rerunBatches < 100);
+        CHECK(!session.isRunning());
+        CHECK(session.result().halted);
+        CHECK(!session.drainNewLogs().empty());
+    }
+
+    // stop() between steps finalizes with ExitReason::Stopped.
+    {
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(buildHelloProgram(), {8, 165, 171, 49},
+                                                                 {{kHelloStringVa, "Hello from CAIRNX!\n"}});
+        const MemoryReader reader(spanOf(xbeBytes));
+        RuntimeSession session;
+        CHECK(session.start(reader, "hello.xbe"));
+        CHECK(session.step(4));
+        CHECK(session.isRunning());
+        session.stop();
+        CHECK(!session.isRunning());
+        CHECK(!session.progress().running.load());
+        CHECK(session.result().exitReason == "stopped");
+        CHECK(!session.result().halted);
+        CHECK(!session.step(4));
+        session.stop();  // idempotent
+        CHECK(session.result().exitReason == "stopped");
+    }
+
+    // stop() from another thread interrupts a running step loop.
+    {
+        CodeBuilder loop;
+        loop.emitBytes({0xEB, 0xFE});  // jmp $ (infinite loop)
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(loop.bytes, {}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+        RuntimeSession session;
+        CHECK(session.start(reader, "loop.xbe"));
+        std::atomic<bool> workerDone{false};
+        std::thread worker([&session, &workerDone]() {
+            while (session.step(5000)) {
+            }
+            workerDone.store(true);
+        });
+        for (int i = 0; i < 200 && !workerDone.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        session.stop();
+        worker.join();
+        CHECK(workerDone.load());
+        CHECK(!session.isRunning());
+        CHECK(session.result().exitReason == "stopped");
+        CHECK(session.result().steps > 0U);
+    }
+}
+
+void testSessionXidInput() {
+    // Guest reads live XboxGamepadState through the XID HLE hook.
+    {
+        InputState input;
+        XboxGamepadState state;
+        state.buttons = kPadA | kPadStart;
+        state.lt = 200;
+        state.rt = 17;
+        state.lx = -12345;
+        state.ly = 23456;
+        state.rx = 100;
+        state.ry = -100;
+        input.setState(state);
+
+        const std::vector<std::byte> code = buildXidReadProgram(
+            state.buttons, 200, 17, static_cast<std::uint32_t>(-12345), 23456, 1, true);
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(code, {400, 401, 402, 49}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+        RuntimeSession session;
+        session.attachInput(&input);
+        CHECK(session.start(reader, "xid.xbe"));
+        while (session.step(2000)) {
+        }
+        CHECK(session.result().halted);
+        CHECK(session.result().exitReason == "halted");
+        CHECK(session.result().eax == 0x55U);
+        bool sawXidLog = false;
+        bool sawSummary = false;
+        for (const std::string& line : session.logs()) {
+            if (line.find("[XID] CairnXidRead") != std::string::npos) {
+                sawXidLog = true;
+            }
+            if (line.find("LT=200") != std::string::npos &&
+                line.find("L=(-12345,23456)") != std::string::npos) {
+                sawSummary = true;
+            }
+        }
+        CHECK(sawXidLog);
+        CHECK(sawSummary);
+
+        // Input changes between step() calls are seen by the guest.
+        state.buttons = kPadB;
+        state.lt = 0;
+        state.rt = 0;
+        state.lx = 0;
+        state.ly = 0;
+        input.setState(state);
+        const std::vector<std::byte> code2 = buildXidReadProgram(
+            kPadB, 0, 0, 0, 0, 1, true);
+        const std::vector<std::byte> xbe2 = buildRunnableXbe(code2, {400, 401, 402, 49}, {});
+        const MemoryReader reader2(spanOf(xbe2));
+        CHECK(session.start(reader2, "xid2.xbe"));
+        while (session.step(2000)) {
+        }
+        CHECK(session.result().eax == 0x55U);
+    }
+
+    // Without an attached InputState the hook reports connected=0, zeroed state.
+    {
+        const std::vector<std::byte> code = buildXidReadProgram(0, 0, 0, 0, 0, 0, true);
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(code, {400, 401, 402, 49}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+        RuntimeSession session;
+        CHECK(session.start(reader, "xid-none.xbe"));
+        while (session.step(2000)) {
+        }
+        CHECK(session.result().halted);
+        CHECK(session.result().eax == 0x55U);
+        bool sawNoInput = false;
+        for (const std::string& line : session.logs()) {
+            if (line.find("no input attached") != std::string::npos) {
+                sawNoInput = true;
+            }
+        }
+        CHECK(sawNoInput);
+    }
+
+    // Attaching InputState after start() also reaches the session.
+    {
+        InputState input;
+        XboxGamepadState state;
+        state.buttons = kPadX;
+        input.setState(state);
+        const std::vector<std::byte> code = buildXidReadProgram(kPadX, 0, 0, 0, 0, 1, true);
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(code, {400, 401, 402, 49}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+        RuntimeSession session;
+        CHECK(session.start(reader, "xid-late.xbe"));
+        session.attachInput(&input);
+        while (session.step(2000)) {
+        }
+        CHECK(session.result().eax == 0x55U);
+    }
+}
+
+void testSessionGuestFramebuffer() {
+    // Guest calls CairnFramePattern and CairnFramePresent; the attached
+    // Framebuffer receives nearest-scaled guest pixels and marks guest active.
+    {
+        const std::vector<std::byte> code = buildFramePresentProgram();
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(code, {400, 401, 402, 49}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+        Framebuffer fb(2, 2);
+        RuntimeSession session;
+        session.attachFramebuffer(&fb);
+        CHECK(!fb.guestActive());
+        CHECK(session.start(reader, "frames.xbe"));
+        while (session.step(4000)) {
+        }
+        CHECK(session.result().halted);
+        CHECK(session.result().exitReason == "halted");
+        CHECK(session.result().eax == 0U);  // invalid present returned 0 in ebx? see below
+        CHECK(fb.guestActive());
+        CHECK(fb.getPixel(0, 0) == 0xFFFF0000u);
+        CHECK(fb.getPixel(1, 0) == 0xFF00FF00u);
+        CHECK(fb.getPixel(0, 1) == 0xFF0000FFu);
+        CHECK(fb.getPixel(1, 1) == 0xFFFFFFFFu);
+        bool sawPattern = false;
+        bool sawPresent = false;
+        bool sawInvalid = false;
+        for (const std::string& line : session.logs()) {
+            if (line.find("[FB] CairnFramePattern(frame=3)") != std::string::npos) {
+                sawPattern = true;
+            }
+            if (line.find("[FB] CairnFramePresent(2x2)") != std::string::npos) {
+                sawPresent = true;
+            }
+            if (line.find("invalid buffer") != std::string::npos) {
+                sawInvalid = true;
+            }
+        }
+        CHECK(sawPattern);
+        CHECK(sawPresent);
+        CHECK(sawInvalid);
+    }
+
+    // FramePattern alone: 320x240 8-bar test card scaled into 640x480.
+    {
+        CodeBuilder b;
+        // push 0; call CairnFramePattern (slot 0x12008); HalReturnToFirmware(0)
+        b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+        b.emit32(0x12008);
+        b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+        b.emit32(0x1200C);
+        b.emit8(0xF4);
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(b.bytes, {400, 401, 402, 49}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+        Framebuffer fb;
+        fb.clear(0xFF000000u);
+        RuntimeSession session;
+        session.attachFramebuffer(&fb);
+        CHECK(session.start(reader, "pattern.xbe"));
+        while (session.step(4000)) {
+        }
+        CHECK(session.result().halted);
+        CHECK(fb.guestActive());
+        CHECK(fb.getPixel(0, 0) == 0xFFA0A0A0u);     // white bar, top shade 160
+        CHECK(fb.getPixel(100, 0) == 0xFFA0A000u);   // yellow bar at x=50 pattern
+        CHECK(fb.getPixel(0, 479) == 0xFFFFFFFFu);   // white bar, bottom shade 255
+        CHECK(fb.getPixel(639, 479) == 0xFF000000u); // black bar
+        // The 24x24 marker square sits at x = (frameIndex*8)%296, y = 8 in pattern coords.
+        CHECK(fb.getPixel(16, 32) == 0xFFFFFFFFu);   // pattern (8,16) -> fb (16,32)
+        // Blitting the guest frame uses the same scaled/filtered path.
+        std::array<std::uint32_t, 16> dst{};
+        fb.copyScaledToFiltered(dst.data(), 4, 4, FilterMode::Nearest);
+        CHECK(dst[0] == 0xFFA0A0A0u);
+        CHECK(dst[1] == 0xFF00A0A0u);  // cyan bar at fb x=160
+    }
+
+    // Without an attached framebuffer the hooks return 0 and log the failure.
+    {
+        CodeBuilder b;
+        b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+        b.emit32(0x12008);
+        b.emitBytes({0x6A, 0x00, 0xFF, 0x15});
+        b.emit32(0x1200C);
+        b.emit8(0xF4);
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(b.bytes, {400, 401, 402, 49}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+        RuntimeSession session;
+        CHECK(session.start(reader, "pattern-none.xbe"));
+        while (session.step(4000)) {
+        }
+        CHECK(session.result().halted);
+        bool sawNoFb = false;
+        for (const std::string& line : session.logs()) {
+            if (line.find("no framebuffer attached") != std::string::npos) {
+                sawNoFb = true;
+            }
+        }
+        CHECK(sawNoFb);
+    }
+}
+
+void testStatusFrameVideoSummary() {
+    Framebuffer fb;
+    StatusFrameInfo info;
+    info.running = true;
+    info.steps = 12345;
+    info.eip = 0x00011200u;
+    info.eax = 0x00000037u;
+    info.kernelCalls = 7;
+    info.title = "Test Game";
+    info.frameIndex = 42;
+    XboxGamepadState idle;
+
+    // Default settings still draw the footer summary line (non-background).
+    renderStatusFrame(fb, info, idle);
+    int footerLit = 0;
+    for (int y = 456; y < 464; ++y) {
+        for (int x = 24; x < 600; ++x) {
+            if (fb.getPixel(x, y) != 0xFF0B0F1Au) {
+                ++footerLit;
+            }
+        }
+    }
+    CHECK(footerLit > 50);
+    const std::vector<std::uint32_t> base(fb.data(), fb.data() + fb.pixelCount());
+
+    // Changing VideoSettings changes the header/footer summary.
+    VideoSettings fancy;
+    fancy.scale = ResolutionScale::FullHd;
+    fancy.renderer = RendererBackend::Vulkan;
+    fancy.frameSkip = FrameSkipMode::One;
+    fancy.frameInterp = true;
+    fancy.filter = FilterMode::Sharpen;
+    fancy.widescreen = true;
+    info.video = fancy;
+    renderStatusFrame(fb, info, idle);
+    CHECK(!std::equal(base.begin(), base.end(), fb.data()));
+    bool opaque = true;
+    for (std::size_t i = 0; i < fb.pixelCount(); ++i) {
+        if ((fb.data()[i] >> 24) != 0xFFu) {
+            opaque = false;
+        }
+    }
+    CHECK(opaque);
+    CHECK(fb.getPixel(639, 479) == 0xFF0B0F1Au);
+    // Header resolution badge is drawn in accent green (0xFF3DDC97).
+    bool sawGreenHeader = false;
+    for (int y = 16; y < 30; ++y) {
+        for (int x = 316; x < 448; ++x) {
+            if (fb.getPixel(x, y) == 0xFF3DDC97u) {
+                sawGreenHeader = true;
+            }
+        }
+    }
+    CHECK(sawGreenHeader);
+    const std::vector<std::uint32_t> fancyFrame(fb.data(), fb.data() + fb.pixelCount());
+
+    // Overload with explicit VideoSettings matches putting it in StatusFrameInfo.
+    StatusFrameInfo plain = info;
+    plain.video = VideoSettings{};
+    Framebuffer overloaded;
+    renderStatusFrame(overloaded, plain, idle, fancy);
+    CHECK(std::equal(fancyFrame.begin(), fancyFrame.end(), overloaded.data()));
+
+    // RunResult overload with VideoSettings draws the same summary.
+    RunResult result;
+    result.steps = plain.steps;
+    result.eip = plain.eip;
+    result.eax = plain.eax;
+    result.kernelCalls = plain.kernelCalls;
+    result.title = plain.title;
+    result.exitReason = plain.exitReason;
+    Framebuffer fromResult;
+    renderStatusFrame(fromResult, result, idle, plain.frameIndex, plain.running, fancy);
+    CHECK(std::equal(fancyFrame.begin(), fancyFrame.end(), fromResult.data()));
+
+    // Every preset renders safely with widescreen on and off.
+    for (int s = 0; s <= 3; ++s) {
+        for (int wide = 0; wide <= 1; ++wide) {
+            StatusFrameInfo loop = info;
+            loop.video = videoSettingsFromInts(s, s % 3, s % 4, (s & 1) != 0, s % 3, wide != 0);
+            renderStatusFrame(fb, loop, idle);
+            CHECK(fb.getPixel(639, 479) == 0xFF0B0F1Au);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2111,6 +2947,12 @@ int main() {
     testFramebuffer();
     testStatusFrame();
     testRunProgress();
+    testVideoSettings();
+    testFramebufferGuestAndFilters();
+    testRuntimeSession();
+    testSessionXidInput();
+    testSessionGuestFramebuffer();
+    testStatusFrameVideoSummary();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

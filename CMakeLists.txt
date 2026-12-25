@@ -14,6 +14,7 @@ add_library(cairn_core STATIC
     src/runtime.cpp
     src/input.cpp
     src/display.cpp
+    src/video_settings.cpp
 )
 
 target_include_directories(cairn_core PUBLIC include)

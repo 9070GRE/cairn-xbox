@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -11,6 +12,9 @@
 #include "cairn/x86.hpp"
 
 namespace cairn {
+
+class Framebuffer;
+class InputState;
 
 inline constexpr std::uint64_t kDefaultMaxSteps = 2000000ULL;
 inline constexpr std::uint64_t kHardMaxSteps = 50000000ULL;
@@ -63,5 +67,57 @@ struct RunResult {
 
 // Human-readable summary for the desktop CLI.
 [[nodiscard]] std::string toText(const RunResult& result);
+
+// Phase-4 live execution session. Unlike the batch-oriented runFromReader(),
+// a RuntimeSession stays alive across many small step() calls so the Android
+// player can interleave CPU execution with rendering at frame rate, read live
+// input through the XID HLE hook, and receive guest framebuffer output.
+//
+// Threading: step() may run on a worker thread while stop() is called from
+// another thread. stop() sets an atomic flag; if a step() call is in flight
+// the stepping thread finishes with ExitReason::Stopped, otherwise stop()
+// finalizes the session immediately. Attach InputState / Framebuffer before
+// or after start(); both stay owned by the caller.
+class RuntimeSession final {
+public:
+    RuntimeSession();
+    ~RuntimeSession();
+    RuntimeSession(const RuntimeSession&) = delete;
+    RuntimeSession& operator=(const RuntimeSession&) = delete;
+
+    // Loads an .xbe or .xiso/.iso image into fresh 64 MiB guest RAM and
+    // prepares the x86 CPU, HLE kernel, and session state. Returns false and
+    // fills *error (when provided) on a load failure.
+    [[nodiscard]] bool start(const ByteReader& reader,
+                             const std::string& displayName,
+                             std::string* error = nullptr);
+    // Alias kept for callers that treat .xbe/.xiso inputs uniformly.
+    [[nodiscard]] bool startImage(const ByteReader& reader,
+                                  const std::string& displayName,
+                                  std::string* error = nullptr);
+
+    // Wires live XID input reads and guest framebuffer output to the session.
+    void attachInput(InputState* input);
+    void attachFramebuffer(Framebuffer* framebuffer);
+
+    // Advances up to maxSteps guest steps (kernel trampolines count as one
+    // step, exactly like runFromReader). Returns true while still running.
+    [[nodiscard]] bool step(std::uint32_t maxSteps);
+
+    // Requests a stop; safe to call from another thread.
+    void stop();
+
+    [[nodiscard]] bool isRunning() const;
+    [[nodiscard]] const RunProgress& progress() const;
+    [[nodiscard]] const RunResult& result() const;
+    [[nodiscard]] const std::vector<std::string>& logs() const;
+
+    // Returns DbgPrint/[HLE]/[XID]/[FB] lines appended since the last drain.
+    [[nodiscard]] std::vector<std::string> drainNewLogs();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 }  // namespace cairn

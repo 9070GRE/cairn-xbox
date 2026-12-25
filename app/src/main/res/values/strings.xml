@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   Add game file"</string>
     <string name="supported_types">"XBE executable   •   XISO disc image   •   ISO disc dump"</string>
     <string name="library_heading">"GAME LIBRARY  ·  %1$d"</string>
-    <string name="native_status">"Cairn native core %1$s loaded; phase 3 display, input backend, and virtual controller ready."</string>
+    <string name="native_status">"Cairn native core %1$s loaded; phase 4 live session, XID input, guest framebuffer, and video settings ready."</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"No games yet"</string>
@@ -75,7 +75,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: not found\n"</string>
     <string name="dialog_status_parsed">"Parsed"</string>
     <string name="dialog_status_failed">"Failed"</string>
-    <string name="dialog_phase2_notice">"\nPhase 3: Run opens the 640×480 SurfaceView player with the virtual touch controller, physical USB/Bluetooth pad support, and a translucent CAIRNX quick menu. Commercial 3D graphics and audio are still the next step."</string>
+    <string name="dialog_phase2_notice">"\nPhase 4: Run opens the live RuntimeSession player with the virtual touch controller, physical USB/Bluetooth pad support, the quick menu, and Video / Quality settings (0.5x–1080p, 16:9 wide, frame skip, frame interpolation, Nearest/Bilinear/Sharpen filters). Commercial NV2A 3D graphics and audio are still not implemented."</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"Selected game file"</string>
@@ -130,4 +130,36 @@
     <string name="hud_line_regs">"EIP %1$s  EAX %2$s"</string>
     <string name="hud_input_prefix">"INPUT: %1$s"</string>
     <string name="hud_input_none">"none"</string>
+
+    <!-- Phase 4 video / quality settings -->
+    <string name="quick_menu_video">"🎬 Video / Quality settings"</string>
+    <string name="video_dialog_title">"Video / Quality settings"</string>
+    <string name="video_scale_label">"Resolution scale: %1$s"</string>
+    <string name="video_scale_0">"0.5x (240p)"</string>
+    <string name="video_scale_1">"1x (480p)"</string>
+    <string name="video_scale_2">"1.5x (720p)"</string>
+    <string name="video_scale_3">"2.25x (1080p)"</string>
+    <string name="video_widescreen_label">"Widescreen 16:9: %1$s"</string>
+    <string name="video_on">"ON"</string>
+    <string name="video_off">"OFF"</string>
+    <string name="video_renderer_label">"Renderer: %1$s"</string>
+    <string name="video_renderer_gles3">"OpenGL ES 3.0 (recommended)"</string>
+    <string name="video_renderer_vulkan">"Vulkan"</string>
+    <string name="video_renderer_gles2">"OpenGL ES 2.0 (legacy fallback)"</string>
+    <string name="video_renderer_notice">"※ Output currently uses the 640×480 software framebuffer; the NV2A hardware shader pipeline will be connected later."</string>
+    <string name="video_frameskip_label">"Frame skip: %1$s"</string>
+    <string name="video_frameskip_off">"OFF"</string>
+    <string name="video_frameskip_auto">"Auto"</string>
+    <string name="video_frameskip_one">"1"</string>
+    <string name="video_frameskip_two">"2"</string>
+    <string name="video_interp_label">"Frame interpolation: %1$s"</string>
+    <string name="video_interp_off">"OFF (default)"</string>
+    <string name="video_interp_on">"ON (adds input latency)"</string>
+    <string name="video_filter_label">"Screen/texture filter: %1$s"</string>
+    <string name="video_filter_nearest">"Nearest"</string>
+    <string name="video_filter_bilinear">"Bilinear"</string>
+    <string name="video_filter_sharpen">"Sharpen"</string>
+    <string name="hud_line_video">"VIDEO %1$s  ·  %2$s"</string>
+    <string name="session_console_header">"Live session  ·  %1$s"</string>
+    <string name="error_session_start">"Could not start the live session for this file."</string>
 </resources>

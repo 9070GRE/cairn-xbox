@@ -12,6 +12,9 @@
 
 namespace cairn {
 
+class Framebuffer;
+class InputState;
+
 // Xbox kernel (xboxkrnl.exe) export ordinals used by the phase-2 HLE.
 // Cross-checked against:
 //   - https://xboxdevwiki.net/Kernel (kernel exports table)
@@ -33,6 +36,15 @@ inline constexpr std::uint32_t kOrdinalMmFreeContiguousMemory = 171;         // 
 inline constexpr std::uint32_t kOrdinalNtAllocateVirtualMemory = 184;        // NTSTATUS NTAPI NtAllocateVirtualMemory(PVOID*, ULONG_PTR, PSIZE_T, ULONG, ULONG)
 inline constexpr std::uint32_t kOrdinalNtFreeVirtualMemory = 199;            // NTSTATUS NTAPI NtFreeVirtualMemory(PVOID*, PSIZE_T, ULONG)
 inline constexpr std::uint32_t kOrdinalRtlInitAnsiString = 289;              // VOID NTAPI RtlInitAnsiString(PANSI_STRING, PCSZ)
+
+// CAIRNX phase-4 device hooks. These are NOT real xboxkrnl exports: they sit
+// in an unused ordinal range (>= 400) and stand in for the XID controller and
+// the guest framebuffer path so the live RuntimeSession pipeline (input ->
+// guest -> frame output) can be exercised end to end by test XBEs. Real Xbox
+// XID is USB-based and the NV2A/D3D pipeline is still unimplemented.
+inline constexpr std::uint32_t kOrdinalCairnXidRead = 400;        // ULONG CairnXidRead(void* out32)
+inline constexpr std::uint32_t kOrdinalCairnFramePresent = 401;   // ULONG CairnFramePresent(const void* pixels, ULONG w, ULONG h)
+inline constexpr std::uint32_t kOrdinalCairnFramePattern = 402;   // ULONG CairnFramePattern(ULONG frameIndex)
 
 // Minimal single-threaded Xbox kernel HLE. The XBE loader patches kernel thunk
 // slots to per-ordinal trampoline addresses; the runtime calls dispatch() when
@@ -61,6 +73,14 @@ public:
     [[nodiscard]] std::uint64_t kernelCalls() const noexcept { return kernelCalls_; }
     [[nodiscard]] std::uint64_t tickCount() const noexcept { return tickCount_; }
     [[nodiscard]] std::size_t activeAllocations() const noexcept { return allocated_.size(); }
+
+    // Phase-4 live attachments. attachInput wires XID reads to the shared
+    // InputState; attachFramebuffer wires guest frame output to a Framebuffer.
+    void attachInput(InputState* input) noexcept { input_ = input; }
+    void attachFramebuffer(Framebuffer* framebuffer) noexcept { framebuffer_ = framebuffer; }
+    [[nodiscard]] bool hasInput() const noexcept { return input_ != nullptr; }
+    [[nodiscard]] bool hasFramebuffer() const noexcept { return framebuffer_ != nullptr; }
+    [[nodiscard]] std::uint32_t framePresentCount() const noexcept { return framePresentCount_; }
 
 private:
     bool readU8(std::uint32_t address, std::uint8_t& out);
@@ -108,6 +128,10 @@ private:
     std::map<std::uint32_t, std::uint32_t> freeBlocks_;  // address -> size
     std::map<std::uint32_t, std::uint32_t> allocated_;   // address -> size
     std::map<std::uint32_t, bool> events_;               // stub KEVENT signaled state
+    InputState* input_ = nullptr;
+    Framebuffer* framebuffer_ = nullptr;
+    std::uint32_t framePresentCount_ = 0;
+    std::uint32_t patternCount_ = 0;
 };
 
 }  // namespace cairn

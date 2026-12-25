@@ -176,6 +176,32 @@ void drawChip(Framebuffer& fb, int x, int y, int w, int h, bool pressed,
     fb.drawText(x + (w - tw) / 2, y + (h - th) / 2, label, textColor, scale);
 }
 
+// 50:50 blend of two ARGB pixels without carry between channels:
+// ((a ^ b) & 0xFEFEFEFE) >> 1 + (a & b) is the exact floor average per byte.
+inline std::uint32_t blendHalf(std::uint32_t a, std::uint32_t b) noexcept {
+    return (((a ^ b) & 0xFEFEFEFEu) >> 1) + (a & b);
+}
+
+// Linear interpolation of two packed ARGB pixels with an 8-bit weight (0..256).
+// Each 16-bit lane pair holds two channels and never overflows because the
+// weights sum to 256 and every channel is at most 255 (255 * 256 = 65280).
+inline std::uint32_t lerpPacked(std::uint32_t a, std::uint32_t b, int weight) noexcept {
+    const std::uint32_t w = static_cast<std::uint32_t>(std::clamp(weight, 0, 256));
+    const std::uint32_t inv = 256u - w;
+    const std::uint32_t lowA = a & 0x00FF00FFu;
+    const std::uint32_t highA = (a >> 8) & 0x00FF00FFu;
+    const std::uint32_t lowB = b & 0x00FF00FFu;
+    const std::uint32_t highB = (b >> 8) & 0x00FF00FFu;
+    const std::uint32_t low = ((lowA * inv + lowB * w + 0x00800080u) >> 8) & 0x00FF00FFu;
+    const std::uint32_t high = ((highA * inv + highB * w + 0x00800080u) >> 8) & 0x00FF00FFu;
+    return low | (high << 8);
+}
+
+inline std::uint32_t sharpenChannel(int center, int left, int right, int up, int down) noexcept {
+    const int value = center * 5 - left - right - up - down;
+    return static_cast<std::uint32_t>(std::clamp(value, 0, 255));
+}
+
 void drawTrigger(Framebuffer& fb, int x, int y, int trackWidth, const char* label,
                  int value) {
     const int clamped = std::clamp(value, 0, kTriggerMax);
@@ -391,6 +417,137 @@ void Framebuffer::copyScaledTo(std::uint32_t* dst, int dstWidth, int dstHeight) 
     }
 }
 
+void Framebuffer::presentGuestBuffer(const std::uint32_t* pixels, std::uint32_t w,
+                                     std::uint32_t h) {
+    if (pixels == nullptr || w == 0 || h == 0 || width_ <= 0 || height_ <= 0) {
+        return;
+    }
+    guestActive_ = true;
+    for (int y = 0; y < height_; ++y) {
+        const std::uint32_t srcY = static_cast<std::uint32_t>(
+            (static_cast<std::uint64_t>(y) * static_cast<std::uint64_t>(h)) /
+            static_cast<std::uint64_t>(height_));
+        const std::uint32_t* sourceRow = pixels + static_cast<std::size_t>(srcY) * w;
+        std::uint32_t* destRow = pixels_.data() + static_cast<std::size_t>(y) * stride_;
+        for (int x = 0; x < width_; ++x) {
+            const std::uint32_t srcX = static_cast<std::uint32_t>(
+                (static_cast<std::uint64_t>(x) * static_cast<std::uint64_t>(w)) /
+                static_cast<std::uint64_t>(width_));
+            destRow[x] = sourceRow[srcX];
+        }
+    }
+    if (frameInterpolation_) {
+        blendWithPrevious();
+    }
+}
+
+void Framebuffer::setFrameInterpolation(bool enabled) {
+    frameInterpolation_ = enabled;
+    if (!enabled) {
+        hasPrevious_ = false;
+    }
+}
+
+void Framebuffer::blendWithPrevious() {
+    if (!frameInterpolation_ || width_ <= 0 || height_ <= 0) {
+        return;
+    }
+    if (!hasPrevious_ || previousPixels_.size() != pixels_.size()) {
+        previousPixels_ = pixels_;
+        hasPrevious_ = true;
+        return;
+    }
+    for (std::size_t i = 0; i < pixels_.size(); ++i) {
+        const std::uint32_t current = pixels_[i];
+        pixels_[i] = blendHalf(previousPixels_[i], current);
+        previousPixels_[i] = current;
+    }
+}
+
+void Framebuffer::copyScaledToFiltered(std::uint32_t* dst, int dstWidth, int dstHeight,
+                                       FilterMode filter) const {
+    if (dst == nullptr || dstWidth <= 0 || dstHeight <= 0 || width_ <= 0 || height_ <= 0) {
+        return;
+    }
+    if (filter == FilterMode::Nearest) {
+        copyScaledTo(dst, dstWidth, dstHeight);
+        return;
+    }
+    const std::size_t needed = static_cast<std::size_t>(dstWidth) * static_cast<std::size_t>(dstHeight);
+    std::uint32_t* scaleTarget = dst;
+    if (filter == FilterMode::Sharpen) {
+        if (sharpenScratch_.size() != needed) {
+            sharpenScratch_.resize(needed);
+        }
+        scaleTarget = sharpenScratch_.data();
+    }
+    // Bilinear (also the base pass for Sharpen): fixed-point centre-sampling.
+    for (int y = 0; y < dstHeight; ++y) {
+        long long srcYf = (static_cast<long long>(2 * y + 1) * height_ * 128) / dstHeight - 128;
+        if (srcYf < 0) {
+            srcYf = 0;
+        }
+        const long long maxYf = static_cast<long long>(height_ - 1) * 256;
+        if (srcYf > maxYf) {
+            srcYf = maxYf;
+        }
+        const int y0 = static_cast<int>(srcYf >> 8);
+        const int fy = static_cast<int>(srcYf & 0xFF);
+        const int y1 = std::min(y0 + 1, height_ - 1);
+        const std::uint32_t* row0 = pixels_.data() + static_cast<std::size_t>(y0) * stride_;
+        const std::uint32_t* row1 = pixels_.data() + static_cast<std::size_t>(y1) * stride_;
+        std::uint32_t* destRow = scaleTarget + static_cast<std::size_t>(y) * dstWidth;
+        for (int x = 0; x < dstWidth; ++x) {
+            long long srcXf = (static_cast<long long>(2 * x + 1) * width_ * 128) / dstWidth - 128;
+            if (srcXf < 0) {
+                srcXf = 0;
+            }
+            const long long maxXf = static_cast<long long>(width_ - 1) * 256;
+            if (srcXf > maxXf) {
+                srcXf = maxXf;
+            }
+            const int x0 = static_cast<int>(srcXf >> 8);
+            const int fx = static_cast<int>(srcXf & 0xFF);
+            const int x1 = std::min(x0 + 1, width_ - 1);
+            const std::uint32_t top = lerpPacked(row0[x0], row0[x1], fx);
+            const std::uint32_t bottom = lerpPacked(row1[x0], row1[x1], fx);
+            destRow[x] = lerpPacked(top, bottom, fy);
+        }
+    }
+    if (filter != FilterMode::Sharpen) {
+        return;
+    }
+    // Sharpen pass: 3x3 kernel [0 -1 0; -1 5 -1; 0 -1 0] with edge clamping.
+    // Alpha stays opaque (0xFF) so the output is always a solid frame.
+    const std::uint32_t* src = sharpenScratch_.data();
+    for (int y = 0; y < dstHeight; ++y) {
+        const int up = std::max(y - 1, 0);
+        const int down = std::min(y + 1, dstHeight - 1);
+        const std::uint32_t* rowUp = src + static_cast<std::size_t>(up) * dstWidth;
+        const std::uint32_t* rowMid = src + static_cast<std::size_t>(y) * dstWidth;
+        const std::uint32_t* rowDown = src + static_cast<std::size_t>(down) * dstWidth;
+        std::uint32_t* destRow = dst + static_cast<std::size_t>(y) * dstWidth;
+        for (int x = 0; x < dstWidth; ++x) {
+            const int left = std::max(x - 1, 0);
+            const int right = std::min(x + 1, dstWidth - 1);
+            const std::uint32_t center = rowMid[x];
+            const std::uint32_t l = rowMid[left];
+            const std::uint32_t r = rowMid[right];
+            const std::uint32_t u = rowUp[x];
+            const std::uint32_t d = rowDown[x];
+            const std::uint32_t red = sharpenChannel((center >> 16) & 0xFF, (l >> 16) & 0xFF,
+                                                     (r >> 16) & 0xFF, (u >> 16) & 0xFF,
+                                                     (d >> 16) & 0xFF);
+            const std::uint32_t green = sharpenChannel((center >> 8) & 0xFF, (l >> 8) & 0xFF,
+                                                       (r >> 8) & 0xFF, (u >> 8) & 0xFF,
+                                                       (d >> 8) & 0xFF);
+            const std::uint32_t blue = sharpenChannel(center & 0xFF, l & 0xFF, r & 0xFF, u & 0xFF,
+                                                      d & 0xFF);
+            destRow[x] = 0xFF000000u | (red << 16) | (green << 8) | blue;
+        }
+    }
+}
+
 void renderStatusFrame(Framebuffer& fb, const StatusFrameInfo& info,
                        const XboxGamepadState& rawGamepad) {
     XboxGamepadState pad = rawGamepad;
@@ -402,7 +559,8 @@ void renderStatusFrame(Framebuffer& fb, const StatusFrameInfo& info,
     fb.fillRect(0, 0, kFramebufferWidth, 42, kColHeader);
     fb.fillRect(0, 42, kFramebufferWidth, 2, kColAccent);
     fb.drawText(16, 10, "CAIRNX", kColGreen, 3);
-    fb.drawText(136, 16, "PHASE 3 / STATUS", kColMuted, 2);
+    fb.drawText(136, 16, "PHASE 4 / LIVE", kColMuted, 2);
+    fb.drawText(316, 16, upperCopy(resolutionScaleToken(info.video.scale)), kColGreen, 2);
     const std::string frameLabel = formatFrameIndex(info.frameIndex);
     fb.drawText(kFramebufferWidth - 16 - textWidthPixels(frameLabel, 2), 16, frameLabel,
                 kColText, 2);
@@ -538,6 +696,36 @@ void renderStatusFrame(Framebuffer& fb, const StatusFrameInfo& info,
     const std::string summary = gamepadSummary(pad);
     fb.drawText(24, 438, "INPUT: " + truncate(summary, 95),
                 pad.empty() ? kColMuted : kColText, 1);
+
+    // Video settings footer (resolution preset, renderer, skip, interpolation,
+    // filter, aspect) driven by the phase-4 VideoSettings.
+    VideoSettings normalizedVideo = info.video;
+    normalizedVideo.normalize();
+    fb.drawText(24, 456, "VIDEO " + truncate(normalizedVideo.summary(), 98),
+                kColMuted, 1);
+}
+
+void renderStatusFrame(Framebuffer& framebuffer, const StatusFrameInfo& info,
+                       const XboxGamepadState& gamepad, const VideoSettings& video) {
+    StatusFrameInfo withVideo = info;
+    withVideo.video = video;
+    renderStatusFrame(framebuffer, withVideo, gamepad);
+}
+
+void renderStatusFrame(Framebuffer& framebuffer, const RunResult& result,
+                       const XboxGamepadState& gamepad, std::uint64_t frameIndex,
+                       bool running, const VideoSettings& video) {
+    StatusFrameInfo info;
+    info.running = running;
+    info.steps = result.steps;
+    info.eip = result.eip;
+    info.eax = result.eax;
+    info.kernelCalls = result.kernelCalls;
+    info.title = result.title.empty() ? result.displayName : result.title;
+    info.exitReason = result.exitReason;
+    info.frameIndex = frameIndex;
+    info.video = video;
+    renderStatusFrame(framebuffer, info, gamepad);
 }
 
 void renderStatusFrame(Framebuffer& framebuffer, const RunResult& result,

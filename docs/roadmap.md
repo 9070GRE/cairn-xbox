@@ -49,6 +49,18 @@
 - [x] 4-language UI strings and phase-3 core tests (672 checks total)
 - [ ] Phase 3b: real guest-driven framebuffer (NV2A/D3D), audio output, full disc/filesystem devices
 
+## Phase 4 — live session, XID input HLE, guest framebuffer, video settings (implemented)
+
+- [x] `VideoSettings` (`video_settings.hpp/.cpp`): resolution scale `0.5x 240p` / `1x 480p` / `1.5x 720p` / `2.25x 1080p`, widescreen 16:9 output (426×240 / 854×480 / 1280×720 / 1920×1080), renderer choice (GLES 3.0 / Vulkan / GLES 2.0 fallback), frame skip (OFF/Auto/1/2), frame interpolation (OFF by default), filter (Nearest/Bilinear/Sharpen), clamping/normalization, summary text; internal 4:3 buffer capped at 1440×1080 (5.93 MiB) separately from the 1920×1080 (7.91 MiB) output
+- [x] `Framebuffer`: guest-output activation flag, `presentGuestBuffer(w×h → framebuffer)` nearest scaling, previous-frame buffer with carry-free 50:50 integer `blendWithPrevious()`, and `copyScaledToFiltered()` with Nearest / fixed-point Bilinear / 3×3 Sharpen using a preallocated scratch buffer
+- [x] `RuntimeSession`: incremental `start()` / `step(maxSteps)` / `stop()` over the 64 MiB guest RAM, x86 CPU, and HLE kernel; thread-safe stop; `progress()` / `result()` / `logs()` / `drainNewLogs()`; `runFromReader` kept fully compatible
+- [x] Minimal XID + guest framebuffer HLE hooks for test XBEs (ordinals 400 `CairnXidRead`, 401 `CairnFramePresent`, 402 `CairnFramePattern`); these are CAIRNX hooks, not real xboxkrnl exports — real USB XID and NV2A/D3D are still future work
+- [x] JNI additions: `nativeStartSessionFd`, `nativeStepSession`, `nativeStopSession`, `nativeGetSessionLog`, `nativeApplyVideoSettings`, `nativeRenderFrame` (existing 8 symbols preserved)
+- [x] `PlayerActivity`: live `RuntimeSession` on a background thread (`nativeStartSessionFd` → `nativeStepSession` loop), frame-skip-aware 30 fps render loop with reallocation only on size change, `🎬 Video / Quality settings` quick-menu dialog persisted in `SharedPreferences`, HUD with FPS / resolution preset / STEPS / input, run log console showing live session logs
+- [x] 4-language UI strings (EN/KO/ZH/JA) for all video-setting labels and notices
+- [x] Core tests expanded to 1075 checks (video settings, guest framebuffer/filters/interpolation, RuntimeSession stepping/stop, XID input, guest framebuffer HLE, status-frame video summary)
+- [ ] Phase 4b: NV2A hardware shader pipeline behind the GLES 3.0 / Vulkan / GLES 2.0 renderer options, translated x86 blocks (JIT), shader cache, audio, save states
+
 ## Phase 3b — compatibility and performance
 
 - [ ] Implement devices in dependency order based on boot traces
@@ -58,4 +70,4 @@
 
 ## Not a current promise
 
-Full original Xbox compatibility is a large research effort. No retail game compatibility, speed, or full boot support is claimed. The current APK can inspect, load, and execute an XBE with the phase-2 x86 interpreter and minimal HLE kernel (synthetic/test XBEs halt cleanly), and the phase-3 player provides a 640×480 SurfaceView output loop plus a three-layer controller stack (virtual touch pad, physical USB/Bluetooth pads, shared input backend) and quick menu. Commercial 3D graphics (NV2A), audio, and storage devices are still future work; the 640×480 frame currently shows the live diagnostic status/controller screen rather than guest-rendered game graphics.
+Full original Xbox compatibility is a large research effort. No retail game compatibility, speed, or full boot support is claimed. The current APK can inspect, load, and execute an XBE with the phase-2 x86 interpreter and minimal HLE kernel (synthetic/test XBEs halt cleanly), and the phase-4 player runs a live `RuntimeSession` with a 30 fps SurfaceView output loop, a three-layer controller stack (virtual touch pad, physical USB/Bluetooth pads, shared input backend), a guest framebuffer path driven by CAIRNX HLE hooks, and video/quality settings from 0.5x 240p up to 2.25x 1080p (16:9 wide, frame skip, frame interpolation, Nearest/Bilinear/Sharpen filters). Commercial 3D graphics (NV2A/D3D), audio, and storage devices are still future work; the renderer options (GLES 3.0 / Vulkan / GLES 2.0) select a preference only because output still goes through the 32-bit software framebuffer, and real retail games are not expected to boot.

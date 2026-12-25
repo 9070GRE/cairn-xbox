@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   添加游戏文件"</string>
     <string name="supported_types">"XBE 可执行文件   •   XISO 光盘映像   •   ISO 光盘转储"</string>
     <string name="library_heading">"游戏库  ·  %1$d"</string>
-    <string name="native_status">"Cairn 原生核心 %1$s 已加载；第三阶段画面、输入后端与虚拟控制器已就绪。"</string>
+    <string name="native_status">"Cairn 原生核心 %1$s 已加载；第四阶段实时会话、XID 输入、来宾帧缓冲与视频设置已就绪。"</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"还没有游戏"</string>
@@ -73,7 +73,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe：未找到\n"</string>
     <string name="dialog_status_parsed">"已解析"</string>
     <string name="dialog_status_failed">"失败"</string>
-    <string name="dialog_phase2_notice">"\n第三阶段说明：点击运行会打开 640×480 SurfaceView 播放器，提供虚拟触摸控制器、实体 USB/蓝牙手柄支持和半透明 CAIRNX 快捷菜单。商业游戏的 3D 画面和音频将在下一阶段实现。"</string>
+    <string name="dialog_phase2_notice">"\n第四阶段说明：点击运行会打开实时 RuntimeSession 播放器，提供虚拟触摸控制器、实体 USB/蓝牙手柄支持、快捷菜单以及视频/画质设置（0.5x–1080p、16:9 宽屏、跳帧、帧插值、Nearest/Bilinear/Sharpen 滤镜）。商业 NV2A 3D 画面和音频尚未实现。"</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"所选的游戏文件"</string>
@@ -128,4 +128,36 @@
     <string name="hud_line_regs">"EIP %1$s  EAX %2$s"</string>
     <string name="hud_input_prefix">"输入：%1$s"</string>
     <string name="hud_input_none">"无"</string>
+
+    <!-- 第四阶段视频与画质设置 -->
+    <string name="quick_menu_video">"🎬 视频 / 画质设置"</string>
+    <string name="video_dialog_title">"视频 / 画质设置"</string>
+    <string name="video_scale_label">"分辨率倍率：%1$s"</string>
+    <string name="video_scale_0">"0.5x (240p)"</string>
+    <string name="video_scale_1">"1x (480p)"</string>
+    <string name="video_scale_2">"1.5x (720p)"</string>
+    <string name="video_scale_3">"2.25x (1080p)"</string>
+    <string name="video_widescreen_label">"宽屏 16:9：%1$s"</string>
+    <string name="video_on">"开"</string>
+    <string name="video_off">"关"</string>
+    <string name="video_renderer_label">"渲染器：%1$s"</string>
+    <string name="video_renderer_gles3">"OpenGL ES 3.0（推荐）"</string>
+    <string name="video_renderer_vulkan">"Vulkan"</string>
+    <string name="video_renderer_gles2">"OpenGL ES 2.0（旧版回退）"</string>
+    <string name="video_renderer_notice">"※ 目前仅使用 640×480 软件帧缓冲输出，NV2A 硬件着色器管线将在后续接入。"</string>
+    <string name="video_frameskip_label">"跳帧：%1$s"</string>
+    <string name="video_frameskip_off">"OFF"</string>
+    <string name="video_frameskip_auto">"自动"</string>
+    <string name="video_frameskip_one">"1"</string>
+    <string name="video_frameskip_two">"2"</string>
+    <string name="video_interp_label">"帧插值：%1$s"</string>
+    <string name="video_interp_off">"关闭（默认）"</string>
+    <string name="video_interp_on">"开启（会增加输入延迟）"</string>
+    <string name="video_filter_label">"屏幕/纹理滤镜：%1$s"</string>
+    <string name="video_filter_nearest">"Nearest"</string>
+    <string name="video_filter_bilinear">"Bilinear"</string>
+    <string name="video_filter_sharpen">"Sharpen"</string>
+    <string name="hud_line_video">"画质 %1$s  ·  %2$s"</string>
+    <string name="session_console_header">"实时会话  ·  %1$s"</string>
+    <string name="error_session_start">"无法为此文件启动实时会话。"</string>
 </resources>

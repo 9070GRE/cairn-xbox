@@ -6,6 +6,10 @@
 #include <cstdio>
 #include <span>
 #include <string>
+#include <vector>
+
+#include "cairn/display.hpp"
+#include "cairn/input.hpp"
 
 namespace cairn {
 
@@ -95,6 +99,9 @@ bool KernelHle::isImplementedOrdinal(std::uint32_t ordinal) noexcept {
         case kOrdinalNtAllocateVirtualMemory:
         case kOrdinalNtFreeVirtualMemory:
         case kOrdinalRtlInitAnsiString:
+        case kOrdinalCairnXidRead:
+        case kOrdinalCairnFramePresent:
+        case kOrdinalCairnFramePattern:
             return true;
         default:
             return false;
@@ -888,6 +895,142 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             addLog("[HLE] RtlInitAnsiString(" + hex32(destination) + ", " + hex32(source) +
                    ") len=" + std::to_string(length));
             finishStdCall(esp, returnAddress, 8, 0);
+            return result;
+        }
+        case kOrdinalCairnXidRead: {
+            // Stub XID controller read: writes the current shared gamepad
+            // state as 8 little-endian u32 words (buttons, lt, rt, lx, ly,
+            // rx, ry, connected) so guest code can consume live input.
+            std::uint32_t out = 0;
+            if (!readArg(0, out)) {
+                return result;
+            }
+            XboxGamepadState state;
+            if (input_ != nullptr) {
+                state = input_->getState();
+            }
+            state.normalize();
+            const std::uint32_t words[8] = {
+                state.buttons,
+                static_cast<std::uint32_t>(state.lt),
+                static_cast<std::uint32_t>(state.rt),
+                static_cast<std::uint32_t>(state.lx),
+                static_cast<std::uint32_t>(state.ly),
+                static_cast<std::uint32_t>(state.rx),
+                static_cast<std::uint32_t>(state.ry),
+                input_ != nullptr ? 1u : 0u,
+            };
+            for (std::uint32_t i = 0; i < 8; ++i) {
+                if (!writeU32(out + i * 4U, words[i])) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "CairnXidRead: output buffer out of bounds at " + hex32(out);
+                    return result;
+                }
+            }
+            addLog("[XID] CairnXidRead(" + hex32(out) + ") -> " +
+                   (input_ != nullptr ? gamepadSummary(state) : std::string("no input attached")));
+            finishStdCall(esp, returnAddress, 4, input_ != nullptr ? 1u : 0u);
+            return result;
+        }
+        case kOrdinalCairnFramePresent: {
+            // Guest framebuffer present: reads w*h ARGB pixels from guest RAM
+            // and hands them to the attached Framebuffer (nearest-scaled).
+            std::uint32_t pixels = 0;
+            std::uint32_t width = 0;
+            std::uint32_t height = 0;
+            if (!readArg(0, pixels) || !readArg(1, width) || !readArg(2, height)) {
+                return result;
+            }
+            if (framebuffer_ == nullptr) {
+                addLog("[FB] CairnFramePresent: no framebuffer attached");
+                finishStdCall(esp, returnAddress, 12, 0);
+                return result;
+            }
+            if (pixels == 0 || width == 0 || height == 0 || width > 1920 || height > 1080) {
+                addLog("[FB] CairnFramePresent: invalid buffer " + std::to_string(width) + "x" +
+                       std::to_string(height));
+                finishStdCall(esp, returnAddress, 12, 0);
+                return result;
+            }
+            const std::uint64_t bytes =
+                static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4ULL;
+            const std::uint64_t end = static_cast<std::uint64_t>(pixels) + bytes;
+            if (bytes > memory_.size() || end > memory_.size()) {
+                addLog("[FB] CairnFramePresent: guest buffer out of bounds at " + hex32(pixels));
+                finishStdCall(esp, returnAddress, 12, 0);
+                return result;
+            }
+            std::vector<std::uint32_t> buffer(static_cast<std::size_t>(width) * height);
+            if (!memory_.read(pixels, std::span<std::byte>(
+                                            reinterpret_cast<std::byte*>(buffer.data()),
+                                            static_cast<std::size_t>(bytes)))) {
+                addLog("[FB] CairnFramePresent: guest buffer unreadable at " + hex32(pixels));
+                finishStdCall(esp, returnAddress, 12, 0);
+                return result;
+            }
+            framebuffer_->presentGuestBuffer(buffer.data(), width, height);
+            ++framePresentCount_;
+            if (framePresentCount_ <= 2U || (framePresentCount_ % 60U) == 0U) {
+                addLog("[FB] CairnFramePresent(" + std::to_string(width) + "x" +
+                       std::to_string(height) + ") #" + std::to_string(framePresentCount_));
+            }
+            finishStdCall(esp, returnAddress, 12, 1);
+            return result;
+        }
+        case kOrdinalCairnFramePattern: {
+            // Guest-requested test pattern: a 320x240 8-bar colour card with a
+            // moving marker so the guest framebuffer path can be seen moving
+            // without needing NV2A/D3D. frameIndex animates the marker.
+            std::uint32_t frameIndex = 0;
+            if (!readArg(0, frameIndex)) {
+                return result;
+            }
+            if (framebuffer_ == nullptr) {
+                addLog("[FB] CairnFramePattern: no framebuffer attached");
+                finishStdCall(esp, returnAddress, 4, 0);
+                return result;
+            }
+            constexpr std::uint32_t kPatternWidth = 320;
+            constexpr std::uint32_t kPatternHeight = 240;
+            constexpr std::array<std::uint32_t, 8> kBars = {
+                0xFFu << 24 | 0xFFu << 16 | 0xFFu << 8 | 0xFFu,  // white
+                0xFFu << 24 | 0xFFu << 16 | 0xFFu << 8 | 0x00u,  // yellow
+                0xFFu << 24 | 0x00u << 16 | 0xFFu << 8 | 0xFFu,  // cyan
+                0xFFu << 24 | 0x00u << 16 | 0xFFu << 8 | 0x00u,  // green
+                0xFFu << 24 | 0xFFu << 16 | 0x00u << 8 | 0xFFu,  // magenta
+                0xFFu << 24 | 0xFFu << 16 | 0x00u << 8 | 0x00u,  // red
+                0xFFu << 24 | 0x00u << 16 | 0x00u << 8 | 0xFFu,  // blue
+                0xFFu << 24 | 0x00u << 16 | 0x00u << 8 | 0x00u,  // black
+            };
+            std::vector<std::uint32_t> pattern(
+                static_cast<std::size_t>(kPatternWidth) * kPatternHeight, 0xFF000000u);
+            for (std::uint32_t y = 0; y < kPatternHeight; ++y) {
+                const std::uint32_t shade = 160U + (y * 95U) / (kPatternHeight - 1U);
+                for (std::uint32_t x = 0; x < kPatternWidth; ++x) {
+                    const std::uint32_t bar = (x * 8U) / kPatternWidth;
+                    const std::uint32_t color = kBars[bar];
+                    const std::uint32_t r = (((color >> 16) & 0xFFu) * shade) / 255U;
+                    const std::uint32_t g = (((color >> 8) & 0xFFu) * shade) / 255U;
+                    const std::uint32_t b = ((color & 0xFFu) * shade) / 255U;
+                    pattern[static_cast<std::size_t>(y) * kPatternWidth + x] =
+                        0xFF000000u | (r << 16) | (g << 8) | b;
+                }
+            }
+            const std::uint32_t markerX = (frameIndex * 8U) % (kPatternWidth - 24U);
+            for (std::uint32_t y = 0; y < 24U; ++y) {
+                for (std::uint32_t x = 0; x < 24U; ++x) {
+                    pattern[static_cast<std::size_t>(8U + y) * kPatternWidth + markerX + x] =
+                        0xFFFFFFFFu;
+                }
+            }
+            framebuffer_->presentGuestBuffer(pattern.data(), kPatternWidth, kPatternHeight);
+            ++framePresentCount_;
+            ++patternCount_;
+            if (patternCount_ == 1U || (patternCount_ % 60U) == 0U) {
+                addLog("[FB] CairnFramePattern(frame=" + std::to_string(frameIndex) + ") #" +
+                       std::to_string(patternCount_));
+            }
+            finishStdCall(esp, returnAddress, 4, 1);
             return result;
         }
         default:

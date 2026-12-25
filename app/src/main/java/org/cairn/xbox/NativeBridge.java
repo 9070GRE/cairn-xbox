@@ -32,4 +32,32 @@ public final class NativeBridge {
 
     // Fills a preallocated long[4] with {running ? 1 : 0, steps, eip, eax}.
     public static native void nativeGetRunProgress(long[] out);
+
+    // --- Phase 4: live RuntimeSession, XID input HLE, guest framebuffer ---
+
+    // Loads an .xbe or .xiso/.iso game file into a live RuntimeSession
+    // (XID input HLE + guest framebuffer attached). Returns true if loaded.
+    public static native boolean nativeStartSessionFd(int fd, long fileSize, String displayName);
+
+    // Advances the live session by up to maxSteps guest steps. Returns true
+    // while still running. outProgress receives {running, steps, eip, eax,
+    // kernelCalls} when it has at least 4 (or 5) elements.
+    public static native boolean nativeStepSession(int maxSteps, long[] outProgress);
+
+    // Safely stops the live session.
+    public static native void nativeStopSession();
+
+    // Accumulated DbgPrint/[HLE]/[XID]/[FB]/[SESSION] console text.
+    public static native String nativeGetSessionLog();
+
+    // Applies video/quality settings: scalePreset 0..3 (0.5x..2.25x),
+    // renderer 0..2 (GLES3/Vulkan/GLES2), frameSkip 0..3 (Off/Auto/1/2),
+    // frameInterp, filterMode 0..2 (Nearest/Bilinear/Sharpen), widescreen.
+    public static native void nativeApplyVideoSettings(int scalePreset, int renderer, int frameSkip,
+                                                       boolean frameInterp, int filterMode, boolean widescreen);
+
+    // Renders one display frame into a caller-reused ARGB array (width x height):
+    // guest framebuffer when active, otherwise the live status screen, with
+    // frame interpolation and the selected output filter applied.
+    public static native void nativeRenderFrame(int[] outArgb, int width, int height, long frameIndex);
 }

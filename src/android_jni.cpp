@@ -1,6 +1,7 @@
 #include <jni.h>
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -9,6 +10,7 @@
 #include "cairn/inspect.hpp"
 #include "cairn/reader.hpp"
 #include "cairn/runtime.hpp"
+#include "cairn/video_settings.hpp"
 
 #ifndef CAIRN_VERSION
 #define CAIRN_VERSION "0.1.0-dev"
@@ -46,13 +48,44 @@ std::string g_lastTitle;
 std::string g_lastExitReason;
 std::uint32_t g_lastKernelCalls = 0;
 
+// Phase-4 live session state. Lock order (never inverted):
+//   g_sessionMutex -> g_framebufferMutex -> g_runMetaMutex
+std::mutex g_sessionMutex;
+std::unique_ptr<cairn::RuntimeSession> g_session;
+std::string g_sessionLogText;
+
+// Guest-driven output framebuffer (kept separate from the diagnostic status
+// framebuffer). presentGuestBuffer() fills it from the XID/frame HLE hooks.
+cairn::Framebuffer g_guestFramebuffer;
+
+// Active video/quality settings applied from the Android settings dialog.
+cairn::VideoSettings g_videoSettings;
+
+void appendNewSessionLogsLocked() {
+    if (!g_session) {
+        return;
+    }
+    for (const std::string& line : g_session->drainNewLogs()) {
+        g_sessionLogText += line;
+        g_sessionLogText += '\n';
+    }
+}
+
+void storeSessionProgressLocked(bool running) {
+    const cairn::RunProgress& p = g_session->progress();
+    g_runProgress.running.store(running);
+    g_runProgress.steps.store(p.steps.load());
+    g_runProgress.eip.store(p.eip.load());
+    g_runProgress.eax.store(p.eax.load());
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_cairn_xbox_NativeBridge_nativeStatus(JNIEnv* env, jclass /* clazz */) {
     const std::string status =
         "Cairn native core " CAIRN_VERSION
-        " loaded; phase 3 display, input backend, and virtual controller ready.";
+        " loaded; phase 4 live session, XID input, guest framebuffer, and video settings ready.";
     return env->NewStringUTF(status.c_str());
 }
 
@@ -233,4 +266,254 @@ Java_org_cairn_xbox_NativeBridge_nativeGetRunProgress(JNIEnv* env,
     values[2] = static_cast<jlong>(g_runProgress.eip.load());
     values[3] = static_cast<jlong>(g_runProgress.eax.load());
     env->SetLongArrayRegion(out, 0, 4, values);
+}
+
+// --- Phase 4: live RuntimeSession, XID input HLE, guest framebuffer, video ---
+
+// Loads an .xbe or .xiso/.iso game file into a live RuntimeSession. The file
+// descriptor is only read during this call (sections are copied into guest
+// RAM), so Java may close it as soon as start returns. Returns true if the
+// image loaded and the session is running.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeStartSessionFd(JNIEnv* env,
+                                                      jclass /* clazz */,
+                                                      jint fd,
+                                                      jlong fileSize,
+                                                      jstring displayName) {
+    const std::string name = jstringToStd(env, displayName);
+    const std::uint64_t fallbackSize =
+        fileSize > 0 ? static_cast<std::uint64_t>(fileSize) : 0ULL;
+    cairn::FdReader reader(static_cast<int>(fd), fallbackSize);
+
+    std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+    if (g_session && g_session->isRunning()) {
+        g_session->stop();
+        appendNewSessionLogsLocked();
+    }
+    g_session.reset();
+    g_sessionLogText.clear();
+    {
+        std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
+        g_guestFramebuffer.setGuestActive(false);
+        g_guestFramebuffer.setFrameInterpolation(g_videoSettings.frameInterp);
+        g_guestFramebuffer.clear(0xFF000000u);
+    }
+    {
+        std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+        g_lastTitle = name;
+        g_lastExitReason.clear();
+        g_lastKernelCalls = 0;
+    }
+    g_runProgress.running.store(false);
+    g_runProgress.steps.store(0);
+    g_runProgress.eip.store(0);
+    g_runProgress.eax.store(0);
+
+    if (!reader.isOpen()) {
+        g_sessionLogText = "[SESSION] load_error: failed to duplicate or stat the file descriptor\n";
+        std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+        g_lastExitReason = "load_error";
+        return JNI_FALSE;
+    }
+
+    auto session = std::make_unique<cairn::RuntimeSession>();
+    session->attachInput(&g_inputState);
+    session->attachFramebuffer(&g_guestFramebuffer);
+    std::string error;
+    if (!session->start(reader, name, &error)) {
+        g_sessionLogText = "[SESSION] load_error: " +
+                           (error.empty() ? std::string("failed to load image") : error) + "\n";
+        std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+        g_lastTitle = name;
+        g_lastExitReason = session->result().exitReason.empty()
+                               ? std::string("load_error")
+                               : session->result().exitReason;
+        g_lastKernelCalls = 0;
+        return JNI_FALSE;
+    }
+
+    {
+        std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+        g_lastTitle = session->result().title.empty() ? name : session->result().title;
+        g_lastExitReason.clear();
+        g_lastKernelCalls = 0;
+    }
+    g_runProgress.running.store(true);
+    g_runProgress.steps.store(0);
+    g_runProgress.eip.store(session->progress().eip.load());
+    g_runProgress.eax.store(0);
+    g_session = std::move(session);
+    return JNI_TRUE;
+}
+
+// Advances the live session by up to maxSteps guest steps. Returns true while
+// the session is still running. outProgress (length >= 4) receives
+// {running ? 1 : 0, steps, eip, eax}; a length >= 5 also receives kernelCalls.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeStepSession(JNIEnv* env,
+                                                   jclass /* clazz */,
+                                                   jint maxSteps,
+                                                   jlongArray outProgress) {
+    bool running = false;
+    std::uint64_t steps = 0;
+    std::uint64_t kernelCalls = 0;
+    std::uint32_t eip = 0;
+    std::uint32_t eax = 0;
+    {
+        std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+        if (g_session) {
+            const bool wasRunning = g_session->isRunning();
+            {
+                std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
+                running = g_session->step(maxSteps > 0 ? static_cast<std::uint32_t>(maxSteps) : 1U);
+            }
+            appendNewSessionLogsLocked();
+            const cairn::RunProgress& p = g_session->progress();
+            steps = p.steps.load();
+            eip = p.eip.load();
+            eax = p.eax.load();
+            const cairn::RunResult& r = g_session->result();
+            kernelCalls = r.kernelCalls;
+            storeSessionProgressLocked(running);
+            if (wasRunning && !running) {
+                std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+                g_lastExitReason = r.exitReason;
+                g_lastKernelCalls = static_cast<std::uint32_t>(r.kernelCalls);
+                std::string summary = "[SESSION] exit=" + r.exitReason +
+                                      " steps=" + std::to_string(r.steps);
+                if (!r.error.empty()) {
+                    summary += " error=" + r.error;
+                }
+                g_sessionLogText += summary;
+                g_sessionLogText += '\n';
+            }
+        }
+    }
+    if (outProgress != nullptr) {
+        const jsize length = env->GetArrayLength(outProgress);
+        if (length >= 4) {
+            jlong values[5] = {
+                running ? 1 : 0,
+                static_cast<jlong>(steps),
+                static_cast<jlong>(eip),
+                static_cast<jlong>(eax),
+                static_cast<jlong>(kernelCalls),
+            };
+            env->SetLongArrayRegion(outProgress, 0, length >= 5 ? 5 : 4, values);
+        }
+    }
+    return running ? JNI_TRUE : JNI_FALSE;
+}
+
+// Safely stops the live session (called on Exit / onDestroy / surface loss).
+extern "C" JNIEXPORT void JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeStopSession(JNIEnv* /* env */,
+                                                   jclass /* clazz */) {
+    std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+    if (!g_session) {
+        return;
+    }
+    const bool wasRunning = g_session->isRunning();
+    g_session->stop();
+    appendNewSessionLogsLocked();
+    const cairn::RunResult& r = g_session->result();
+    g_runProgress.running.store(false);
+    g_runProgress.steps.store(r.steps);
+    g_runProgress.eip.store(r.eip);
+    g_runProgress.eax.store(r.eax);
+    if (wasRunning) {
+        std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+        g_lastExitReason = r.exitReason;
+        g_lastKernelCalls = static_cast<std::uint32_t>(r.kernelCalls);
+        g_sessionLogText += "[SESSION] exit=" + r.exitReason +
+                            " steps=" + std::to_string(r.steps) + "\n";
+    }
+}
+
+// Returns the accumulated DbgPrint/[HLE]/[XID]/[FB]/[SESSION] log text.
+extern "C" JNIEXPORT jstring JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeGetSessionLog(JNIEnv* env,
+                                                     jclass /* clazz */) {
+    std::string text;
+    {
+        std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+        text = g_sessionLogText;
+    }
+    return env->NewStringUTF(text.c_str());
+}
+
+// Applies the video/quality settings from the Android dialog. The internal
+// software framebuffers stay 640x480; the Java side reallocates the output
+// pixel array / Bitmap only when the selected target size actually changes.
+extern "C" JNIEXPORT void JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeApplyVideoSettings(JNIEnv* /* env */,
+                                                          jclass /* clazz */,
+                                                          jint scalePreset,
+                                                          jint renderer,
+                                                          jint frameSkip,
+                                                          jboolean frameInterp,
+                                                          jint filterMode,
+                                                          jboolean widescreen) {
+    const cairn::VideoSettings settings = cairn::videoSettingsFromInts(
+        static_cast<int>(scalePreset), static_cast<int>(renderer), static_cast<int>(frameSkip),
+        frameInterp != JNI_FALSE, static_cast<int>(filterMode), widescreen != JNI_FALSE);
+    std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
+    g_videoSettings = settings;
+    g_statusFramebuffer.setFrameInterpolation(settings.frameInterp);
+    g_guestFramebuffer.setFrameInterpolation(settings.frameInterp);
+}
+
+// Renders one display frame into the caller-reused ARGB array (width x height):
+// the guest framebuffer when guest output is active, otherwise the live status
+// screen, followed by frame interpolation (when enabled) and the selected
+// Nearest / Bilinear / Sharpen output filter.
+extern "C" JNIEXPORT void JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeRenderFrame(JNIEnv* env,
+                                                   jclass /* clazz */,
+                                                   jintArray outArgb,
+                                                   jint width,
+                                                   jint height,
+                                                   jlong frameIndex) {
+    if (outArgb == nullptr || width <= 0 || height <= 0 || width > 4096 || height > 4096) {
+        return;
+    }
+    const jsize length = env->GetArrayLength(outArgb);
+    const long long needed = static_cast<long long>(width) * static_cast<long long>(height);
+    if (needed <= 0 || static_cast<long long>(length) < needed) {
+        return;
+    }
+    jint* elements = env->GetIntArrayElements(outArgb, nullptr);
+    if (elements == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
+        const cairn::VideoSettings settings = g_videoSettings;
+        const cairn::Framebuffer* source = &g_statusFramebuffer;
+        if (g_guestFramebuffer.guestActive()) {
+            source = &g_guestFramebuffer;
+        } else {
+            cairn::StatusFrameInfo info;
+            info.running = g_runProgress.running.load();
+            info.steps = g_runProgress.steps.load();
+            info.eip = g_runProgress.eip.load();
+            info.eax = g_runProgress.eax.load();
+            info.frameIndex = frameIndex >= 0 ? static_cast<std::uint64_t>(frameIndex) : 0ULL;
+            info.video = settings;
+            {
+                std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+                info.title = g_lastTitle;
+                info.exitReason = g_lastExitReason;
+                info.kernelCalls = g_lastKernelCalls;
+            }
+            cairn::renderStatusFrame(g_statusFramebuffer, info, g_inputState.getState());
+            if (settings.frameInterp) {
+                g_statusFramebuffer.blendWithPrevious();
+            }
+        }
+        source->copyScaledToFiltered(reinterpret_cast<std::uint32_t*>(elements),
+                                     static_cast<int>(width), static_cast<int>(height),
+                                     settings.filter);
+    }
+    env->ReleaseIntArrayElements(outArgb, elements, 0);
 }

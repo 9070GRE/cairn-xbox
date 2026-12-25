@@ -131,6 +131,7 @@ const char* exitReasonToString(ExitReason reason) noexcept {
         case ExitReason::UnimplementedKernelCall: return "unimplemented_kernel_call";
         case ExitReason::Breakpoint: return "breakpoint";
         case ExitReason::LoadError: return "load_error";
+        case ExitReason::Stopped: return "stopped";
         default: return "error";
     }
 }

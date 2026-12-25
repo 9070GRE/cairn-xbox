@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   게임 파일 추가"</string>
     <string name="supported_types">"XBE 실행 파일   •   XISO 디스크 이미지   •   ISO 디스크 덤프"</string>
     <string name="library_heading">"게임 라이브러리  ·  %1$d"</string>
-    <string name="native_status">"Cairn 네이티브 코어 %1$s 로드됨; 3단계 화면·입력 백엔드·가상 컨트롤러 준비 완료."</string>
+    <string name="native_status">"Cairn 네이티브 코어 %1$s 로드됨; 4단계 실시간 세션·XID 입력·게스트 프레임버퍼·비디오 설정 준비 완료."</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"아직 게임이 없습니다"</string>
@@ -73,7 +73,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: 없음\n"</string>
     <string name="dialog_status_parsed">"파싱됨"</string>
     <string name="dialog_status_failed">"실패"</string>
-    <string name="dialog_phase2_notice">"\n3단계 안내: 실행을 누르면 640×480 SurfaceView 플레이어가 열리며 가상 터치 컨트롤러, 물리 USB/블루투스 패드 지원, 반투명 CAIRNX 퀵 메뉴를 사용할 수 있습니다. 상용 게임의 3D 그래픽과 오디오는 다음 단계에서 구현됩니다."</string>
+    <string name="dialog_phase2_notice">"\n4단계 안내: 실행을 누르면 실시간 RuntimeSession 플레이어가 열리며 가상 터치 컨트롤러, 물리 USB/블루투스 패드 지원, 퀵 메뉴와 비디오/화질 설정(0.5x~1080p, 16:9 와이드, 프레임 스킵·보간, Nearest/Bilinear/Sharpen 필터)을 사용할 수 있습니다. 상용 NV2A 3D 그래픽과 오디오는 아직 미구현입니다."</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"선택한 게임 파일"</string>
@@ -128,4 +128,36 @@
     <string name="hud_line_regs">"EIP %1$s  EAX %2$s"</string>
     <string name="hud_input_prefix">"입력: %1$s"</string>
     <string name="hud_input_none">"없음"</string>
+
+    <!-- 4단계 비디오·화질 설정 -->
+    <string name="quick_menu_video">"🎬 비디오 / 화질 설정"</string>
+    <string name="video_dialog_title">"비디오 / 화질 설정"</string>
+    <string name="video_scale_label">"해상도 스케일: %1$s"</string>
+    <string name="video_scale_0">"0.5x (240p)"</string>
+    <string name="video_scale_1">"1x (480p)"</string>
+    <string name="video_scale_2">"1.5x (720p)"</string>
+    <string name="video_scale_3">"2.25x (1080p)"</string>
+    <string name="video_widescreen_label">"와이드 16:9: %1$s"</string>
+    <string name="video_on">"켜짐"</string>
+    <string name="video_off">"꺼짐"</string>
+    <string name="video_renderer_label">"렌더러: %1$s"</string>
+    <string name="video_renderer_gles3">"OpenGL ES 3.0 (권장)"</string>
+    <string name="video_renderer_vulkan">"Vulkan"</string>
+    <string name="video_renderer_gles2">"OpenGL ES 2.0 (구형 폴백)"</string>
+    <string name="video_renderer_notice">"※ 현재는 640×480 소프트웨어 프레임버퍼로 출력하며, NV2A 하드웨어 셰이더 파이프라인은 추후 연결됩니다."</string>
+    <string name="video_frameskip_label">"프레임 스킵: %1$s"</string>
+    <string name="video_frameskip_off">"OFF"</string>
+    <string name="video_frameskip_auto">"Auto"</string>
+    <string name="video_frameskip_one">"1"</string>
+    <string name="video_frameskip_two">"2"</string>
+    <string name="video_interp_label">"프레임 보간: %1$s"</string>
+    <string name="video_interp_off">"OFF (기본)"</string>
+    <string name="video_interp_on">"ON (입력 지연 주의)"</string>
+    <string name="video_filter_label">"화면/텍스처 필터: %1$s"</string>
+    <string name="video_filter_nearest">"Nearest"</string>
+    <string name="video_filter_bilinear">"Bilinear"</string>
+    <string name="video_filter_sharpen">"Sharpen"</string>
+    <string name="hud_line_video">"화질 %1$s  ·  %2$s"</string>
+    <string name="session_console_header">"실시간 세션  ·  %1$s"</string>
+    <string name="error_session_start">"이 파일의 실시간 세션을 시작하지 못했습니다."</string>
 </resources>

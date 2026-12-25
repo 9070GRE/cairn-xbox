@@ -22,6 +22,7 @@ enum class ExitReason {
     UnimplementedKernelCall,
     Breakpoint,
     LoadError,
+    Stopped,  // live RuntimeSession stopped by the host (stop())
 };
 
 [[nodiscard]] const char* exitReasonToString(ExitReason reason) noexcept;

@@ -10,7 +10,7 @@
     <string name="add_game_file">"＋   ゲームファイルを追加"</string>
     <string name="supported_types">"XBE 実行ファイル   •   XISO ディスクイメージ   •   ISO ディスクダンプ"</string>
     <string name="library_heading">"ゲームライブラリ  ·  %1$d"</string>
-    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。フェーズ3の画面・入力バックエンド・仮想コントローラーの準備ができました。"</string>
+    <string name="native_status">"Cairn ネイティブコア %1$s を読み込み済み。フェーズ 4 のリアルタイムセッション・XID 入力・ゲストフレームバッファ・ビデオ設定の準備ができました。"</string>
 
     <!-- Empty state -->
     <string name="empty_headline">"ゲームはまだありません"</string>
@@ -73,7 +73,7 @@
     <string name="dialog_line_default_xbe_missing">"default.xbe: 見つかりません\n"</string>
     <string name="dialog_status_parsed">"解析済み"</string>
     <string name="dialog_status_failed">"失敗"</string>
-    <string name="dialog_phase2_notice">"\nフェーズ 3 の案内: 実行を押すと 640×480 の SurfaceView プレーヤーが開き、仮想タッチコントローラー、物理 USB/Bluetooth パッド対応、半透明の CAIRNX クイックメニューが使えます。市販ゲームの 3D グラフィックとオーディオは次の段階で実装予定です。"</string>
+    <string name="dialog_phase2_notice">"\nフェーズ 4 の案内: 実行を押すとリアルタイム RuntimeSession プレーヤーが開き、仮想タッチコントローラー、物理 USB/Bluetooth パッド対応、クイックメニュー、ビデオ/画質設定（0.5x〜1080p、16:9 ワイド、フレームスキップ、フレーム補間、Nearest/Bilinear/Sharpen フィルター）が使えます。商用 NV2A 3D グラフィックとオーディオは未実装です。"</string>
 
     <!-- Fallbacks -->
     <string name="fallback_selected_file">"選択されたゲームファイル"</string>
@@ -128,4 +128,36 @@
     <string name="hud_line_regs">"EIP %1$s  EAX %2$s"</string>
     <string name="hud_input_prefix">"入力: %1$s"</string>
     <string name="hud_input_none">"なし"</string>
+
+    <!-- フェーズ 4 ビデオ・画質設定 -->
+    <string name="quick_menu_video">"🎬 ビデオ / 画質設定"</string>
+    <string name="video_dialog_title">"ビデオ / 画質設定"</string>
+    <string name="video_scale_label">"解像度スケール: %1$s"</string>
+    <string name="video_scale_0">"0.5x (240p)"</string>
+    <string name="video_scale_1">"1x (480p)"</string>
+    <string name="video_scale_2">"1.5x (720p)"</string>
+    <string name="video_scale_3">"2.25x (1080p)"</string>
+    <string name="video_widescreen_label">"ワイド 16:9: %1$s"</string>
+    <string name="video_on">"オン"</string>
+    <string name="video_off">"オフ"</string>
+    <string name="video_renderer_label">"レンダラー: %1$s"</string>
+    <string name="video_renderer_gles3">"OpenGL ES 3.0 (推奨)"</string>
+    <string name="video_renderer_vulkan">"Vulkan"</string>
+    <string name="video_renderer_gles2">"OpenGL ES 2.0 (旧式フォールバック)"</string>
+    <string name="video_renderer_notice">"※ 現在は 640×480 のソフトウェアフレームバッファ出力段階で、NV2A ハードウェアシェーダーパイプラインは今後接続されます。"</string>
+    <string name="video_frameskip_label">"フレームスキップ: %1$s"</string>
+    <string name="video_frameskip_off">"OFF"</string>
+    <string name="video_frameskip_auto">"自動"</string>
+    <string name="video_frameskip_one">"1"</string>
+    <string name="video_frameskip_two">"2"</string>
+    <string name="video_interp_label">"フレーム補間: %1$s"</string>
+    <string name="video_interp_off">"OFF (既定)"</string>
+    <string name="video_interp_on">"ON (入力遅延に注意)"</string>
+    <string name="video_filter_label">"画面/テクスチャフィルター: %1$s"</string>
+    <string name="video_filter_nearest">"Nearest"</string>
+    <string name="video_filter_bilinear">"Bilinear"</string>
+    <string name="video_filter_sharpen">"Sharpen"</string>
+    <string name="hud_line_video">"画質 %1$s  ·  %2$s"</string>
+    <string name="session_console_header">"リアルタイムセッション  ·  %1$s"</string>
+    <string name="error_session_start">"このファイルのリアルタイムセッションを開始できませんでした。"</string>
 </resources>
