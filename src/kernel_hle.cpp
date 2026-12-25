@@ -913,6 +913,84 @@ std::uint64_t KernelHle::suppressedRepeatLogs() const noexcept {
     return total;
 }
 
+// --- Phase-21 hot-path HLE log throttling -----------------------------------
+
+namespace {
+
+const char* hotLogLabel(KernelHle::HotLogKind kind) noexcept {
+    switch (kind) {
+        case KernelHle::HotLogKind::XidRead: return "[XID] CairnXidRead";
+        case KernelHle::HotLogKind::AudioSubmit: return "[AUDIO] CairnAudioSubmit";
+        case KernelHle::HotLogKind::AudioTone: return "[AUDIO] CairnAudioTone";
+        case KernelHle::HotLogKind::PerfCounter: return "[HLE] KeQueryPerformanceCounter";
+        case KernelHle::HotLogKind::InterruptTime: return "[HLE] KeQueryInterruptTime";
+        case KernelHle::HotLogKind::StallExecution: return "[HLE] KeStallExecutionProcessor";
+        case KernelHle::HotLogKind::DelayThread: return "[HLE] KeDelayExecutionThread";
+        case KernelHle::HotLogKind::WaitSingleEx: return "[HLE] NtWaitForSingleObjectEx";
+        case KernelHle::HotLogKind::WaitMultipleEx: return "[HLE] NtWaitForMultipleObjectsEx";
+        default: return "[HLE] hot log";
+    }
+}
+
+}  // namespace
+
+std::uint32_t KernelHle::hotLogSummaryInterval(HotLogKind kind) noexcept {
+    switch (kind) {
+        case HotLogKind::XidRead:
+            // The Input Demo polls XID every ~100 guest steps (~19k calls per
+            // host second); one summary per 4096 folded calls keeps 10,000
+            // polls at 3 verbatim + 2 summary lines.
+            return 4096U;
+        case HotLogKind::AudioSubmit:
+        case HotLogKind::AudioTone:
+            return 60U;  // a 60 Hz audio feeder folds one line per second
+        default:
+            return 256U;
+    }
+}
+
+bool KernelHle::throttleHotLog(HotLogKind kind) {
+    const auto index = static_cast<std::size_t>(kind);
+    if (index >= static_cast<std::size_t>(HotLogKind::KindCount)) {
+        return true;
+    }
+    ++hotLogTotals_[index];
+    if (hotLogTotals_[index] <= kHotLogFirstVerbatim) {
+        return true;  // first few calls keep their detailed line
+    }
+    ++hotLogPending_[index];
+    if (hotLogPending_[index] >= hotLogSummaryInterval(kind)) {
+        addLog(std::string(hotLogLabel(kind)) + " summary: " +
+               std::to_string(hotLogPending_[index]) + " calls folded");
+        hotLogPending_[index] = 0;
+        ++hotLogSummaries_;
+    }
+    return false;
+}
+
+void KernelHle::flushHotLogSummaries() {
+    for (std::size_t i = 0; i < static_cast<std::size_t>(HotLogKind::KindCount); ++i) {
+        if (hotLogPending_[i] == 0U) {
+            continue;
+        }
+        const auto kind = static_cast<HotLogKind>(i);
+        addLog(std::string(hotLogLabel(kind)) + " summary: " +
+               std::to_string(hotLogPending_[i]) + " calls folded");
+        hotLogPending_[i] = 0;
+        ++hotLogSummaries_;
+    }
+}
+
+std::uint64_t KernelHle::suppressedHotLogs() const noexcept {
+    std::uint64_t total = 0;
+    for (const std::uint64_t count : hotLogTotals_) {
+        if (count > kHotLogFirstVerbatim) {
+            total += count - kHotLogFirstVerbatim;
+        }
+    }
+    return total;
+}
+
 void KernelHle::addDbgPrintOutput(const std::string& output) {
     std::size_t start = 0;
     while (start < output.size()) {
@@ -1982,11 +2060,13 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 tickCount_ += delta100ns / 10000ULL;
                 lastPerformanceCounter_ += (delta100ns * kXboxPerformanceFrequency) / 10000000ULL;
             }
-            addLog("[HLE] KeDelayExecutionThread(mode=" + std::to_string(waitMode) +
-                   ", alertable=" + std::to_string(alertable) + ", interval=" +
-                   (hasInterval ? std::to_string(interval) : std::string("NULL")) +
-                   ") -> STATUS_SUCCESS (non-blocking stub, advanced " +
-                   std::to_string(delta100ns / 10000ULL) + " ms)");
+            if (throttleHotLog(HotLogKind::DelayThread)) {
+                addLog("[HLE] KeDelayExecutionThread(mode=" + std::to_string(waitMode) +
+                       ", alertable=" + std::to_string(alertable) + ", interval=" +
+                       (hasInterval ? std::to_string(interval) : std::string("NULL")) +
+                       ") -> STATUS_SUCCESS (non-blocking stub, advanced " +
+                       std::to_string(delta100ns / 10000ULL) + " ms)");
+            }
             finishStdCall(esp, returnAddress, 12, kStatusSuccess);
             // Phase 13: cooperatively yield to another runnable guest thread
             // (Sleep() in nxdk goes through KeDelayExecutionThread).
@@ -1997,7 +2077,9 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
         }
         case kOrdinalKeQueryPerformanceCounter: {
             const std::uint64_t counter = performanceCounterNow();
-            addLog("[HLE] KeQueryPerformanceCounter() -> " + std::to_string(counter));
+            if (throttleHotLog(HotLogKind::PerfCounter)) {
+                addLog("[HLE] KeQueryPerformanceCounter() -> " + std::to_string(counter));
+            }
             finishStdCall64(esp, returnAddress, 0, counter);
             return result;
         }
@@ -2340,7 +2422,9 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             // so time-based guest loops make progress.
             systemTime_ += 10000ULL;
             const std::uint64_t value = systemTime_;
-            addLog("[HLE] KeQueryInterruptTime() -> " + std::to_string(value));
+            if (throttleHotLog(HotLogKind::InterruptTime)) {
+                addLog("[HLE] KeQueryInterruptTime() -> " + std::to_string(value));
+            }
             finishStdCall64(esp, returnAddress, 0, value);
             return result;
         }
@@ -2354,8 +2438,10 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             systemTime_ += capped * 10ULL;  // 1 us = 10 x 100 ns
             tickCount_ += capped / 1000ULL;
             lastPerformanceCounter_ += (capped * kXboxPerformanceFrequency) / 1000000ULL;
-            addLog("[HLE] KeStallExecutionProcessor(" + std::to_string(microseconds) +
-                   " us) -> advanced guest time (non-blocking stub)");
+            if (throttleHotLog(HotLogKind::StallExecution)) {
+                addLog("[HLE] KeStallExecutionProcessor(" + std::to_string(microseconds) +
+                       " us) -> advanced guest time (non-blocking stub)");
+            }
             finishStdCall(esp, returnAddress, 4, 0);
             return result;
         }
@@ -3145,8 +3231,14 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                     return result;
                 }
             }
-            addLog("[XID] CairnXidRead(" + hex32(out) + ") -> " +
-                   (input_ != nullptr ? gamepadSummary(state) : std::string("no input attached")));
+            // Phase 21: the Input Demo polls CairnXidRead in a tight loop
+            // (~978k lines on the Galaxy A15). Only the first 3 calls build
+            // the detailed line; later calls are folded with integer counters
+            // only (no std::string / snprintf allocation per call).
+            if (throttleHotLog(HotLogKind::XidRead)) {
+                addLog("[XID] CairnXidRead(" + hex32(out) + ") -> " +
+                       (input_ != nullptr ? gamepadSummary(state) : std::string("no input attached")));
+            }
             finishStdCall(esp, returnAddress, 4, input_ != nullptr ? 1u : 0u);
             return result;
         }
@@ -3308,9 +3400,11 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 written = audio_->writeSamples(resampled.data(), resampled.size() / kAudioChannels);
             }
             ++audioSubmitCount_;
-            addLog("[AUDIO] CairnAudioSubmit(frames=" + std::to_string(frames) + ", rate=" +
-                   std::to_string(sampleRate) + ") -> " + std::to_string(written) +
-                   " frames @48kHz");
+            if (throttleHotLog(HotLogKind::AudioSubmit)) {
+                addLog("[AUDIO] CairnAudioSubmit(frames=" + std::to_string(frames) + ", rate=" +
+                       std::to_string(sampleRate) + ") -> " + std::to_string(written) +
+                       " frames @48kHz");
+            }
             finishStdCall(esp, returnAddress, 12, static_cast<std::uint32_t>(written));
             return result;
         }
@@ -3340,8 +3434,10 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             apu_.setSampleRate(kAudioSampleRate);
             const std::size_t written = audio_->generateTestTone(freq, duration);
             ++audioToneCount_;
-            addLog("[AUDIO] CairnAudioTone(freq=" + std::to_string(freq) + " Hz, ms=" +
-                   std::to_string(duration) + ") -> " + std::to_string(written) + " frames");
+            if (throttleHotLog(HotLogKind::AudioTone)) {
+                addLog("[AUDIO] CairnAudioTone(freq=" + std::to_string(freq) + " Hz, ms=" +
+                       std::to_string(duration) + ") -> " + std::to_string(written) + " frames");
+            }
             finishStdCall(esp, returnAddress, 8, static_cast<std::uint32_t>(written));
             return result;
         }
@@ -3765,7 +3861,9 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             (void)alertable;
             (void)timeoutPtr;
             (void)extra;
-            addLog("[HLE] NtWaitForSingleObjectEx(" + hex32(handle) + ") -> success (stub)");
+            if (throttleHotLog(HotLogKind::WaitSingleEx)) {
+                addLog("[HLE] NtWaitForSingleObjectEx(" + hex32(handle) + ") -> success (stub)");
+            }
             finishStdCall(esp, returnAddress, 16, kStatusSuccess);
             return result;
         }
@@ -3775,8 +3873,10 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 !readArg(3, alertable) || !readArg(4, timeoutPtr)) {
                 return result;
             }
-            addLog("[HLE] NtWaitForMultipleObjectsEx(count=" + std::to_string(count) +
-                   ") -> success (stub)");
+            if (throttleHotLog(HotLogKind::WaitMultipleEx)) {
+                addLog("[HLE] NtWaitForMultipleObjectsEx(count=" + std::to_string(count) +
+                       ") -> success (stub)");
+            }
             finishStdCall(esp, returnAddress, 20, kStatusSuccess);
             return result;
         }

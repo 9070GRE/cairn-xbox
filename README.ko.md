@@ -7,11 +7,18 @@
 [![Original Xbox](https://img.shields.io/badge/platform-original%20Xbox-107C10?logo=xbox&logoColor=white)](#현재-동작-범위)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Languages: EN / KO / ZH / JA](https://img.shields.io/badge/languages-EN%20%7C%20KO%20%7C%20ZH%20%7C%20JA-orange)](#지원-언어)
-[![Status: Phase 20](https://img.shields.io/badge/status-phase%2020-green)](#현재-동작-범위)
+[![Status: Phase 21](https://img.shields.io/badge/status-phase%2021-green)](#현재-동작-범위)
 
 CAIRNX(네이티브 코어와 CLI 이름은 `cairn`)는 **초대 Xbox(2001)** 용 실험적 에뮬레이터로, RAM과 CPU가 넉넉하지 않은 **저사양 Android 스마트폰**을 위해 만들어졌습니다. PPSSPP를 닮은 어두운 UI, 가벼운 게임 라이브러리, 간단한 APK 설치, 4개 국어(English, 한국어, 简体中文, 日本語), 그리고 `org.cairn.xbox` 애플리케이션 ID를 사용합니다.
 
-> **현재 상태:** 20단계 구현 완료. 14단계는 실제 외부 빌드 **nxdk** `samples/triangle` 3D 돌파로 Galaxy A15에서 확인했고, 15단계는 GPU IRQ/DPC 로그 억제·로그 상한·래스터라이저 핫패스 경량화·NV2A 레지스터 컴바이너 기초를 넣었습니다. 16단계는 15단계에서 폰이 느려진 원인(Android debug APK의 네이티브 라이브러리가 최적화 없이 빌드됨 → Android 타깃 **`-O2`** 강제)을 고치고 **진짜 Early-Z**, **컴바이너 판별 캐시**, 프리젠트/필터 fast path, **OpenGL ES 3.0 GPU 프리젠터**를 추가했습니다. 17단계는 **GLES 3.0 GPU 3D 드로우 콜 오프로드(1단계)**로 NV2A PGRAPH `CLEAR_SURFACE` 사각형과 디퓨즈/텍스처 0 삼각형을 프레임 드로리스트로 기록해 GPU 오프스크린 FBO에 렌더링하고 CPU 래스터라이저로 자동 폴백합니다. 18단계는 **17단계의 폰 프레임 저하(Galaxy A15에서 `FPS 3.5`)를 고칩니다**: nxdk 디버그 텍스트는 게스트가 프레임당 약 190~640개의 흰색 `CLEAR_SURFACE` 부분 사각형으로 그리는데 17단계는 사각형마다 스크리소드 `glClear`를 한 번씩 호출했습니다. 이제 GPU 3D 렌더러가 같은 상태의 인접 CLEAR를 **배치**해 한 번의 쿼드 드로우로 그리고(전체 화면 clear는 한 번의 빠른 `glClear` 유지), 같은 상태의 인접 삼각형도 한 번의 드로우로 묶으며, 스텝 스레드는 렌더 스레드에 세션 락을 양보합니다. 19단계는 18단계 Galaxy A15 스크린샷에서 보인 **GPU 3D FBO 화면의 상하 반전**을 고치고(게스트 행 0이 이제 FBO 행 0에 놓여 프리젠터의 v = 0 위쪽 샘플링과 일치), **30 / 60 FPS 상한** 설정(비디오/품질 설정)과 **1단계 텍스처 modulate/replace 레지스터 컴바이너** GPU 3D 오프로드를 추가합니다.
+> **현재 상태:** 21단계 구현 완료. 14단계는 실제 외부 빌드 **nxdk** `samples/triangle` 3D 돌파로 Galaxy A15에서 확인했고, 15단계는 GPU IRQ/DPC 로그 억제·로그 상한·래스터라이저 핫패스 경량화·NV2A 레지스터 컴바이너 기초를 넣었습니다. 16단계는 15단계에서 폰이 느려진 원인(Android debug APK의 네이티브 라이브러리가 최적화 없이 빌드됨 → Android 타깃 **`-O2`** 강제)을 고치고 **진짜 Early-Z**, **컴바이너 판별 캐시**, 프리젠트/필터 fast path, **OpenGL ES 3.0 GPU 프리젠터**를 추가했습니다. 17단계는 **GLES 3.0 GPU 3D 드로우 콜 오프로드(1단계)**로 NV2A PGRAPH `CLEAR_SURFACE` 사각형과 디퓨즈/텍스처 0 삼각형을 프레임 드로리스트로 기록해 GPU 오프스크린 FBO에 렌더링하고 CPU 래스터라이저로 자동 폴백합니다. 18단계는 **17단계의 폰 프레임 저하(Galaxy A15에서 `FPS 3.5`)를 고칩니다**: nxdk 디버그 텍스트는 게스트가 프레임당 약 190~640개의 흰색 `CLEAR_SURFACE` 부분 사각형으로 그리는데 17단계는 사각형마다 스크리소드 `glClear`를 한 번씩 호출했습니다. 이제 GPU 3D 렌더러가 같은 상태의 인접 CLEAR를 **배치**해 한 번의 쿼드 드로우로 그리고(전체 화면 clear는 한 번의 빠른 `glClear` 유지), 같은 상태의 인접 삼각형도 한 번의 드로우로 묶으며, 스텝 스레드는 렌더 스레드에 세션 락을 양보합니다. 19단계는 18단계 Galaxy A15 스크린샷에서 보인 **GPU 3D FBO 화면의 상하 반전**을 고치고(게스트 행 0이 이제 FBO 행 0에 놓여 프리젠터의 v = 0 위쪽 샘플링과 일치), **30 / 60 FPS 상한** 설정(비디오/품질 설정)과 **1단계 텍스처 modulate/replace 레지스터 컴바이너** GPU 3D 오프로드를 추가합니다.
+
+## 21단계 새 기능 (20단계 위에)
+
+- **21단계 (`v0.10.0-dev`) — XID 로그 폭주 박멸, 60 FPS 미세 스터터 완화, MCPX APU / AC'97 MMIO 기반**: v0.9.0-dev Galaxy A15 로그(`CAIRNX-Input-Demo.xbe`)는 `[SESSION] showing latest 399 log lines (978218 older lines trimmed)`에 전부 `[XID] CairnXidRead(0x00015800) -> none`이었습니다 — `[GPU3D]` 진단을 전부 밀어내고 매 폴링마다 문자열 포맷과 `SessionLogBuffer` 앞줄 트리밍으로 CPU를 갉아먹었습니다. 이제 `KernelHle::throttleHotLog()`가 처음 3회만 상세 로그를 남기고 이후에는 정수 카운터만 올립니다(폴링마다 `std::string`/`snprintf` 할당 0). 4096회마다 `[XID] CairnXidRead summary: 4096 calls folded`, 세션 종료 시 꼬리 요약(`RuntimeSession::finalize` → `flushHotLogSummaries()`). 호스트 프로브(`CAIRNX-Input-Demo.xbe`, 5,000스텝 배치로 2,000,000스텝): **XID 줄 18,868 → 7(상세 3 + 요약 4)**, 로그 드레인 + SessionLogBuffer 추가 **7.6 ms → 0.0 ms**; `CairnXidRead` 10,000회는 flush 전 5줄(꼬리 포함 6줄, ≤10). `CairnAudioSubmit`/`CairnAudioTone`도 3회 뒤 접기(60회마다 요약), 게스트 대기 루프에서 불리는 타이밍/대기 훅(`KeQueryPerformanceCounter`, `KeQueryInterruptTime`, `KeStallExecutionProcessor`, `KeDelayExecutionThread`, `NtWaitForSingleObjectEx`, `NtWaitForMultipleObjectsEx`)도 3회 뒤 접기(256회마다 요약). `CairnFramePresent`/`CairnFramePattern`은 이미 #1/#2 뒤 60회마다 로그. GPU IRQ/DPC 요약과 `triangle.xbe` 82줄 로그 해시 `0xCD92A07162DC2D04`는 그대로입니다.
+- **60 FPS 미세 스터터**: `PlayerActivity`가 **절대 마감 시각 격자**로 페이싱합니다(프레임마다 `Thread.sleep` 초과분이 누적되는 드리프트 제거). 프리젠트 자체가 디스플레이 파이프라인에서 막혔으면(`presentNs * 2 >= frameIntervalNs`, 예: `eglSwapBuffers`가 vsync 대기) 추가 수면 없이 격자를 다시 고정하고, 아니면 큰 몫만 `Thread.sleep`한 뒤 마지막 ≤1.2 ms를 스핀 대기합니다(`presenterPaced`, `spinGuardNs = 1_200_000`, 1프레임 넘게 밀리면 재고정). `tools/verify_pacing.py` 모델(600프레임, Android식 0.8~2.9 ms sleep 초과): 20단계 sleep-only → **더블 vsync 65프레임, 최대 표시 간격 33.33 ms**; 21단계 → **놓친 vsync 0, 16.667 ms 일정**. `GlesPresenter.holdLastGpuFrame()`은 같은 GPU 완성 프레임이 같은 필터/비율로 이미 화면에 있으면 `eglMakeCurrent`/GL 드로우/`eglSwapBuffers` 없이 즉시 반환해 스왑을 절반으로 줄입니다(유지 50%일 때 60 → 30회/s). `RuntimeSession::setStepYieldFlag()`로 렌더 스레드의 드로리스트 가져오기가 5,000스텝 `step()` 호출을 64 게스트 스텝마다 중단시킬 수 있습니다(`android_jni.cpp`가 `&g_renderFrameWaiting` 전달).
+- **v1.0.0을 향한 21단계 기능 — MCPX APU / AC'97 (ACI) MMIO 기반(1단계)**: 새 `McpxApu` 장치(`include/cairn/mcpx_apu.hpp`, `src/mcpx_apu.cpp`)를 `GuestMemory`(`attachApu`)와 `RuntimeSession::apu()`에 연결하고 시작할 때마다 리셋합니다. 주소 창과 레지스터 오프셋은 xboxdevwiki *Memory*/*ACI*와 xemu 참고 구현(`hw/xbox/mcpx/apu/apu_regs.h`, `apu.c`, `aci.c`, `hw/audio/ac97.c`)에서 확인했습니다: APU **0xFE800000~0xFE87FFFF**(0x80000; 0x20000바이트 메인 레지스터 파일, VP 0x20000·GP 0x30000·EP 0x50000 서브영역은 접근을 받고 0을 읽음) — `NV_PAPU_ISTS` 0x1000(W1C), `IEN` 0x1004, `FECTL` 0x1100(TRAPPED면 `FETINTSTS`, ISTS & IEN으로 GINTSTS 계산), `FENADDR` 0x115C, `FEDECMETH` 0x1300·`FEDECPARAM` 0x1304, `FEMEMADDR` 0x1324·`FEMEMDATA` 0x1334(게스트 메모리로 notify 매직 쓰기), `SECTL` 0x2000, `XGSCNT` 0x200C(60 Hz 가상 블랭크마다 25 APU 프레임 = 800샘플 증가), 보이스 베이스 `VPVADDR` 0x202C, `VPSGEADDR` 0x2030, `VPSSLADDR` 0x2034, `GPSADDR` 0x2040, `GPFADDR` 0x2044, `EPSADDR` 0x2048, `EPFADDR` 0x204C, 보이스 리스트 0x2054~0x2074, `GPRST` 0xFFFC; ACI **0xFEC00000~0xFEC00FFF** — AC'97 믹서 NAM 0x000~0x0FF(16비트 워드 레지스터; Sigmatel STAC9700 ID 0x8384/0x7600, Extended Audio ID 0x0809, 48 kHz 0xBB80, powerdown ready 0x000F, VRA/VRM 레이트 게이트, 리셋 레지스터 0x00)와 버스 마스터 NABM 0x100~0x17F(PCM In 0x100, PCM Out 0x110, Mic In 0x120, SPDIF Out 0x170; BDBAR/CIV/LVI/SR(DCH)/PICB/PIV/CR(RPBM, RR), GLOB_CNT 0x2C, GLOB_STA 0x30 — codec-ready 비트 8 항상 설정, CAS 0x34). 오디오 합성·VP 보이스 처리·GP/EP DSP·DMA 엔진은 아직 없고 기존 `AudioBuffer`/`CairnAudioSubmit`/`CairnAudioTone` 훅은 그대로입니다.
+- **테스트**: `cairn_tests` **6,761개 검사**(+204: CairnXidRead 10,000회 스로틀, 오디오/타이밍 접기, APU/AC'97 MMIO 읽기·쓰기·리셋·codec-ready·FEMEMDATA·IRQ, 세션 연결, 협력적 스텝 양보); 비트 동일 `triangle.xbe` 80M FB FNV `0xCD72D7837A8E2902`, RAM FNV `0x5DB455078989F8B9`, 로그 82줄 `0xCD92A07162DC2D04`; `hello.xbe` 20M `0xB31F5AC0E63223DB`; `tools/verify_pacing.py` 61/61, `tools/verify_ui_layout.py` 통과. 정직한 한계: CRNS 세이브 스테이트에 `McpxApu` 상태가 아직 포함되지 않고, 60 FPS 스터터 완화의 실기기 확인은 대기 중입니다.
 
 ## 20단계 새 기능 (19단계 위에)
 
@@ -76,7 +83,7 @@ CAIRNX(네이티브 코어와 CLI 이름은 `cairn`)는 **초대 Xbox(2001)** �
 | 실제 nxdk `samples/hello` (`hello.xbe`) | CRT + 게스트 스레드 + `XVideoSetMode` + `debugPrint`로 `Hello nxdk!` 23줄 렌더링(스크린샷 `downloads/CAIRNX-nxdk-hello-first-boot.png`) |
 | 자체 제작 데모 | `CAIRNX-Hello-Test`, `CAIRNX-ColorBar-Test`, `CAIRNX-NV2A-Demo`, `CAIRNX-VFS-Demo.xiso`, `CAIRNX-3D-Demo`, `CAIRNX-Audio-Demo`, `CAIRNX-Bench-Demo`, `CAIRNX-CRT-Demo`, `CAIRNX-SEH-TEB-Demo`, `CAIRNX-C-Homebrew-Demo` (릴리스에 올린 자체 제작 자산 10종, 전부 합성 테스트 이미지) |
 | Phase 18 GPU 3D 오프로드 (Galaxy A15) | 실제 Mali-G57 MC2에서 배치 동작 확인: HUD `FPS 29.6 · 스텝 105990000 · 9.6M/s · 캐시 100%`; `[GPU3D] GLES3D 108 frames, 8.31 ms/frame, 9.0 drawCalls/frame, 416.5 cmds/frame (clear 44296 -> fullClear 454 + quadBatch 289 [43842 quads], tri 681 -> batch 227), 29.8 fps`. 스크린샷에서는 GPU 3D 프레임 전체가 **상하 반전**되어 보임(17단계 버그) → 19단계에서 수정(방향은 호스트에서 검증, 실기기 확인 대기) |
-| CI | GitHub Actions `desktop-core`(6,557 검사) + `android-apk` 모두 `main`에서 성공 |
+| CI | GitHub Actions `desktop-core`(6,761 검사) + `android-apk` 모두 `main`에서 성공 |
 | APK 검사 | zip 무결성, `arm64-v8a` + `armeabi-v7a` 네이티브 라이브러리의 **JNI 심볼 26/26**, 4개 로케일(EN/KO/ZH/JA), 런처 아이콘 13종 |
 
 > 외부에서 빌드된 nxdk 바이너리는 테스트 입력으로만 쓰며 이 저장소와 릴리스에 재배포하지 않습니다.
@@ -85,9 +92,9 @@ CAIRNX(네이티브 코어와 CLI 이름은 `cairn`)는 **초대 Xbox(2001)** �
 
 빌드된 debug APK는 [Releases 페이지](https://github.com/9070GRE/cairn-xbox/releases)에 있습니다.
 
-**현재 Dev 릴리스(롤링):** [`dev` — CAIRNX Dev Builds (Rolling), 최신 빌드 v0.9.0-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.9.0-dev-debug.apk` (Phase 20 · 완성 프레임 동기화(60 FPS 깜빡임 박멸), 알파 블렌딩, CAIRNX-Input-Demo, 30/60 FPS 상한, GPU 텍스처 컴바이너, 배치 GLES 3.0 GPU 3D 드로리스트, `-O2`). 모든 개발 빌드(v0.1.0-dev → v0.8.1-dev → …)는 이 하나의 롤링 Dev 릴리스에 묶이며, 정식 빌드는 별도 Stable 채널로 묶을 예정입니다.
+**현재 Dev 릴리스(롤링):** [`dev` — CAIRNX Dev Builds (Rolling), 최신 빌드 v0.10.0-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.10.0-dev-debug.apk` (Phase 21 · XID 로그 폭주 박멸, 60 FPS 프레임 페이싱·유지 fast path·협력적 스텝 양보, MCPX APU/AC'97 MMIO 기반, 완성 프레임 동기화, 알파 블렌딩, CAIRNX-Input-Demo, 30/60 FPS 상한, `-O2`). 모든 개발 빌드(v0.1.0-dev → v0.8.1-dev → …)는 이 하나의 롤링 Dev 릴리스에 묶이며, 정식 빌드는 별도 Stable 채널로 묶을 예정입니다.
 
-1. Android 폰에서 릴리스 페이지를 열고 **`CAIRNX-v0.9.0-dev-debug.apk`** 와 새 **`CAIRNX-Input-Demo.xbe`** 를 내려받습니다.
+1. Android 폰에서 릴리스 페이지를 열고 **`CAIRNX-v0.10.0-dev-debug.apk`** 와 **`CAIRNX-Input-Demo.xbe`** 를 내려받습니다.
 2. 내려받은 파일을 알림창이나 파일 관리자에서 눌러 설치를 시작합니다.
 3. Android가 설치를 막으면 사용한 브라우저/파일 관리자에 **알 수 없는 앱 설치**를 허용한 뒤 APK를 다시 누릅니다.
 4. 예전 CAIRNX가 설치되어 있다면 덮어쓰기 설치를 먼저 시도하세요. 개발 빌드는 CI마다 바뀔 수 있는 임시 debug 키로 서명되므로, Android가 **"앱이 설치되지 않음"** 이라고 하면 기존 CAIRNX를 삭제하고 다시 설치합니다.
@@ -96,14 +103,14 @@ CAIRNX(네이티브 코어와 CLI 이름은 `cairn`)는 **초대 Xbox(2001)** �
 > [!NOTE]
 > 릴리스 빌드는 Play Store용이 아닌 debug 서명 개발 APK입니다(`minSdk` 26, `targetSdk` 37). Xbox 펌웨어·BIOS·게임 파일은 들어 있지 않으며, 앱 안의 파일 선택기로 본인이 사용 권한이 있는 `.xbe` / `.xiso` 파일을 넣어야 합니다.
 
-## 현재 동작 범위 (0~20단계)
+## 현재 동작 범위 (0~21단계)
 
 - **라이브러리·검사** — PPSSPP풍 어두운 게임 카드, 지속 URI 권한을 쓰는 SAF 파일 선택기, `.xbe` / `.xiso` 메타데이터 검사, 최근 파일, 4개 국어 UI.
 - **XBE 로더·32비트 x86 인터프리터** — 64 MiB 게스트 RAM, 커널 thunk 패치, ModR/M + SIB, ALU/플래그, 문자열 명령, x87 FPU 부분 집합, SSE(MOVSS/UPS/APS, ADD/SUB/MUL/DIV, SQRT/RSQ/RCP, MIN/MAX, UCOMISS, CVT*, SHUFPS, UNPCK*, LDMXCSR/STMXCSR, 펜스), x86 기본 블록 디코드 캐시(4,096 슬롯, 자기수정 코드 안전, ON/OFF 토글), `PerfStats`.
 - **BIOS 없는 xboxkrnl HLE** — 메모리/풀/연속 할당(`0x80000000` 커널 VA 별칭 포함), 이벤트/뮤턴트/세마포어, 타이머, 협력적 게스트 스레드(`PsCreateSystemThreadEx`, `NtWaitForSingleObject`, `PsTerminateSystemThread`), 게스트 ISR/DPC 복귀 트램펄린을 쓰는 DPC/인터럽트 전달, 파일 I/O + `.xiso` `D:` / 메모리 `T:` / `U:` VFS와 호스트 저장(`HostSaveStore`), CRNS v2/v3 세이브 스테이트, 실제 xboxkrnl export 약 100종.
 - **화면·입력** — **30 / 60 FPS 상한** 설정이 있는 렌더 루프; 640×480 프레임을 위한 **OpenGL ES 3.0 GPU 프리젠터**(텍스처 업로드·스케일링·4:3/16:9·Nearest/Bilinear/Sharpen·프레임 보간을 GLSL ES 3.00 셰이더로)와 **17/18/19단계 GPU 3D 드로리스트 렌더러**(배치된 clear — 전체 화면 `glClear` + 병합 쿼드 드로우 — 와 배치된 디퓨즈/텍스처 0 삼각형, 1단계 텍스처 modulate/replace 레지스터 컴바이너 포함을 왼쪽 위 원점 오프스크린 FBO에 렌더링), 자동 소프트웨어 `SurfaceView`/`Canvas` 폴백; 3층 컨트롤러 스택(가상 터치 패드, 물리 USB/블루투스 패드, 공통 네이티브 백엔드), 실행 로그가 있는 퀵 메뉴(10초마다 `[GPU3D]` 배치 요약 줄 포함), 비디오/오디오/품질 설정(0.5x 240p~2.25x 1080p, 16:9, 프레임 스킵/보간, FPS 상한 30/60, Nearest/Bilinear/Sharpen).
 - **NV2A 그래픽** — 2D MMIO 프레임버퍼(`PCRTC_START`), PFIFO DMA 푸셔(PRAMIN/RAMHT/DMA 컨텍스트, jump/call/return), PGRAPH 레지스터 창 + `FIRE_INTERRUPT` 트랩, NV2A 버텍스 프로그램(VP) 인터프리터, NV097 변환/상수/배열 드로우 메서드, **레지스터 컴바이너 기초**, Z버퍼·텍스처 0·컬링·백페이스 컬링·게스트 표면 기록을 갖춘 640×480 소프트웨어 래스터라이저.
-- **오디오** — 48 kHz 스테레오 16비트 링 버퍼, `CairnAudioSubmit`/`CairnAudioTone` HLE 훅, Android `AudioTrack` 스트림.
+- **오디오** — 48 kHz 스테레오 16비트 링 버퍼, `CairnAudioSubmit`/`CairnAudioTone` HLE 훅, Android `AudioTrack` 스트림, 그리고 21단계 **MCPX APU / AC'97 (ACI) MMIO 레지스터 기반**(`0xFE800000..0xFE87FFFF` / `0xFEC00000..0xFEC00FFF`: 인터럽트/상태, 보이스 베이스 레지스터, AC'97 믹서 + 버스 마스터 codec-ready 블록; 레지스터 계층만, 오디오 합성은 아직 없음).
 - **Android 앱** — `CAIRNX` 이름, 런처 아이콘, 4개 국어, JNI 심볼 26종, 지속 저장과 게임별 설정 프로필; Android 네이티브 라이브러리는 `-O2`로 빌드.
 
 ## 소스에서 빌드·테스트
@@ -111,7 +118,7 @@ CAIRNX(네이티브 코어와 CLI 이름은 `cairn`)는 **초대 Xbox(2001)** �
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/cairn_tests          # 6,557 검사
+./build/cairn_tests          # 6,761 검사
 ./build/cairn --inspect my.xbe
 ./build/cairn --run my.xbe --max-steps 20000000
 ```

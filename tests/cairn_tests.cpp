@@ -13820,6 +13820,557 @@ void testPhase20CompletedFrameGating() {
     }
 }
 
+// --- Phase 21: XID log flood fix, hot-path log throttling -------------------
+void testPhase21HotLogThrottle() {
+    constexpr std::uint32_t kFrameBase = 0x03FFFF00U;
+    constexpr std::uint32_t kOutVa = 0x00015000U;
+
+    // 10,000 CairnXidRead polls (the Input Demo tight loop): at most 10 log
+    // lines (3 verbatim + summary every 4096 folded calls). The guest data is
+    // still written on every call.
+    {
+        GuestMemory memory;
+        CpuState cpu;
+        KernelHle hle(memory, cpu, 0x20000U, kTrampolineBase, 400);
+        InputState input;
+        XboxGamepadState state;
+        state.buttons = kPadA | kPadB;
+        state.lt = 200;
+        state.lx = 1234;
+        input.setState(state);
+        hle.attachInput(&input);
+        bool allPollsOk = true;
+        for (int i = 0; i < 10000; ++i) {
+            cpu.esp = kFrameBase;
+            putGuest32(memory, cpu.esp, 0x1000U);       // return address
+            putGuest32(memory, cpu.esp + 4U, kOutVa);    // out pointer
+            const KernelHle::DispatchResult r = hle.dispatch(kOrdinalCairnXidRead);
+            if (r.exit != ExitReason::None || cpu.eax != 1U) {
+                allPollsOk = false;
+            }
+        }
+        CHECK(allPollsOk);
+        CHECK(guestRead32(memory, kOutVa) == (kPadA | kPadB));
+        CHECK(guestRead32(memory, kOutVa + 4U) == 200U);
+        CHECK(guestRead32(memory, kOutVa + 12U) == static_cast<std::uint32_t>(1234));
+        CHECK(guestRead32(memory, kOutVa + 28U) == 1U);
+        std::size_t xidVerbatim = 0;
+        std::size_t xidSummary = 0;
+        std::size_t xidTotal = 0;
+        for (const std::string& line : hle.logs()) {
+            if (line.rfind("[XID] CairnXidRead", 0) == 0) {
+                ++xidTotal;
+                if (line.find("summary:") != std::string::npos) {
+                    ++xidSummary;
+                } else {
+                    ++xidVerbatim;
+                }
+            }
+        }
+        CHECK(xidVerbatim == 3U);
+        CHECK(xidSummary == 2U);            // 4096 + 4096 folded at 4099 / 8195
+        CHECK(xidTotal <= 10U);
+        CHECK(hle.hotLogCount(KernelHle::HotLogKind::XidRead) == 10000U);
+        CHECK(hle.suppressedHotLogs() == 9997U);
+        CHECK(hle.hotLogSummaryLines() == 2U);
+        // Flush emits the remaining 1,805 folded calls exactly once.
+        hle.flushHotLogSummaries();
+        CHECK(hle.hotLogSummaryLines() == 3U);
+        CHECK(hle.logs().back() == "[XID] CairnXidRead summary: 1805 calls folded");
+        const std::size_t afterFlush = hle.logs().size();
+        hle.flushHotLogSummaries();
+        CHECK(hle.logs().size() == afterFlush);
+        CHECK(xidTotal + 1U <= 10U);
+    }
+
+    // Audio feeder: first 3 submits/generations verbatim, then a summary
+    // every 60 folded calls (no string formatting per call).
+    {
+        GuestMemory memory;
+        CpuState cpu;
+        KernelHle hle(memory, cpu, 0x20000U, kTrampolineBase, 400);
+        AudioBuffer audio;
+        hle.attachAudio(&audio);
+        bool allSubmitsOk = true;
+        for (int i = 0; i < 70; ++i) {
+            cpu.esp = kFrameBase;
+            putGuest32(memory, cpu.esp, 0x1000U);
+            putGuest32(memory, cpu.esp + 4U, 0x00080000U);  // pcm
+            putGuest32(memory, cpu.esp + 8U, 8U);           // frames
+            putGuest32(memory, cpu.esp + 12U, 48000U);      // rate
+            const KernelHle::DispatchResult r = hle.dispatch(kOrdinalCairnAudioSubmit);
+            if (r.exit != ExitReason::None || cpu.eax != 8U) {
+                allSubmitsOk = false;
+            }
+        }
+        CHECK(allSubmitsOk);
+        std::size_t submitLines = 0;
+        std::size_t submitVerbatim = 0;
+        for (const std::string& line : hle.logs()) {
+            if (line.find("[AUDIO] CairnAudioSubmit") != std::string::npos) {
+                ++submitLines;
+                if (line.find("summary:") == std::string::npos) {
+                    ++submitVerbatim;
+                }
+            }
+        }
+        CHECK(submitVerbatim == 3U);
+        CHECK(submitLines == 4U);  // 3 verbatim + 1 summary (calls 4..63)
+        CHECK(hle.logs().back() == "[AUDIO] CairnAudioSubmit summary: 60 calls folded");
+        CHECK(hle.hotLogCount(KernelHle::HotLogKind::AudioSubmit) == 70U);
+        CHECK(hle.audioSubmitCount() == 70U);
+
+        // Tones fold the same way (5 calls: 3 verbatim + 2 pending).
+        for (int i = 0; i < 5; ++i) {
+            cpu.esp = kFrameBase;
+            putGuest32(memory, cpu.esp, 0x1000U);
+            putGuest32(memory, cpu.esp + 4U, 440U);
+            putGuest32(memory, cpu.esp + 8U, 10U);
+            const KernelHle::DispatchResult r = hle.dispatch(kOrdinalCairnAudioTone);
+            if (r.exit != ExitReason::None) {
+                CHECK(false);
+            }
+        }
+        CHECK(hle.hotLogCount(KernelHle::HotLogKind::AudioTone) == 5U);
+        hle.flushHotLogSummaries();
+        CHECK(hle.logs().back() == "[AUDIO] CairnAudioTone summary: 2 calls folded");
+    }
+
+    // Timing queries in a guest wait loop are folded too (first 3 verbatim).
+    {
+        GuestMemory memory;
+        CpuState cpu;
+        KernelHle hle(memory, cpu, 0x20000U, kTrampolineBase, 400);
+        bool allQueriesOk = true;
+        for (int i = 0; i < 10; ++i) {
+            cpu.esp = kFrameBase;
+            putGuest32(memory, cpu.esp, 0x1000U);
+            const KernelHle::DispatchResult r = hle.dispatch(kOrdinalKeQueryPerformanceCounter);
+            if (r.exit != ExitReason::None) {
+                allQueriesOk = false;
+            }
+        }
+        CHECK(allQueriesOk);
+        std::size_t perfVerbatim = 0;
+        for (const std::string& line : hle.logs()) {
+            if (line.rfind("[HLE] KeQueryPerformanceCounter() -> ", 0) == 0) {
+                ++perfVerbatim;
+            }
+        }
+        CHECK(perfVerbatim == 3U);
+        CHECK(hle.hotLogCount(KernelHle::HotLogKind::PerfCounter) == 10U);
+        for (int i = 0; i < 8; ++i) {
+            cpu.esp = kFrameBase;
+            putGuest32(memory, cpu.esp, 0x1000U);
+            (void)hle.dispatch(kOrdinalKeQueryInterruptTime);
+            putGuest32(memory, cpu.esp + 4U, 100U);
+            (void)hle.dispatch(kOrdinalKeStallExecutionProcessor);
+        }
+        CHECK(hle.hotLogCount(KernelHle::HotLogKind::InterruptTime) == 8U);
+        CHECK(hle.hotLogCount(KernelHle::HotLogKind::StallExecution) == 8U);
+        hle.flushHotLogSummaries();
+        CHECK(hle.hotLogSummaryLines() == 3U);  // perf/interrupt/stall tails
+    }
+    // Interval contract: 10,000 XID polls stay at <= 10 log lines even
+    // including the stop-time flush summary.
+    {
+        GuestMemory memory;
+        CpuState cpu;
+        KernelHle hle(memory, cpu, 0x20000U, kTrampolineBase, 400);
+        bool verdictsOk = true;
+        for (int i = 0; i < 10000; ++i) {
+            if (hle.throttleHotLog(KernelHle::HotLogKind::XidRead) != (i < 3)) {
+                verdictsOk = false;
+            }
+        }
+        CHECK(verdictsOk);
+        CHECK(hle.hotLogSummaryLines() == 2U);
+        hle.flushHotLogSummaries();
+        CHECK(hle.logs().size() <= 10U);
+        // Direct throttle calls only emit summaries (2 + 1 flush); the
+        // verbatim lines belong to the caller's dispatch path tested above.
+        CHECK(hle.logs().size() == 3U);
+    }
+}
+
+// --- Phase 21: MCPX APU / AC'97 (ACI) MMIO foundation -----------------------
+void testPhase21McpxApuAc97() {
+    std::byte out4[4] = {};
+    auto rd16 = [](const GuestMemory& memory, std::uint32_t address) -> std::uint16_t {
+        std::byte b[2] = {};
+        if (!memory.read(address, std::span<std::byte>(b, 2))) {
+            return 0xFFFFU;
+        }
+        return static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(b[0]) |
+                                          (std::to_integer<std::uint8_t>(b[1]) << 8));
+    };
+    auto wr16 = [](GuestMemory& memory, std::uint32_t address, std::uint16_t value) {
+        const std::byte b[2] = {std::byte{static_cast<std::uint8_t>(value & 0xFFU)},
+                                std::byte{static_cast<std::uint8_t>((value >> 8) & 0xFFU)}};
+        return memory.write(address, std::span<const std::byte>(b, 2));
+    };
+    auto rd8 = [](const GuestMemory& memory, std::uint32_t address) -> std::uint8_t {
+        std::byte b = std::byte{0};
+        if (!memory.read(address, std::span<std::byte>(&b, 1))) {
+            return 0xFFU;
+        }
+        return std::to_integer<std::uint8_t>(b);
+    };
+    auto wr8 = [](GuestMemory& memory, std::uint32_t address, std::uint8_t value) {
+        const std::byte b = std::byte{value};
+        return memory.write(address, std::span<const std::byte>(&b, 1));
+    };
+
+    // --- Address windows (xboxdevwiki Memory) -------------------------------
+    CHECK(McpxApu::kApuBase == 0xFE800000U);
+    CHECK(McpxApu::kApuSize == 0x00080000U);
+    CHECK(McpxApu::kAciBase == 0xFEC00000U);
+    CHECK(McpxApu::kAciSize == 0x00001000U);
+    CHECK(McpxApu::isMmioRange(0xFE800000U, 4));
+    CHECK(McpxApu::isMmioRange(0xFE87FFFCU, 4));
+    CHECK(!McpxApu::isMmioRange(0xFE87FFFCU, 8));
+    CHECK(!McpxApu::isMmioRange(0xFE8FFFFCU, 4));
+    CHECK(!McpxApu::isMmioRange(0xFE7FFFFCU, 4));
+    CHECK(McpxApu::isMmioRange(0xFEC00000U, 4));
+    CHECK(McpxApu::isMmioRange(0xFEC00FFCU, 4));
+    CHECK(!McpxApu::isMmioRange(0xFEC00FFCU, 8));
+    CHECK(!McpxApu::isMmioRange(0xFEC01000U, 4));
+    CHECK(!McpxApu::isMmioRange(0xFD000000U, 4));  // NV2A window stays separate
+
+    // Without an attached APU the windows are a normal memory fault.
+    {
+        GuestMemory plain;
+        CHECK(!plain.read(0xFE800000U, std::span<std::byte>(out4, 4)));
+        CHECK(!plain.read(0xFEC0007CU, std::span<std::byte>(out4, 2)));
+    }
+
+    {
+        GuestMemory memory;
+        McpxApu apu;
+        memory.attachApu(&apu);
+        CHECK(memory.apu() == &apu);
+
+        // --- Reset values ----------------------------------------------------
+        CHECK(apu.apuRegister(McpxApu::kApuRegIsts) == 0U);
+        CHECK(apu.apuRegister(McpxApu::kApuRegIen) == 0U);
+        CHECK(apu.apuRegister(McpxApu::kApuRegSectl) == 0U);
+        CHECK(apu.apuRegister(McpxApu::kApuRegFectl) == 0U);
+        CHECK(apu.apuRegister(McpxApu::kApuRegVpvaddr) == 0U);
+        CHECK(apu.apuRegister(McpxApu::kApuRegFenaddr) == 0U);
+        CHECK(guestRead32(memory, 0xFE80200CU) == 0U);
+        CHECK(!apu.irqAsserted());
+        CHECK(!apu.frontEndRunning());
+        CHECK(apu.audioFrameCounter() == 0U);
+
+        // --- Voice-base and address registers (xemu apu_regs.h) -------------
+        putGuest32(memory, 0xFE80202CU, 0x0004A000U);  // NV_PAPU_VPVADDR
+        putGuest32(memory, 0xFE802030U, 0x0004B000U);  // NV_PAPU_VPSGEADDR
+        putGuest32(memory, 0xFE802034U, 0x0004C000U);  // NV_PAPU_VPSSLADDR
+        putGuest32(memory, 0xFE802040U, 0x0004D000U);  // NV_PAPU_GPSADDR
+        putGuest32(memory, 0xFE802044U, 0x0004E000U);  // NV_PAPU_GPFADDR
+        putGuest32(memory, 0xFE802048U, 0x0004F000U);  // NV_PAPU_EPSADDR
+        putGuest32(memory, 0xFE80204CU, 0x00050000U);  // NV_PAPU_EPFADDR
+        putGuest32(memory, 0xFE80115CU, 0x00051000U);  // NV_PAPU_FENADDR
+        putGuest32(memory, 0xFE802054U, 0x00000010U);  // NV_PAPU_TVL2D
+        putGuest32(memory, 0xFE802058U, 0x00000011U);  // NV_PAPU_CVL2D
+        putGuest32(memory, 0xFE80205CU, 0x00000012U);  // NV_PAPU_NVL2D
+        CHECK(guestRead32(memory, 0xFE80202CU) == 0x0004A000U);
+        CHECK(guestRead32(memory, 0xFE802030U) == 0x0004B000U);
+        CHECK(guestRead32(memory, 0xFE802034U) == 0x0004C000U);
+        CHECK(guestRead32(memory, 0xFE802040U) == 0x0004D000U);
+        CHECK(guestRead32(memory, 0xFE802044U) == 0x0004E000U);
+        CHECK(guestRead32(memory, 0xFE802048U) == 0x0004F000U);
+        CHECK(guestRead32(memory, 0xFE80204CU) == 0x00050000U);
+        CHECK(guestRead32(memory, 0xFE80115CU) == 0x00051000U);
+        CHECK(guestRead32(memory, 0xFE802054U) == 0x00000010U);
+        CHECK(apu.apuRegister(McpxApu::kApuRegVpvaddr) == 0x0004A000U);
+        // Runtime callbacks: IEN / FECTL / FEDEC* / FETFORCE also land.
+        putGuest32(memory, 0xFE801300U, 0x00000124U);  // FEDECMETH (VOICE_ON)
+        putGuest32(memory, 0xFE801304U, 0x00000001U);  // FEDECPARAM
+        putGuest32(memory, 0xFE801500U, 0x00000001U);  // FETFORCE0
+        putGuest32(memory, 0xFE801504U, 0x00008000U);  // FETFORCE1 (SE2FE_IDLE_VOICE)
+        CHECK(guestRead32(memory, 0xFE801300U) == 0x00000124U);
+        CHECK(guestRead32(memory, 0xFE801304U) == 0x00000001U);
+        CHECK(guestRead32(memory, 0xFE801500U) == 0x00000001U);
+        CHECK(guestRead32(memory, 0xFE801504U) == 0x00008000U);
+        // 16-bit and 8-bit writes reach the same 32-bit registers.
+        wr16(memory, 0xFE802040U, 0x1234U);
+        CHECK(apu.apuRegister(McpxApu::kApuRegGpsaddr) == 0x00041234U);  // low half replaced
+        wr16(memory, 0xFE802040U + 2U, 0x5678U);
+        CHECK(apu.apuRegister(McpxApu::kApuRegGpsaddr) == 0x56781234U);
+        wr8(memory, 0xFE802040U, 0xAAU);
+        CHECK(apu.apuRegister(McpxApu::kApuRegGpsaddr) == 0x567812AAU);
+
+        // --- VP / GP / EP sub-regions accept accesses (stage 1 = read zero) --
+        const std::uint64_t beforeUnsupported = apu.unimplementedRegionAccesses();
+        CHECK(memory.write(0xFE830024U, std::span<const std::byte>(
+                                            reinterpret_cast<const std::byte*>(&out4), 0)));
+        putGuest32(memory, 0xFE820000U, 0x11111111U);  // VP region
+        putGuest32(memory, 0xFE830024U, 0x22222222U);  // GP FIFO
+        putGuest32(memory, 0xFE850024U, 0x33333333U);  // EP FIFO
+        CHECK(guestRead32(memory, 0xFE820000U) == 0U);
+        CHECK(guestRead32(memory, 0xFE830024U) == 0U);
+        CHECK(guestRead32(memory, 0xFE850024U) == 0U);
+        CHECK(apu.unimplementedRegionAccesses() >= beforeUnsupported + 6U);
+
+        // --- Interrupt status / enable / front-end control -------------------
+        putGuest32(memory, 0xFE801100U, McpxApu::kFectlFemethmodeTrapped);
+        CHECK(!apu.irqAsserted());  // trapped raises FETINTSTS, but IEN=0
+        CHECK((apu.apuRegister(McpxApu::kApuRegIsts) & McpxApu::kIstsFetint) != 0U);
+        putGuest32(memory, 0xFE801004U, McpxApu::kIstsGint | McpxApu::kIstsFetint);
+        CHECK((apu.apuRegister(McpxApu::kApuRegIsts) & McpxApu::kIstsGint) != 0U);
+        CHECK(apu.irqAsserted());
+        putGuest32(memory, 0xFE801100U, McpxApu::kFectlFemethmodeHalted);
+        putGuest32(memory, 0xFE800000U + McpxApu::kApuRegIsts,
+                   McpxApu::kIstsFetint | McpxApu::kIstsGint);  // W1C
+        CHECK(apu.apuRegister(McpxApu::kApuRegIsts) == 0U);
+        CHECK(!apu.irqAsserted());
+        // Engine run state: SECTL XCNTMODE != OFF and FECTL != HALTED.
+        putGuest32(memory, 0xFE801100U, McpxApu::kFectlFemethmodeFreeRunning);
+        putGuest32(memory, 0xFE802000U, 0x00000008U);  // SECTL XCNTMODE != 0
+        CHECK(apu.frontEndRunning());
+        putGuest32(memory, 0xFE801100U, McpxApu::kFectlFemethmodeHalted);
+        CHECK(!apu.frontEndRunning());
+
+        // --- XGSCNT (generated sample counter) and vblank audio frame clock --
+        putGuest32(memory, 0xFE80200CU, 0xDEADBEEFU);  // read-only
+        CHECK(guestRead32(memory, 0xFE80200CU) == 0U);
+        apu.onVblank();
+        CHECK(guestRead32(memory, 0xFE80200CU) == 800U);  // 25 frames * 32 samples
+        apu.onVblank();
+        apu.onVblank();
+        apu.onVblank();
+        CHECK(guestRead32(memory, 0xFE80200CU) == 4U * 800U);
+        CHECK(apu.audioFrameCounter() == 100U);
+
+        // --- FEMEMDATA "magic write" stores to FEMEMADDR ---------------------
+        putGuest32(memory, 0xFE801324U, 0x00040000U);
+        putGuest32(memory, 0xFE801334U, 0xCAFEBABEU);
+        CHECK(guestRead32(memory, 0x00040000U) == 0xCAFEBABEU);
+        CHECK(guestRead32(memory, 0x80040000U) == 0xCAFEBABEU);  // kernel RAM alias view
+        putGuest32(memory, 0xFE801324U, 0x00040010U);
+        putGuest32(memory, 0xFE801334U, 0x13572468U);
+        CHECK(guestRead32(memory, 0x00040010U) == 0x13572468U);
+        // Out-of-RAM target: the MMIO write still succeeds and is ignored safely.
+        putGuest32(memory, 0xFE801324U, 0xFFFFFF00U);
+        putGuest32(memory, 0xFE801334U, 0x1U);
+        CHECK(guestRead32(memory, 0xFE801334U) == 0x1U);
+
+        // --- AC'97 mixer (NAM at 0xFEC00000, word registers) -----------------
+        CHECK(rd16(memory, 0xFEC00000U) == 0x0000U);  // AC97_Reset
+        CHECK(rd16(memory, 0xFEC00002U) == McpxApu::kAc97MasterVolumeResetValue);
+        CHECK(rd16(memory, 0xFEC00018U) == McpxApu::kAc97PcmOutVolumeResetValue);
+        CHECK(rd16(memory, 0xFEC0001CU) == McpxApu::kAc97RecordGainResetValue);
+        CHECK(rd16(memory, 0xFEC00026U) == McpxApu::kAc97PowerdownReadyValue);
+        CHECK(rd16(memory, 0xFEC00028U) == McpxApu::kAc97ExtendedAudioIdValue);
+        CHECK(rd16(memory, 0xFEC0002AU) == McpxApu::kAc97ExtendedAudioCtrlValue);
+        CHECK(rd16(memory, 0xFEC0002CU) == McpxApu::kAc97Rate48000Value);
+        CHECK(rd16(memory, 0xFEC0002EU) == McpxApu::kAc97Rate48000Value);
+        CHECK(rd16(memory, 0xFEC00030U) == McpxApu::kAc97Rate48000Value);
+        CHECK(rd16(memory, 0xFEC00032U) == McpxApu::kAc97Rate48000Value);
+        CHECK(rd16(memory, 0xFEC00034U) == McpxApu::kAc97Rate48000Value);
+        CHECK(rd16(memory, 0xFEC0007CU) == 0x8384U);  // Vendor ID1 (STAC9700)
+        CHECK(rd16(memory, 0xFEC0007EU) == 0x7600U);  // Vendor ID2
+        CHECK(apu.ac97MixerRegister(McpxApu::kAc97VendorId1) == 0x8384U);
+        CHECK(apu.ac97CodecReady());
+        // xemu semantics: byte and 32-bit reads of NAM are not valid (~0).
+        CHECK(guestRead32(memory, 0xFEC0007CU) == 0xFFFFFFFFU);
+        CHECK(rd8(memory, 0xFEC0007CU) == 0xFFU);
+        // Vendor ID / extended audio ID are read-only.
+        wr16(memory, 0xFEC0007CU, 0x1234U);
+        wr16(memory, 0xFEC0007EU, 0x5678U);
+        wr16(memory, 0xFEC00028U, 0xFFFFU);
+        CHECK(rd16(memory, 0xFEC0007CU) == 0x8384U);
+        CHECK(rd16(memory, 0xFEC0007EU) == 0x7600U);
+        CHECK(rd16(memory, 0xFEC00028U) == 0x0809U);
+        // Byte write to NAM is ignored (only 16-bit writes reach the codec).
+        wr8(memory, 0xFEC0007CU, 0x00U);
+        CHECK(rd16(memory, 0xFEC0007CU) == 0x8384U);
+        // Volume masks / powerdown ready nibble / record select.
+        wr16(memory, 0xFEC00002U, 0xFFFFU);
+        CHECK(rd16(memory, 0xFEC00002U) == 0xBF3FU);
+        wr16(memory, 0xFEC00018U, 0xFFFFU);
+        CHECK(rd16(memory, 0xFEC00018U) == 0x9F1FU);
+        wr16(memory, 0xFEC0001CU, 0xFFFFU);
+        CHECK(rd16(memory, 0xFEC0001CU) == 0x8F0FU);
+        wr16(memory, 0xFEC00026U, 0x0000U);
+        CHECK(rd16(memory, 0xFEC00026U) == 0x000FU);  // ready status stays
+        wr16(memory, 0xFEC00026U, 0x8100U);
+        CHECK(rd16(memory, 0xFEC00026U) == 0x010FU);
+        wr16(memory, 0xFEC0001AU, 0xFFFFU);
+        CHECK(rd16(memory, 0xFEC0001AU) == 0x0707U);
+        // Variable-rate audio: a rate write needs VRA (bit 0 of 0x2A).
+        wr16(memory, 0xFEC0002AU, 0x0008U);  // clear VRA -> rates back to 48 kHz
+        CHECK(rd16(memory, 0xFEC0002CU) == 0xBB80U);
+        CHECK(rd16(memory, 0xFEC00032U) == 0xBB80U);
+        wr16(memory, 0xFEC0002CU, 0xAC44U);  // 44.1 kHz rejected without VRA
+        CHECK(rd16(memory, 0xFEC0002CU) == 0xBB80U);
+        wr16(memory, 0xFEC0002AU, 0x0009U);  // VRA | VRM
+        wr16(memory, 0xFEC0002CU, 0xAC44U);
+        wr16(memory, 0xFEC00034U, 0xAC44U);
+        CHECK(rd16(memory, 0xFEC0002CU) == 0xAC44U);
+        CHECK(rd16(memory, 0xFEC00034U) == 0xAC44U);
+        // Codec reset register write restores all defaults.
+        wr16(memory, 0xFEC00000U, 0x0000U);
+        CHECK(rd16(memory, 0xFEC0002CU) == 0xBB80U);
+        CHECK(rd16(memory, 0xFEC00034U) == 0xBB80U);
+        CHECK(rd16(memory, 0xFEC00002U) == 0x8000U);
+        CHECK(rd16(memory, 0xFEC00018U) == 0x8808U);
+        CHECK(rd16(memory, 0xFEC0007CU) == 0x8384U);
+
+        // --- AC'97 bus master (NABM at 0xFEC00100): codec ready + status ---
+        CHECK(guestRead32(memory, 0xFEC00130U) == McpxApu::kAc97GsCodecReady);
+        CHECK((apu.ac97GlobalStatus() & McpxApu::kAc97GsCodecReady) != 0U);
+        CHECK(apu.ac97CodecReady());
+        // GLOB_CNT: WR/CR bits block the write; valid bits masked to 0x3F.
+        putGuest32(memory, 0xFEC0012CU, 0xFFFFFFFFU);
+        CHECK(guestRead32(memory, 0xFEC0012CU) == 0U);
+        putGuest32(memory, 0xFEC0012CU, 0x00000001U);
+        CHECK(guestRead32(memory, 0xFEC0012CU) == 1U);
+        putGuest32(memory, 0xFEC0012CU, 0x0000003FU);  // has GC_CR -> ignored
+        CHECK(guestRead32(memory, 0xFEC0012CU) == 1U);
+        putGuest32(memory, 0xFEC0012CU, 0x00000039U);
+        CHECK(guestRead32(memory, 0xFEC0012CU) == 0x39U);
+        // GLOB_STA: RO bits ignored, W1C bits clear, valid bits store,
+        // codec-ready bit 8 is always reported.
+        putGuest32(memory, 0xFEC00130U, 0x00000001U);  // GSCI W1C
+        CHECK(guestRead32(memory, 0xFEC00130U) == 0x100U);
+        putGuest32(memory, 0xFEC00130U, 0x00004000U);  // B2S12 is RO
+        CHECK(guestRead32(memory, 0xFEC00130U) == 0x100U);
+        putGuest32(memory, 0xFEC00130U, 0x00020000U);  // MD3 (rw)
+        CHECK(guestRead32(memory, 0xFEC00130U) == 0x00020100U);
+        // xemu stores GLOB_STA write bits with OR (a 0 write clears nothing).
+        putGuest32(memory, 0xFEC00130U, 0U);
+        CHECK(guestRead32(memory, 0xFEC00130U) == 0x00020100U);
+        // Writing a W1C bit clears it: RCS (bit 15) has no stored effect.
+        putGuest32(memory, 0xFEC00130U, 0x00008000U);
+        CHECK(guestRead32(memory, 0xFEC00130U) == 0x00020100U);
+
+        // PCM Out block at NAM 0x110 (PO_INDEX 1 -> NABM 0x10).
+        CHECK(guestRead32(memory, 0xFEC00110U) == 0U);        // BDBAR reset
+        putGuest32(memory, 0xFEC00110U, 0x1234567FU);
+        CHECK(guestRead32(memory, 0xFEC00110U) == 0x1234567CU);  // & ~3
+        CHECK(rd16(memory, 0xFEC00116U) == McpxApu::kAc97SrDch);  // DMA halted
+        wr8(memory, 0xFEC00115U, 5U);  // LVI = 5
+        CHECK(guestRead32(memory, 0xFEC00114U) == 0x00010500U);  // civ 0 | lvi 5 | sr 1
+        wr8(memory, 0xFEC0011BU, McpxApu::kAc97CrRpbm);  // start
+        CHECK(rd16(memory, 0xFEC00116U) == 0U);  // DCH cleared
+        CHECK(guestRead32(memory, 0xFEC00114U) == 0x00000500U);  // civ 0, lvi 5, sr 0
+        CHECK(guestRead32(memory, 0xFEC00118U) == 0x01010000U);  // picb 0 | piv 1 | cr 1
+        wr16(memory, 0xFEC00116U, McpxApu::kAc97SrLvbci);  // W1C nothing set
+        CHECK(rd16(memory, 0xFEC00116U) == 0U);
+        wr8(memory, 0xFEC0011BU, 0U);  // stop -> DCH set again
+        CHECK(rd16(memory, 0xFEC00116U) == McpxApu::kAc97SrDch);
+        wr8(memory, 0xFEC0011BU, McpxApu::kAc97CrRr);  // reset registers
+        CHECK(guestRead32(memory, 0xFEC00110U) == 0U);
+        CHECK(guestRead32(memory, 0xFEC00114U) == 0x00010000U);
+        CHECK(guestRead32(memory, 0xFEC00118U) == 0U);
+
+        // PCM In (0x100) / Mic In (0x120) / SPDIF Out (0x170) map to their
+        // own bus-master blocks.
+        CHECK(rd16(memory, 0xFEC00106U) == McpxApu::kAc97SrDch);
+        CHECK(rd16(memory, 0xFEC00126U) == McpxApu::kAc97SrDch);
+        CHECK(rd16(memory, 0xFEC00176U) == McpxApu::kAc97SrDch);
+        putGuest32(memory, 0xFEC00100U, 0x00010003U);
+        putGuest32(memory, 0xFEC00120U, 0x00020003U);
+        putGuest32(memory, 0xFEC00170U, 0x00030003U);
+        CHECK(guestRead32(memory, 0xFEC00100U) == 0x00010000U);
+        CHECK(guestRead32(memory, 0xFEC00120U) == 0x00020000U);
+        CHECK(guestRead32(memory, 0xFEC00170U) == 0x00030000U);
+        CHECK(guestRead32(memory, 0xFEC00110U) == 0U);  // PCM Out untouched
+        // Upper ACI area (0x180..0xFFF) reads zero and accepts writes harmlessly.
+        putGuest32(memory, 0xFEC00180U, 0x55AA55AAU);
+        CHECK(guestRead32(memory, 0xFEC00180U) == 0U);
+
+        // --- Counters and full reset -----------------------------------------
+        CHECK(apu.mmioReads() > 0U);
+        CHECK(apu.mmioWrites() > 0U);
+        apu.reset();
+        CHECK(apu.mmioReads() == 0U);
+        CHECK(apu.mmioWrites() == 0U);
+        CHECK(apu.unimplementedRegionAccesses() == 0U);
+        CHECK(apu.apuRegister(McpxApu::kApuRegIsts) == 0U);
+        CHECK(apu.apuRegister(McpxApu::kApuRegVpvaddr) == 0U);
+        CHECK(apu.audioFrameCounter() == 0U);
+        CHECK(apu.xgscnt() == 0U);
+        CHECK(rd16(memory, 0xFEC0007CU) == 0x8384U);
+        CHECK(rd16(memory, 0xFEC0002CU) == 0xBB80U);
+        CHECK(guestRead32(memory, 0xFEC00130U) == 0x100U);
+        CHECK(guestRead32(memory, 0xFEC00110U) == 0U);
+    }
+}
+
+// --- Phase 21: RuntimeSession wiring + cooperative step yield ---------------
+void testPhase21SessionWiringAndYield() {
+    // APU / AC'97 device is attached to the live session's guest memory bus
+    // and reset on every start().
+    {
+        const std::vector<std::byte> xbe = loadCrtDemoFixture();
+        CHECK(!xbe.empty());
+        if (!xbe.empty()) {
+            const MemoryReader reader(spanOf(xbe));
+            RuntimeSession session;
+            CHECK(session.start(reader, "CAIRNX-CRT-Demo.xbe"));
+            CHECK(session.memory().apu() == &session.apu());
+            CHECK((guestRead32(session.memory(), 0xFEC00130U) & McpxApu::kAc97GsCodecReady) != 0U);
+            {
+                std::byte b[2] = {};
+                CHECK(session.memory().read(0xFEC0007CU, std::span<std::byte>(b, 2)));
+                CHECK(std::to_integer<std::uint8_t>(b[0]) == 0x84U);
+                CHECK(std::to_integer<std::uint8_t>(b[1]) == 0x83U);
+            }
+            putGuest32(session.memory(), 0xFE80202CU, 0x0004A000U);
+            CHECK(session.apu().apuRegister(McpxApu::kApuRegVpvaddr) == 0x0004A000U);
+            session.apu().onVblank();
+            CHECK(guestRead32(session.memory(), 0xFE80200CU) == 800U);
+            session.stop();
+        }
+    }
+
+    // Phase 21 cooperative yield: step() returns early (without stopping) when
+    // the render thread sets the yield flag, once every 64 guest steps.
+    {
+        CodeBuilder loop;
+        loop.emit8(0xEB);  // jmp $
+        loop.emit8(0xFE);
+        const std::vector<std::byte> xbe = buildRunnableXbe(loop.bytes, {}, {});
+        const MemoryReader reader(spanOf(xbe));
+        RuntimeSession session;
+        CHECK(session.start(reader, "loop.xbe"));
+        std::atomic<bool> yieldFlag{false};
+        session.setStepYieldFlag(&yieldFlag);
+        // Flag already set: step() returns immediately, session stays running.
+        yieldFlag.store(true, std::memory_order_relaxed);
+        CHECK(session.step(1000));
+        CHECK(session.isRunning());
+        CHECK(session.executedSteps() == 0U);
+        yieldFlag.store(false, std::memory_order_relaxed);
+        CHECK(session.step(1000));
+        CHECK(session.executedSteps() == 1000U);
+        CHECK(session.cpu().eip == session.result().entryPoint);  // jmp $ loops in place
+
+        // Flag raised mid-batch by another thread interrupts a huge step()
+        // call at a 64-step boundary; stepping continues normally afterwards.
+        std::thread raiser([&yieldFlag]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            yieldFlag.store(true, std::memory_order_relaxed);
+        });
+        const std::uint64_t before = session.executedSteps();
+        CHECK(session.step(50000000U));
+        raiser.join();
+        const std::uint64_t executed = session.executedSteps() - before;
+        CHECK(session.isRunning());
+        CHECK(executed >= 64U);
+        CHECK(executed < 50000000U);
+        CHECK((executed % 64U) == 0U);
+        yieldFlag.store(false, std::memory_order_relaxed);
+        CHECK(session.step(1000));
+        CHECK(session.executedSteps() - before == executed + 1000U);
+        session.setStepYieldFlag(nullptr);
+        session.stop();
+    }
+}
+
 int main() { 
     testReaderBasics();
     testXbeRetail();
@@ -13896,6 +14447,9 @@ int main() {
     testPhase19GpuCombinerOffloadAndOrientation();
     testPhase19HotfixGpuDrawlistRecovery();
     testPhase20CompletedFrameGating();
+    testPhase21HotLogThrottle();
+    testPhase21McpxApuAc97();
+    testPhase21SessionWiringAndYield();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

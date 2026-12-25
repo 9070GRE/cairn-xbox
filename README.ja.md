@@ -7,11 +7,18 @@
 [![Original Xbox](https://img.shields.io/badge/platform-original%20Xbox-107C10?logo=xbox&logoColor=white)](#現在できること)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Languages: EN / KO / ZH / JA](https://img.shields.io/badge/languages-EN%20%7C%20KO%20%7C%20ZH%20%7C%20JA-orange)](#対応言語)
-[![Status: Phase 20](https://img.shields.io/badge/status-phase%2020-green)](#現在できること)
+[![Status: Phase 21](https://img.shields.io/badge/status-phase%2021-green)](#現在できること)
 
 CAIRNX（ネイティブコアと CLI は `cairn` の名前を維持）は、**低スペックな Android スマートフォン**向けに作られた**初代 Xbox（2001）**エミュレーターの実験的プロジェクトです。RAM が少なく CPU も控えめで専用エミュレーション機器を持たない端末を想定しています。PPSSPP 風のダーク UI、軽量なゲームライブラリ、シンプルな APK インストール、4 言語（English・한국어・简体中文・日本語）対応、アプリケーション ID は `org.cairn.xbox` です。
 
-> **現在の状態:** フェーズ 20 実装済み。フェーズ 14 は外部ビルドの **nxdk** `samples/triangle` 3D 突破（Galaxy A15 実機で確認）、フェーズ 15 は GPU IRQ/DPC の連続ログ抑制・ログ上限・ラスタライザーのホットパス高速化・NV2A レジスタコンバイナーの基礎を追加しました。フェーズ 16 はフェーズ 15 でスマホが遅くなった原因（Android debug APK のネイティブライブラリが最適化なしでビルドされていた → Android ターゲットに **`-O2`** を強制）を修正し、**本物の Early-Z**、**コンバイナー判定キャッシュ**、プレゼント／フィルターの高速パス、**OpenGL ES 3.0 GPU プレゼンター**を追加しました。フェーズ 17 は **GLES 3.0 GPU 3D ドローコールオフロード（第 1 段階）**で NV2A PGRAPH の `CLEAR_SURFACE` 矩形とディフューズ／テクスチャ 0 三角形をフレームのドローリストに記録し、GPU のオフスクリーン FBO へ描画、CPU ラスタライザーへ自動フォールバックします。フェーズ 18 は **フェーズ 17 のスマホでのフレームレート低下（Galaxy A15 で `FPS 3.5`）を修正します**：nxdk のデバッグ文字はゲストがフレームごとに約 190〜640 個の白い `CLEAR_SURFACE` 部分矩形で描くのですが、フェーズ 17 は矩形ごとに 1 回ずつシザー付き `glClear` を発行していました。今は GPU 3D レンダラーが同状態の隣接 CLEAR を**バッチ化**して 1 回のクワッド描画にし（全面 clear は 1 回の高速 `glClear` のまま）、同状態の隣接三角形も 1 回の描画にまとめ、ステップスレッドはレンダースレッドへセッションロックを譲ります。フェーズ 19 は、フェーズ 18 の Galaxy A15 スクリーンショットで見えた **GPU 3D FBO 画像の上下反転**を修正し（ゲスト行 0 が FBO 行 0 に載り、プレゼンターの v = 0 上端サンプリングと一致）、**30 / 60 FPS 上限**設定（ビデオ / 画質設定）と **1 ステージのテクスチャ modulate / replace レジスタコンバイナー**の GPU 3D オフロードを追加します。
+> **現在の状態:** フェーズ 21 実装済み。フェーズ 14 は外部ビルドの **nxdk** `samples/triangle` 3D 突破（Galaxy A15 実機で確認）、フェーズ 15 は GPU IRQ/DPC の連続ログ抑制・ログ上限・ラスタライザーのホットパス高速化・NV2A レジスタコンバイナーの基礎を追加しました。フェーズ 16 はフェーズ 15 でスマホが遅くなった原因（Android debug APK のネイティブライブラリが最適化なしでビルドされていた → Android ターゲットに **`-O2`** を強制）を修正し、**本物の Early-Z**、**コンバイナー判定キャッシュ**、プレゼント／フィルターの高速パス、**OpenGL ES 3.0 GPU プレゼンター**を追加しました。フェーズ 17 は **GLES 3.0 GPU 3D ドローコールオフロード（第 1 段階）**で NV2A PGRAPH の `CLEAR_SURFACE` 矩形とディフューズ／テクスチャ 0 三角形をフレームのドローリストに記録し、GPU のオフスクリーン FBO へ描画、CPU ラスタライザーへ自動フォールバックします。フェーズ 18 は **フェーズ 17 のスマホでのフレームレート低下（Galaxy A15 で `FPS 3.5`）を修正します**：nxdk のデバッグ文字はゲストがフレームごとに約 190〜640 個の白い `CLEAR_SURFACE` 部分矩形で描くのですが、フェーズ 17 は矩形ごとに 1 回ずつシザー付き `glClear` を発行していました。今は GPU 3D レンダラーが同状態の隣接 CLEAR を**バッチ化**して 1 回のクワッド描画にし（全面 clear は 1 回の高速 `glClear` のまま）、同状態の隣接三角形も 1 回の描画にまとめ、ステップスレッドはレンダースレッドへセッションロックを譲ります。フェーズ 19 は、フェーズ 18 の Galaxy A15 スクリーンショットで見えた **GPU 3D FBO 画像の上下反転**を修正し（ゲスト行 0 が FBO 行 0 に載り、プレゼンターの v = 0 上端サンプリングと一致）、**30 / 60 FPS 上限**設定（ビデオ / 画質設定）と **1 ステージのテクスチャ modulate / replace レジスタコンバイナー**の GPU 3D オフロードを追加します。
+
+## フェーズ 21 の新機能（フェーズ 20 の上に）
+
+- **フェーズ 21（`v0.10.0-dev`）— XID ログ洪水の解消、60 FPS の微小スタッター緩和、MCPX APU / AC'97 MMIO 基盤**: v0.9.0-dev の Galaxy A15 ログ（`CAIRNX-Input-Demo.xbe`）は `[SESSION] showing latest 399 log lines (978218 older lines trimmed)` で全行が `[XID] CairnXidRead(0x00015800) -> none` でした。`[GPU3D]` 診断を押し出し、ポーリングごとの文字列整形と `SessionLogBuffer` の先頭トリミングで CPU を叩いていました。`KernelHle::throttleHotLog()` は最初の 3 回だけ詳細ログを残し、以降は整数カウンタのみ（ポーリングごとの `std::string`/`snprintf` 割り当て 0）。4096 回ごとに `[XID] CairnXidRead summary: 4096 calls folded`、停止時に末尾要約（`RuntimeSession::finalize` → `flushHotLogSummaries()`）。ホストプローブ（`CAIRNX-Input-Demo.xbe`、5,000 ステップ毎に計 2,000,000 ステップ）: **XID 行 18,868 → 7（詳細 3 + 要約 4）**、ログドレイン + SessionLogBuffer 追記 **7.6 ms → 0.0 ms**。`CairnXidRead` 10,000 回は flush 前 5 行（末尾込み 6 行、≤10）。`CairnAudioSubmit`/`CairnAudioTone` も 3 回後に折り畳み（60 回ごとに要約）、ゲスト待機ループから呼ばれるタイミング／待機フック（`KeQueryPerformanceCounter`、`KeQueryInterruptTime`、`KeStallExecutionProcessor`、`KeDelayExecutionThread`、`NtWaitForSingleObjectEx`、`NtWaitForMultipleObjectsEx`）も 3 回後に折り畳み（256 回ごとに要約）。`CairnFramePresent`/`CairnFramePattern` は既に #1/#2 の後 60 回ごと。GPU IRQ/DPC 要約と `triangle.xbe` 82 行ログハッシュ `0xCD92A07162DC2D04` は不変です。
+- **60 FPS 微小スタッター**: `PlayerActivity` は**絶対デッドラインのグリッド**でペーシングします（フレームごとの `Thread.sleep` 超過の累積ドリフトなし）。プレゼント自体がディスプレイ経路で待った場合（`presentNs * 2 >= frameIntervalNs`、例: `eglSwapBuffers` の vsync 待ち）は追加スリープせずグリッドを再基準化し、そうでなければ大きい分だけ `Thread.sleep` して最後の ≤1.2 ms をスピン待機（`presenterPaced`、`spinGuardNs = 1_200_000`、1 フレームを超える遅延は再基準化）。`tools/verify_pacing.py` モデル（600 フレーム、Android 風 0.8〜2.9 ms sleep 超過）: フェーズ 20 の sleep のみ → **ダブル vsync 65 フレーム、最大表示間隔 33.33 ms**; フェーズ 21 → **取りこぼし vsync 0、16.667 ms 一定**。`GlesPresenter.holdLastGpuFrame()` は同じ GPU 完成フレームが同じフィルター／比率で既に画面にあるとき `eglMakeCurrent`/GL 描画/`eglSwapBuffers` なしで即返し、スワップを半分にします（保持 50% で 60 → 30 回/s）。`RuntimeSession::setStepYieldFlag()` により、レンダースレッドのドローリスト取得が 5,000 ステップの `step()` を 64 ゲストステップごとに中断できます（`android_jni.cpp` が `&g_renderFrameWaiting` を渡す）。
+- **v1.0.0 へ向けたフェーズ 21 機能 — MCPX APU / AC'97（ACI）MMIO 基盤（第 1 段階）**: 新 `McpxApu` デバイス（`include/cairn/mcpx_apu.hpp`、`src/mcpx_apu.cpp`）を `GuestMemory`（`attachApu`）と `RuntimeSession::apu()` に接続し、開始ごとにリセット。アドレス窓とレジスタオフセットは xboxdevwiki *Memory*/*ACI* と xemu 参照実装（`hw/xbox/mcpx/apu/apu_regs.h`、`apu.c`、`aci.c`、`hw/audio/ac97.c`）で確認しました: APU **0xFE800000〜0xFE87FFFF**（0x80000; 0x20000 バイトのメインレジスタファイル、VP 0x20000・GP 0x30000・EP 0x50000 サブ領域はアクセスを受け 0 を返す）— `NV_PAPU_ISTS` 0x1000（W1C）、`IEN` 0x1004、`FECTL` 0x1100（TRAPPED で `FETINTSTS`、ISTS & IEN で GINTSTS を算出）、`FENADDR` 0x115C、`FEDECMETH` 0x1300・`FEDECPARAM` 0x1304、`FEMEMADDR` 0x1324・`FEMEMDATA` 0x1334（ゲストメモリへの notify マジック書き込み）、`SECTL` 0x2000、`XGSCNT` 0x200C（60 Hz 仮想ブランクごとに 25 APU フレーム = 800 サンプル増加）、ボイスベース `VPVADDR` 0x202C、`VPSGEADDR` 0x2030、`VPSSLADDR` 0x2034、`GPSADDR` 0x2040、`GPFADDR` 0x2044、`EPSADDR` 0x2048、`EPFADDR` 0x204C、ボイスリスト 0x2054〜0x2074、`GPRST` 0xFFFC; ACI **0xFEC00000〜0xFEC00FFF** — AC'97 ミキサー NAM 0x000〜0x0FF（16 ビットワードレジスタ; Sigmatel STAC9700 ID 0x8384/0x7600、Extended Audio ID 0x0809、48 kHz 0xBB80、powerdown ready 0x000F、VRA/VRM レートゲート、リセットレジスタ 0x00）とバスマスター NABM 0x100〜0x17F（PCM In 0x100、PCM Out 0x110、Mic In 0x120、SPDIF Out 0x170; BDBAR/CIV/LVI/SR(DCH)/PICB/PIV/CR(RPBM, RR)、GLOB_CNT 0x2C、GLOB_STA 0x30 — codec-ready ビット 8 常時セット、CAS 0x34）。オーディオ合成・VP ボイス処理・GP/EP DSP・DMA エンジンはまだなく、既存の `AudioBuffer`/`CairnAudioSubmit`/`CairnAudioTone` フックは不変です。
+- **テスト**: `cairn_tests` **6,761 チェック**（+204: CairnXidRead 10,000 回スロットル、オーディオ／タイミング折り畳み、APU/AC'97 MMIO 読み書き・リセット・codec-ready・FEMEMDATA・IRQ、セッション接続、協調ステップ譲渡）; ビット一致 `triangle.xbe` 80M FB FNV `0xCD72D7837A8E2902`、RAM FNV `0x5DB455078989F8B9`、ログ 82 行 `0xCD92A07162DC2D04`; `hello.xbe` 20M `0xB31F5AC0E63223DB`; `tools/verify_pacing.py` 61/61、`tools/verify_ui_layout.py` 合格。正直な限界: CRNS セーブステートに `McpxApu` 状態は未収録、60 FPS スタッター緩和の実機確認は保留中です。
 
 ## フェーズ 20 の新機能（フェーズ 19 の上に）
 
@@ -76,7 +83,7 @@ CAIRNX（ネイティブコアと CLI は `cairn` の名前を維持）は、**�
 | 実 nxdk `samples/hello`（`hello.xbe`） | CRT + ゲストスレッド + `XVideoSetMode` + `debugPrint` で `Hello nxdk!` を 23 行描画（スクリーンショット `downloads/CAIRNX-nxdk-hello-first-boot.png`） |
 | 自作デモ | `CAIRNX-Hello-Test`、`CAIRNX-ColorBar-Test`、`CAIRNX-NV2A-Demo`、`CAIRNX-VFS-Demo.xiso`、`CAIRNX-3D-Demo`、`CAIRNX-Audio-Demo`、`CAIRNX-Bench-Demo`、`CAIRNX-CRT-Demo`、`CAIRNX-SEH-TEB-Demo`、`CAIRNX-C-Homebrew-Demo`（リリースに載せた自作アセット 10 種、すべて合成テストイメージ） |
 | フェーズ 18 GPU 3D オフロード（Galaxy A15） | 実機 Mali-G57 MC2 でバッチ化を確認：HUD `FPS 29.6 · 스텝 105990000 · 9.6M/s · 캐시 100%`；`[GPU3D] GLES3D 108 frames, 8.31 ms/frame, 9.0 drawCalls/frame, 416.5 cmds/frame (clear 44296 -> fullClear 454 + quadBatch 289 [43842 quads], tri 681 -> batch 227), 29.8 fps`。スクリーンショットでは GPU 3D フレーム全体が**上下反転**（フェーズ 17 のバグ）→ フェーズ 19 で修正（方向はホストで検証済み、実機確認待ち） |
-| CI | GitHub Actions `desktop-core`（6,557 チェック）+ `android-apk` が `main` で成功 |
+| CI | GitHub Actions `desktop-core`（6,761 チェック）+ `android-apk` が `main` で成功 |
 | APK 検証 | zip 整合性、`arm64-v8a` + `armeabi-v7a` ネイティブライブラリの **JNI シンボル 26/26**、4 ロケール（EN/KO/ZH/JA）、ランチャーアイコン 13 種 |
 
 > 外部ビルドの nxdk バイナリはテスト入力としてのみ使い、本リポジトリやリリースには再配布しません。
@@ -85,9 +92,9 @@ CAIRNX（ネイティブコアと CLI は `cairn` の名前を維持）は、**�
 
 ビルド済みの debug APK は [Releases ページ](https://github.com/9070GRE/cairn-xbox/releases) にあります。
 
-**現在の Dev リリース（ローリング）：** [`dev` — CAIRNX Dev Builds (Rolling)、最新ビルド v0.9.0-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.9.0-dev-debug.apk`（Phase 20 · 完成フレーム同期（60 FPS のちらつき解消）、アルファブレンド、CAIRNX-Input-Demo、30/60 FPS 上限、GPU テクスチャコンバイナー、バッチ化 GLES 3.0 GPU 3D ドローリスト、`-O2`）。すべての開発ビルド（v0.1.0-dev → v0.8.1-dev → …）はこの 1 つのローリング Dev リリースにまとめられ、安定版は別の Stable チャンネルにまとめる予定です。
+**現在の Dev リリース（ローリング）：** [`dev` — CAIRNX Dev Builds (Rolling)、最新ビルド v0.10.0-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.10.0-dev-debug.apk`（Phase 21 · XID ログ洪水の解消、60 FPS フレームペーシング・保持 fast path・協調ステップ譲渡、MCPX APU/AC'97 MMIO 基盤、完成フレーム同期、アルファブレンド、CAIRNX-Input-Demo、30/60 FPS 上限、`-O2`）。すべての開発ビルド（v0.1.0-dev → v0.8.1-dev → …）はこの 1 つのローリング Dev リリースにまとめられ、安定版は別の Stable チャンネルにまとめる予定です。
 
-1. Android スマホでリリースページを開き **`CAIRNX-v0.9.0-dev-debug.apk`** と新しい **`CAIRNX-Input-Demo.xbe`** をダウンロードします。
+1. Android スマホでリリースページを開き **`CAIRNX-v0.10.0-dev-debug.apk`** と **`CAIRNX-Input-Demo.xbe`** をダウンロードします。
 2. 通知シェードまたはファイルマネージャーからダウンロードしたファイルをタップしてインストールを開始します。
 3. Android がインストールを拒否したら、使ったブラウザー／ファイルマネージャーに **不明なアプリのインストール** を許可し、APK をもう一度タップします。
 4. 以前の CAIRNX が入っている場合は上書きインストールを先に試してください。開発ビルドは CI 間で変わり得る使い捨ての debug キーで署名されるため、Android が **「アプリがインストールされていません」** と表示したら旧 CAIRNX をアンインストールしてから入れ直します。
@@ -96,14 +103,14 @@ CAIRNX（ネイティブコアと CLI は `cairn` の名前を維持）は、**�
 > [!NOTE]
 > リリースビルドは Play Store 向けではない debug 署名の開発 APK です（`minSdk` 26、`targetSdk` 37）。Xbox ファームウェア・BIOS・ゲームファイルは含まれません——アプリ内のファイルピッカーで権利のある `.xbe` / `.xiso` ファイルを指定してください。
 
-## 現在できること（フェーズ 0〜20）
+## 現在できること（フェーズ 0〜21）
 
 - **ライブラリと検査** — PPSSPP 風のダークなゲームカード、永続 URI 権限を使う SAF ファイルピッカー、`.xbe` / `.xiso` メタデータ検査、最近のファイル、4 言語 UI。
 - **XBE ローダーと 32 ビット x86 インタープリター** — 64 MiB ゲスト RAM、カーネルサンクのパッチ、ModR/M + SIB、ALU/フラグ、文字列命令、x87 FPU サブセット、SSE（MOVSS/UPS/APS、ADD/SUB/MUL/DIV、SQRT/RSQ/RCP、MIN/MAX、UCOMISS、CVT*、SHUFPS、UNPCK*、LDMXCSR/STMXCSR、フェンス）、x86 基本ブロックデコードキャッシュ（4,096 スロット、自己書き換えコード対応、ON/OFF トグル）、`PerfStats`。
 - **BIOS なしの xboxkrnl HLE** — メモリ／プール／連続メモリ割り当て（`0x80000000` カーネル VA 別名を含む）、イベント／ミュータント／セマフォ、タイマー、協調的ゲストスレッド（`PsCreateSystemThreadEx`、`NtWaitForSingleObject`、`PsTerminateSystemThread`）、ゲスト ISR/DPC 戻りトランポリンを使う DPC／割り込み配送、ファイル I/O + `.xiso` `D:` / メモリ `T:` / `U:` VFS とホスト保存（`HostSaveStore`）、CRNS v2/v3 セーブステート、実 xboxkrnl エクスポート約 100 種。
 - **表示と入力** — **30 / 60 FPS 上限**設定付きのレンダーループ；640×480 フレーム用の **OpenGL ES 3.0 GPU プレゼンター**（テクスチャ転送・スケーリング・4:3/16:9・Nearest/Bilinear/Sharpen・フレーム補間を GLSL ES 3.00 シェーダーで）と **フェーズ 17/18/19 の GPU 3D ドローリストレンダラー**（バッチ化された clear — 全面 `glClear` + 統合クワッド描画 — とバッチ化されたディフューズ／テクスチャ 0 三角形、1 ステージのテクスチャ modulate/replace レジスタコンバイナーを含み左上原点のオフスクリーン FBO へ）、自動のソフトウェア `SurfaceView`/`Canvas` フォールバック；3 層コントローラースタック（仮想タッチパッド、物理 USB/Bluetooth パッド、共通ネイティブバックエンド）、実行ログ付きクイックメニュー（10 秒おきの `[GPU3D]` バッチ要約行を含む）、ビデオ／オーディオ／画質設定（0.5x 240p〜2.25x 1080p、16:9、フレームスキップ／補間、FPS 上限 30/60、Nearest/Bilinear/Sharpen）。
 - **NV2A グラフィックス** — 2D MMIO フレームバッファ（`PCRTC_START`）、PFIFO DMA プッシャー（PRAMIN/RAMHT/DMA コンテキスト、jump/call/return）、PGRAPH レジスタウィンドウ + `FIRE_INTERRUPT` トラップ、NV2A 頂点プログラム（VP）インタープリター、NV097 変換／定数／配列ドロー方法、**レジスタコンバイナーの基礎**、Z バッファ・テクスチャ 0・カリング・裏面カリング・ゲストサーフェス書き戻し付きの 640×480 ソフトウェアラスタライザー。
-- **オーディオ** — 48 kHz ステレオ 16 ビットのリングバッファ、`CairnAudioSubmit`/`CairnAudioTone` HLE フック、Android `AudioTrack` ストリーム。
+- **オーディオ** — 48 kHz ステレオ 16 ビットのリングバッファ、`CairnAudioSubmit`/`CairnAudioTone` HLE フック、Android `AudioTrack` ストリーム、そしてフェーズ 21 の **MCPX APU / AC'97（ACI）MMIO レジスタ基盤**（`0xFE800000..0xFE87FFFF` / `0xFEC00000..0xFEC00FFF`: 割り込み/状態、ボイスベースレジスタ、AC'97 ミキサー + バスマスター codec-ready ブロック; レジスタ層のみでオーディオ合成はまだなし）。
 - **Android アプリ** — `CAIRNX` の名前、ランチャーアイコン、4 言語、26 個の JNI シンボル、永続セーブとゲーム別設定プロファイル；Android ネイティブライブラリは `-O2` でビルド。
 
 ## ソースからビルド・テスト
@@ -111,7 +118,7 @@ CAIRNX（ネイティブコアと CLI は `cairn` の名前を維持）は、**�
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/cairn_tests          # 6,557 チェック
+./build/cairn_tests          # 6,761 チェック
 ./build/cairn --inspect my.xbe
 ./build/cairn --run my.xbe --max-steps 20000000
 ```

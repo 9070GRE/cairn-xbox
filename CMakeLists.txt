@@ -22,6 +22,7 @@ add_library(cairn_core STATIC
     src/nv2a_pgraph.cpp
     src/nv2a_combiner.cpp
     src/nv2a_gpu_drawlist.cpp
+    src/mcpx_apu.cpp
     src/video_settings.cpp
 )
 

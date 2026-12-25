@@ -103,8 +103,10 @@ RunResult runFromReader(const ByteReader& reader,
         // queued buffers are simply not rendered.
         Nv2a2D nv2a(static_cast<std::size_t>(kGuestRamSize));
         Nv2aPgraph pgraph(static_cast<std::size_t>(kGuestRamSize));
+        McpxApu apu;
         nv2a.attachPgraph(&pgraph);
         memory.attachNv2a(&nv2a);
+        memory.attachApu(&apu);
         memory.attachBlockCache(&blockCache);
         LoadedImage image;
         std::string loadError;
@@ -381,6 +383,8 @@ struct RuntimeSession::Impl {
     std::unique_ptr<GuestMemory> memory;
     Nv2a2D nv2a;
     Nv2aPgraph pgraph;
+    McpxApu apu;
+    std::atomic<bool>* stepYieldFlag = nullptr;  // phase 21 (not owned)
     LoadedImage image;
     CpuState cpu;
     std::unique_ptr<ByteReader> ownedReader;  // declared before vfs so vfs is destroyed first
@@ -419,6 +423,7 @@ struct RuntimeSession::Impl {
         result.error = error;
         if (hle) {
             hle->flushRepeatLogSummary();  // phase 15: emit the tail summary
+            hle->flushHotLogSummaries();  // phase 21: fold the tail hot-log counts
             result.logs = hle->logs();
             result.logsDropped = hle->droppedLogs();
         }
@@ -514,6 +519,9 @@ bool RuntimeSession::startFromReader(const ByteReader& reader,
         impl_->nv2a.reset();
         impl_->nv2a.attachPgraph(&impl_->pgraph);
         impl_->memory->attachNv2a(&impl_->nv2a);
+        // Phase 21: fresh MCPX APU / AC'97 register device for every start.
+        impl_->apu.reset();
+        impl_->memory->attachApu(&impl_->apu);
         // Phase-9: fresh block cache for every session start.
         impl_->blockCache.reset();
         impl_->blockCache.setEnabled(impl_->blockCacheEnabled);
@@ -779,6 +787,18 @@ const Nv2aPgraph& RuntimeSession::pgraph() const {
     return impl_->pgraph;
 }
 
+McpxApu& RuntimeSession::apu() {
+    return impl_->apu;
+}
+
+const McpxApu& RuntimeSession::apu() const {
+    return impl_->apu;
+}
+
+void RuntimeSession::setStepYieldFlag(std::atomic<bool>* flag) noexcept {
+    impl_->stepYieldFlag = flag;
+}
+
 void RuntimeSession::setBlockCacheEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(impl_->stepMutex);
     impl_->blockCacheEnabled = enabled;
@@ -842,9 +862,18 @@ bool RuntimeSession::step(std::uint32_t maxSteps) {
             error.clear();
             break;
         }
+        // Phase 21: cooperative early return for a waiting render thread.
+        // Checking every 64 guest steps keeps the worst-case session-lock
+        // hold to ~64 instructions while costing one relaxed atomic load per
+        // 64 steps. Without a flag set this branch does nothing.
+        if (impl_->stepYieldFlag != nullptr && (executed & 63U) == 0U &&
+            impl_->stepYieldFlag->load(std::memory_order_relaxed)) {
+            break;
+        }
         if (impl_->steps >= impl_->nextVblankStep) {
             impl_->nextVblankStep += kVblankStepPeriod;
             impl_->nv2a.triggerVblank();
+            impl_->apu.onVblank();  // phase 21: synthetic APU frame clock (XGSCNT)
         }
         if (impl_->hle->hasPendingInterrupt() && impl_->hle->deliverPendingInterrupt()) {
             ++impl_->steps;

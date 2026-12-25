@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "cairn/block_cache.hpp"
+#include "cairn/mcpx_apu.hpp"
 #include "cairn/nv2a.hpp"
 
 namespace cairn {
@@ -66,6 +67,9 @@ bool GuestMemory::read(std::uint32_t address, std::span<std::byte> destination) 
     if (nv2a_ != nullptr && Nv2a2D::isMmioRange(address, destination.size())) {
         return nv2a_->mmioRead(address, destination);
     }
+    if (apu_ != nullptr && McpxApu::isMmioRange(address, destination.size())) {
+        return apu_->mmioRead(address, destination);
+    }
     std::uint32_t offset = 0;
     if (shadowRamOffset(address, destination.size(), ram_.size(), offset)) {
         notifyReadWatch(offset, destination.size());
@@ -83,6 +87,9 @@ bool GuestMemory::read(std::uint32_t address, std::span<std::byte> destination) 
 bool GuestMemory::write(std::uint32_t address, std::span<const std::byte> source) noexcept {
     if (nv2a_ != nullptr && Nv2a2D::isMmioRange(address, source.size())) {
         return nv2a_->mmioWrite(address, source, this);
+    }
+    if (apu_ != nullptr && McpxApu::isMmioRange(address, source.size())) {
+        return apu_->mmioWrite(address, source, this);
     }
     std::uint32_t offset = 0;
     const bool viaShadow = shadowRamOffset(address, source.size(), ram_.size(), offset);
@@ -112,6 +119,9 @@ std::byte* GuestMemory::ramWritePointer(std::uint32_t address, std::size_t lengt
     if (nv2a_ != nullptr && Nv2a2D::isMmioRange(address, length)) {
         return nullptr;
     }
+    if (apu_ != nullptr && McpxApu::isMmioRange(address, length)) {
+        return nullptr;
+    }
     return ram_.data() + address;
 }
 
@@ -120,6 +130,9 @@ const std::byte* GuestMemory::ramReadPointer(std::uint32_t address, std::size_t 
         return nullptr;
     }
     if (nv2a_ != nullptr && Nv2a2D::isMmioRange(address, length)) {
+        return nullptr;
+    }
+    if (apu_ != nullptr && McpxApu::isMmioRange(address, length)) {
         return nullptr;
     }
     return ram_.data() + address;

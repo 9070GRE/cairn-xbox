@@ -770,10 +770,13 @@ public final class PlayerActivity extends Activity {
         long lastHudUpdate = 0;
         long lastGpuStatsLog = SystemClock.elapsedRealtime();
         boolean autoSkipNext = false;
+        // Phase 21: absolute frame deadline grid for drift-free frame pacing.
+        long paceDeadlineNs = System.nanoTime();
 
         try {
             while (renderRunning) {
                 final long frameStartNs = System.nanoTime();
+                long presentNs = 0L;  // Phase 21: time spent presenting this frame
                 // Phase 19: frame pacing uses the live FPS cap setting (30/60)
                 // for both the loop sleep and the Auto frame-skip budget.
                 final long frameIntervalNs = 1_000_000_000L / normalizeFpsCap(videoFpsCap);
@@ -860,6 +863,7 @@ public final class PlayerActivity extends Activity {
                     // interpolation on the GPU. On failure the presenter is
                     // released and this frame is presented by the software
                     // Canvas path below instead.
+                    final long presentStartNs = System.nanoTime();
                     boolean presented = false;
                     if (presenter != null) {
                         // Phase 17: GPU 3D draw-call offload. When the presenter's
@@ -1048,6 +1052,7 @@ public final class PlayerActivity extends Activity {
                         slotIndex++;
                         continue;
                     }
+                    presentNs = System.nanoTime() - presentStartNs;
 
                     renderedFrame++;
                     fpsFrames++;
@@ -1104,15 +1109,45 @@ public final class PlayerActivity extends Activity {
                 }
 
                 slotIndex++;
-                final long elapsedNs = System.nanoTime() - frameStartNs;
-                final long sleepNs = frameIntervalNs - elapsedNs;
-                if (sleepNs > 0L) {
-                    try {
-                        Thread.sleep(sleepNs / 1_000_000L, (int) (sleepNs % 1_000_000L));
-                    } catch (InterruptedException e) {
-                        if (!renderRunning) {
-                            break;
+                paceDeadlineNs += frameIntervalNs;
+                // Phase 21: precise frame pacing for 60 FPS without micro-stutter.
+                //  1. If presentation itself already waited on the display
+                //     pipeline (eglSwapBuffers / BufferQueue blocked for at
+                //     least half the frame budget), do not add a sleep that
+                //     could push the next swap past the following vsync —
+                //     the next present paces the loop (re-anchor the grid).
+                //  2. Otherwise Thread.sleep() only the bulk and spin-wait
+                //     the last ~1.2 ms up to an ABSOLUTE deadline grid.
+                //     Android's timer slack makes Thread.sleep() overshoot by
+                //     1-3 ms; a per-frame "now + interval" sleep carried that
+                //     overshoot into every frame (drift + missed vsyncs). The
+                //     absolute grid absorbs it, and the short spin removes it.
+                final boolean presenterPaced = presentNs > 0L && presentNs * 2L >= frameIntervalNs;
+                if (presenterPaced) {
+                    paceDeadlineNs = System.nanoTime();
+                } else {
+                    final long sleepNs = paceDeadlineNs - System.nanoTime();
+                    if (sleepNs > 0L) {
+                        final long spinGuardNs = 1_200_000L;
+                        final long bulkNs = sleepNs - spinGuardNs;
+                        if (bulkNs >= 2_000_000L) {
+                            try {
+                                Thread.sleep(bulkNs / 1_000_000L, (int) (bulkNs % 1_000_000L));
+                            } catch (InterruptedException e) {
+                                if (!renderRunning) {
+                                    break;
+                                }
+                            }
                         }
+                        while (renderRunning && System.nanoTime() < paceDeadlineNs) {
+                            // Final <= ~1.2 ms: wait for the exact frame deadline.
+                        }
+                    }
+                    // If a stall pushed us more than a whole frame behind,
+                    // re-anchor instead of bursting frames to catch up.
+                    final long nowNs = System.nanoTime();
+                    if (nowNs - paceDeadlineNs >= frameIntervalNs) {
+                        paceDeadlineNs = nowNs;
                     }
                 }
             }

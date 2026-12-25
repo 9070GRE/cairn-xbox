@@ -10,6 +10,7 @@ namespace cairn {
 
 class Nv2a2D;
 class BasicBlockCache;
+class McpxApu;
 
 // Bounds-checked 64 MiB guest RAM. When an Nv2a2D device is attached, accesses
 // inside the NV2A MMIO aperture (0xFD000000..0xFDFFFFFF) are routed to the
@@ -53,6 +54,12 @@ public:
     void attachNv2a(Nv2a2D* device) noexcept { nv2a_ = device; }
     [[nodiscard]] Nv2a2D* nv2a() const noexcept { return nv2a_; }
 
+    // Phase 21 MCPX APU / AC'97 (ACI) MMIO hook (not owned; must outlive this
+    // GuestMemory or be detached). Handles the APU window
+    // 0xFE800000..0xFE87FFFF and the ACI window 0xFEC00000..0xFEC00FFF.
+    void attachApu(McpxApu* device) noexcept { apu_ = device; }
+    [[nodiscard]] McpxApu* apu() const noexcept { return apu_; }
+
     // Phase-17 GPU offload readback watch: while armed, read() sets *flag when
     // the guest (x86 / HLE) reads any byte of [start, end) of main RAM. The
     // Android GPU drawlist path uses it to detect guest framebuffer readback
@@ -89,6 +96,7 @@ private:
 
     std::vector<std::byte> ram_;
     Nv2a2D* nv2a_ = nullptr;
+    McpxApu* apu_ = nullptr;
     BasicBlockCache* blockCache_ = nullptr;
     std::atomic<bool>* readWatchFlag_ = nullptr;
     std::uint32_t readWatchStart_ = 0;

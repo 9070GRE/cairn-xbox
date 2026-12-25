@@ -259,6 +259,40 @@ public:
     }
     [[nodiscard]] std::uint64_t repeatSummaryLines() const noexcept { return repeatSummaries_; }
     [[nodiscard]] std::uint64_t suppressedRepeatLogs() const noexcept;
+
+    // --- Phase-21 hot-path HLE log throttling ------------------------------
+    // Called from tight guest loops (XID polling, audio buffer submission, a
+    // frame/timing wait loop). Each kind logs verbatim only for the first
+    // kHotLogFirstVerbatim calls; later calls do NO string formatting — they
+    // only bump integer counters and emit one summary line every
+    // hotLogSummaryInterval(kind) folded calls. The caller must check the
+    // return value BEFORE building the detailed line.
+    enum class HotLogKind : std::uint8_t {
+        XidRead = 0,      // [XID] CairnXidRead(...)  (every 4096 folded calls)
+        AudioSubmit,      // [AUDIO] CairnAudioSubmit(...)
+        AudioTone,        // [AUDIO] CairnAudioTone(...)
+        PerfCounter,      // [HLE] KeQueryPerformanceCounter()
+        InterruptTime,    // [HLE] KeQueryInterruptTime()
+        StallExecution,   // [HLE] KeStallExecutionProcessor(...)
+        DelayThread,      // [HLE] KeDelayExecutionThread(...)
+        WaitSingleEx,     // [HLE] NtWaitForSingleObjectEx(...)
+        WaitMultipleEx,   // [HLE] NtWaitForMultipleObjectsEx(...)
+        KindCount
+    };
+    static constexpr std::uint32_t kHotLogFirstVerbatim = 3;
+    // Returns true when the caller should append the detailed line verbatim;
+    // returns false when the call was folded into the integer counter (a
+    // summary line is appended from here once the interval is reached).
+    bool throttleHotLog(HotLogKind kind);
+    // Appends every pending folded-call summary now (session stop / flush).
+    void flushHotLogSummaries();
+    [[nodiscard]] static std::uint32_t hotLogSummaryInterval(HotLogKind kind) noexcept;
+    [[nodiscard]] std::uint64_t hotLogCount(HotLogKind kind) const noexcept {
+        const auto index = static_cast<std::size_t>(kind);
+        return index < static_cast<std::size_t>(HotLogKind::KindCount) ? hotLogTotals_[index] : 0U;
+    }
+    [[nodiscard]] std::uint64_t hotLogSummaryLines() const noexcept { return hotLogSummaries_; }
+    [[nodiscard]] std::uint64_t suppressedHotLogs() const noexcept;
     // Phase 13: called by the runtime when the current thread's EIP reaches
     // the host exit sentinel (the boot/entry thread returned from its entry
     // point). Terminates the current guest thread and switches to the next
@@ -390,6 +424,9 @@ private:
     std::array<std::uint64_t, static_cast<std::size_t>(RepeatLogKind::KindCount)> repeatLogPending_{};
     std::uint64_t repeatLogPendingTotal_ = 0;
     std::uint64_t repeatSummaries_ = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(HotLogKind::KindCount)> hotLogTotals_{};
+    std::array<std::uint64_t, static_cast<std::size_t>(HotLogKind::KindCount)> hotLogPending_{};
+    std::uint64_t hotLogSummaries_ = 0;
     std::uint64_t kernelCalls_ = 0;
     std::uint64_t tickCount_ = 0;
     std::uint64_t systemTime_ = 0x01DC000000000000ULL;  // monotonic 100 ns counter (FILETIME-like base)

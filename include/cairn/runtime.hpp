@@ -11,6 +11,7 @@
 #include "cairn/block_cache.hpp"
 #include "cairn/kernel_hle.hpp"
 #include "cairn/loader.hpp"
+#include "cairn/mcpx_apu.hpp"
 #include "cairn/nv2a.hpp"
 #include "cairn/nv2a_pgraph.hpp"
 #include "cairn/perf.hpp"
@@ -167,6 +168,12 @@ public:
     [[nodiscard]] Nv2aPgraph& pgraph();
     [[nodiscard]] const Nv2aPgraph& pgraph() const;
 
+    // Phase-21 MCPX APU / AC'97 (ACI) MMIO register device attached to the
+    // session's guest memory bus (0xFE800000..0xFE87FFFF and
+    // 0xFEC00000..0xFEC00FFF). Reset on every start().
+    [[nodiscard]] McpxApu& apu();
+    [[nodiscard]] const McpxApu& apu() const;
+
     // Phase-9 x86 basic-block decode cache: on/off toggle (persisted by the
     // quick-menu setting and used by the OFF-vs-ON benchmark), the cache
     // itself (hit/miss/invalidation counters) and a lightweight perf snapshot
@@ -180,7 +187,12 @@ public:
 
     // Advances up to maxSteps guest steps (kernel trampolines count as one
     // step, exactly like runFromReader). Returns true while still running.
+    // Phase 21: when a non-null yield flag is set while stepping, step()
+    // returns early (once every 64 guest steps) without stopping the session
+    // so a render thread waiting for the session lock is served within
+    // microseconds instead of one full step batch. The flag is not owned.
     [[nodiscard]] bool step(std::uint32_t maxSteps);
+    void setStepYieldFlag(std::atomic<bool>* flag) noexcept;
 
     // Requests a stop; safe to call from another thread.
     void stop();

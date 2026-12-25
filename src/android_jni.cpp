@@ -605,6 +605,10 @@ Java_org_cairn_xbox_NativeBridge_nativeStartSessionFd(JNIEnv* env,
         // Phase 17: apply the remembered GPU drawlist offload request before
         // the stepping thread starts using the session.
         session->setGpuDrawOffload(g_gpuDrawOffloadRequested.load(std::memory_order_relaxed));
+        // Phase 21: let the render thread's drawlist pull interrupt a long
+        // nativeStepSession() batch within 64 guest steps instead of waiting
+        // for the whole 5,000-step batch to finish (lock-hold jitter).
+        session->setStepYieldFlag(&g_renderFrameWaiting);
         g_runProgress.running.store(true);
         g_runProgress.steps.store(0);
         g_runProgress.eip.store(session->progress().eip.load());

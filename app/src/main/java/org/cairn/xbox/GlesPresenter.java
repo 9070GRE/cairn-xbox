@@ -138,6 +138,14 @@ final class GlesPresenter {
     // (holdLastGpuFrame) instead of falling back to the CPU source frame.
     private boolean hasGpuFrontFrame = false;
     private int currentTextureIndex = 0;
+    // Phase 21: what is currently on the EGL surface. When a held frame is
+    // requested with the same filter / aspect and the GPU front frame is
+    // already displayed, holdLastGpuFrame() returns without another
+    // eglMakeCurrent + draw + eglSwapBuffers (no redundant vsync wait).
+    private boolean lastPresentedValid = false;
+    private boolean lastPresentedGpuFront = false;
+    private int lastPresentedFilter = -1;
+    private boolean lastPresentedWidescreen = false;
 
     /**
      * Creates the EGL window surface/context for {@code surface} and compiles
@@ -163,6 +171,10 @@ final class GlesPresenter {
         hasPrevious = false;
         hasGpuFrontFrame = false;
         currentTextureIndex = 0;
+        lastPresentedValid = false;
+        lastPresentedGpuFront = false;
+        lastPresentedFilter = -1;
+        lastPresentedWidescreen = false;
         ready = true;
         return true;
     }
@@ -431,12 +443,27 @@ final class GlesPresenter {
                         GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, frameRgba);
             }
 
-            return presentCurrent(curIdx, prevIdx, filter, glFilter,
+            final boolean presented = presentCurrent(curIdx, prevIdx, filter, glFilter,
                     (interpolate && hasPrevious) ? 0.5f : 0.0f, outW, outH, widescreen, true);
+            if (presented) {
+                markPresented(filter, widescreen, false);
+            }
+            return presented;
         } catch (Throwable error) {
             Log.w(TAG, "GLES presenter draw failed", error);
             return false;
         }
+    }
+
+    /**
+     * Phase 21: remembers the presentation that just reached the surface so
+     * holdLastGpuFrame() can skip a redundant swap when nothing changed.
+     */
+    private void markPresented(int filter, boolean widescreen, boolean gpuFront) {
+        lastPresentedValid = true;
+        lastPresentedGpuFront = gpuFront;
+        lastPresentedFilter = filter;
+        lastPresentedWidescreen = widescreen;
     }
 
     /**
@@ -494,6 +521,7 @@ final class GlesPresenter {
                     (interpolate && hasPrevious) ? 0.5f : 0.0f, outW, outH, widescreen, true);
             if (presented) {
                 hasGpuFrontFrame = true;
+                markPresented(filter, widescreen, true);
             }
             return presented;
         } catch (Throwable error) {
@@ -523,6 +551,16 @@ final class GlesPresenter {
                 eglContext == EGL14.EGL_NO_CONTEXT) {
             return false;
         }
+        final int filter = Math.max(0, Math.min(2, filterMode));
+        // Phase 21: the completed GPU front frame is already on screen and the
+        // filter / aspect did not change — the BufferQueue still holds it, so
+        // skip eglMakeCurrent + glDraw + eglSwapBuffers entirely. This removes
+        // a redundant vsync block / swap on every held pull (60 FPS stutter).
+        if (lastPresentedValid && lastPresentedGpuFront &&
+                lastPresentedFilter == filter &&
+                lastPresentedWidescreen == widescreen) {
+            return true;
+        }
         try {
             if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
                 return false;
@@ -532,7 +570,6 @@ final class GlesPresenter {
             if (outW <= 0 || outH <= 0) {
                 return false;
             }
-            final int filter = Math.max(0, Math.min(2, filterMode));
             final int glFilter = (filter == 0) ? GLES30.GL_NEAREST : GLES30.GL_LINEAR;
             // presentCurrent() advances currentTextureIndex to the next render
             // target, so the texture presented last is the other one.
@@ -541,8 +578,12 @@ final class GlesPresenter {
             // interpolation filter is a no-op and the image is exact. No
             // rotation: the next completed frame still renders into the other
             // texture and mixes against this last frame.
-            return presentCurrent(lastIdx, lastIdx, filter, glFilter, 0.0f,
+            final boolean presented = presentCurrent(lastIdx, lastIdx, filter, glFilter, 0.0f,
                     outW, outH, widescreen, false);
+            if (presented) {
+                markPresented(filter, widescreen, true);
+            }
+            return presented;
         } catch (Throwable error) {
             Log.w(TAG, "GLES presenter hold failed", error);
             return false;
@@ -620,6 +661,10 @@ final class GlesPresenter {
         ready = false;
         hasPrevious = false;
         hasGpuFrontFrame = false;
+        lastPresentedValid = false;
+        lastPresentedGpuFront = false;
+        lastPresentedFilter = -1;
+        lastPresentedWidescreen = false;
         try {
             if (eglDisplay != null && eglDisplay != EGL14.EGL_NO_DISPLAY) {
                 try {
