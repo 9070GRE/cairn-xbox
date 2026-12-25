@@ -1578,7 +1578,7 @@ void Nv2aPgraph::drawLine(const PgraphVertex& a, const PgraphVertex& b, const Gu
     if (gpuDrawCapture_ && !drawListFailed_) {
         // Lines are not offloaded in phase 17: mark the frame failed so the
         // caller falls back to the CPU path, and rasterise this line on CPU.
-        failGpuDrawList();
+        failGpuDrawList(GpuDrawFailReason::Primitive);
     }
     ensureSurface();
     hasFrame_ = true;
@@ -1622,7 +1622,7 @@ void Nv2aPgraph::drawLine(const PgraphVertex& a, const PgraphVertex& b, const Gu
 
 void Nv2aPgraph::drawPoint(const PgraphVertex& vertex, const GuestMemory* memory) {
     if (gpuDrawCapture_ && !drawListFailed_) {
-        failGpuDrawList();
+        failGpuDrawList(GpuDrawFailReason::Primitive);
     }
     ensureSurface();
     hasFrame_ = true;

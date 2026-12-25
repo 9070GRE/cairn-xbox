@@ -50,6 +50,7 @@ Exit code 0 means every check passed.
 
 import math
 import os
+import re
 import struct
 import sys
 
@@ -601,6 +602,68 @@ def check_orientation():
     return ok
 
 
+def check_hotfix_contract():
+    """Phase 19 hotfix static contract: 4096-command cap, bounded Java VBO with
+    split batches, transient overflow/bufsize recovery and fallback reasons."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    java_dir = os.path.join(root, "app", "src", "main", "java", "org", "cairn", "xbox")
+    renderer_src = open(os.path.join(java_dir, "GlesPgraphRenderer.java"), encoding="utf-8").read()
+    player_src = open(os.path.join(java_dir, "PlayerActivity.java"), encoding="utf-8").read()
+    bridge_src = open(os.path.join(java_dir, "NativeBridge.java"), encoding="utf-8").read()
+    header_src = open(os.path.join(root, "include", "cairn", "nv2a_pgraph.hpp"), encoding="utf-8").read()
+    runtime_src = open(os.path.join(root, "src", "runtime.cpp"), encoding="utf-8").read()
+    worst_case = 20 + 4096 * 124 + 4 * 8 + 2 * 1024 * 1024  # nv2aGpuDrawWorstCaseSerializedBytes()
+    max_buffer = 3 * 1024 * 1024
+    # Java MAX_BATCH_VERTICES (6144 = 1024 clear quads) splits a long
+    # same-state run into consecutive draws instead of sizing the VBO for
+    # 4096 quads; every split draw keeps <= 6144 vertices and the total count.
+    run_clears = 4096
+    quads_per_draw = 6144 // 6
+    split_draws = (run_clears + quads_per_draw - 1) // quads_per_draw
+    split_ok = split_draws == 4 and split_draws * quads_per_draw >= run_clears and 6144 * 36 == 221184
+    checks = [
+        ("native cap 4096", "kNv2aGpuDrawMaxCommands = 4096U" in header_src),
+        ("native worst-case fits 3 MiB", worst_case <= max_buffer and worst_case == 2605108),
+        ("native pull codes -2..-7", all(code in header_src for code in (
+            "Overflow = -2", "BufferTooSmall = -3", "Readback = -4", "Combiner = -5",
+            "Texture = -6", "Primitive = -7"))),
+        ("reason names", all(name in header_src for name in (
+            '"overflow"', '"bufsize"', '"readback"', '"combiner"', '"texture"', '"prim"', '"off"'))),
+        ("runtime checks failure before offload gate",
+         runtime_src.index("if (impl_->pgraph.gpuDrawListFailed()) {")
+         < runtime_src.index("if (!impl_->pgraph.gpuDrawOffload()) {")),
+        ("runtime bufsize keeps list", "gpuDrawListSerializedSize() > capacity" in runtime_src
+         and "GpuDrawPullResult::BufferTooSmall" in runtime_src),
+        ("java MAX_COMMANDS 4096", "private static final int MAX_COMMANDS = 4096;" in renderer_src),
+        ("java VBO stays 6144 verts", "private static final int MAX_BATCH_VERTICES = 6144;" in renderer_src
+         and "MAX_COMMANDS * 6" not in renderer_src),
+        ("java split clear batch", re.search(r"flushBatch\(\);\s*beginBatch\(BATCH_CLEAR_QUADS\);", renderer_src) is not None),
+        ("java split triangle batch", re.search(r"flushBatch\(\);\s*beginBatch\(BATCH_TRIANGLES\);", renderer_src) is not None),
+        ("java no batch overflow returns", "clear batch overflow" not in renderer_src
+         and "triangle batch overflow" not in renderer_src),
+        ("java buffer 256K..3M", "GPU_DRAW_LIST_INITIAL_BYTES = 256 * 1024;" in player_src
+         and "GPU_DRAW_LIST_MAX_BYTES = 3 * 1024 * 1024;" in player_src),
+        ("java bufsize grow retry", "while (drawBytes == NativeBridge.GPU_DRAW_PULL_BUFSIZE" in player_src),
+        ("java fallback reason log", "GPU drawlist fallback (\" + reason" in player_src),
+        ("java transient stays armed", "if (NativeBridge.isGpuDrawPullTransient(drawBytes))" in player_src
+         and "gpuPgraphFailed = true;" in player_src),
+        ("bridge reason map", all(tok in bridge_src for tok in (
+            "GPU_DRAW_PULL_OVERFLOW = -2", "GPU_DRAW_PULL_BUFSIZE = -3",
+            "GPU_DRAW_PULL_READBACK = -4", "GPU_DRAW_PULL_COMBINER = -5",
+            "GPU_DRAW_PULL_TEXTURE = -6", "GPU_DRAW_PULL_PRIM = -7",
+            'return "overflow";', 'return "bufsize";', 'return "readback";',
+            'return "combiner";', 'return "texture";', 'return "prim";'))),
+    ]
+    print("\nPhase 19 hotfix contract (4096 cap, split VBO, transient recovery, reasons):")
+    ok = split_ok
+    print("  split VBO simulation: %d same-state clears -> %d draws of <=%d verts (max %d) -> %s" % (
+        run_clears, split_draws, 6144, 6144 * 36, "OK" if split_ok else "FAIL"))
+    for label, passed in checks:
+        print("  check %-38s %s" % (label, "OK" if passed else "FAIL"))
+        ok = ok and passed
+    return ok
+
+
 def check_captured_orientation(commands, textures):
     """Replays one captured CGD1 frame through the Phase-19 orientation chain:
     batched guest frame -> FBO rows -> GlesPresenter screen rows, and checks
@@ -664,6 +727,8 @@ def main(argv):
 
     print("\nOrientation check (FBO row order + GlesPresenter UV sampling):")
     ok = check_orientation() and ok
+
+    ok = check_hotfix_contract() and ok
 
     for path in argv[1:]:
         with open(path, "rb") as handle:

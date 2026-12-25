@@ -147,9 +147,14 @@ public:
     // CPU rasterisation when offload is enabled), serialises the drawlist into
     // `out` (little-endian "CGD1" stream) and resets it for the next frame.
     // Returns bytes written (> 0), 0 when no PGRAPH command was captured
-    // (e.g. a 2D-only title), or -1 when the caller must fall back to the CPU
-    // path (offload not armed, unsupported draw, list overflow or guest
-    // framebuffer readback).
+    // (e.g. a 2D-only title), or a negative GpuDrawPullResult code (see
+    // nv2a_pgraph.hpp):
+    //   -2 overflow (transient: partial list dropped, offload stays armed),
+    //   -3 bufsize  (transient: frame list kept; grow the buffer and retry),
+    //   -4 readback, -5 combiner, -6 texture, -7 prim (fatal: offload disabled),
+    //   -1 off      (offload not armed / invalid arguments).
+    // nv2aGpuDrawPullReason(code) gives the short log reason string
+    // (overflow / bufsize / readback / combiner / texture / prim / off).
     int renderGpuDrawList(std::byte* out, std::size_t capacity);
 
     // NV2A 2D register state / MMIO device attached to this session's guest

@@ -85,9 +85,39 @@ public final class NativeBridge {
     // rasterisation while offload is enabled), serialises it into the direct
     // ByteBuffer as the little-endian "CGD1" stream and resets the list.
     // Returns bytes written (> 0), 0 when no PGRAPH command was captured this
-    // frame (present the software/2D source instead), or -1 when the caller
-    // must fall back to the CPU path (offload is switched off on failure).
+    // frame (present the software/2D source instead), or a negative
+    // GpuDrawPullResult code (mirrors include/cairn/nv2a_pgraph.hpp):
+    //   -2 overflow (transient: partial list dropped, offload stays armed),
+    //   -3 bufsize  (transient: frame list kept; grow the buffer and retry),
+    //   -4 readback, -5 combiner, -6 texture, -7 prim (fatal: offload disabled),
+    //   -1 off      (offload not armed / invalid arguments).
     public static native int nativeRenderGpuDrawList(java.nio.ByteBuffer outDrawList, int capacityBytes);
+
+    // Phase 19 hotfix: GPU drawlist pull result codes + their short log
+    // reason names (overflow / bufsize / readback / combiner / texture /
+    // prim / off). Must match GpuDrawPullResult in nv2a_pgraph.hpp.
+    public static final int GPU_DRAW_PULL_OVERFLOW = -2;
+    public static final int GPU_DRAW_PULL_BUFSIZE = -3;
+    public static final int GPU_DRAW_PULL_READBACK = -4;
+    public static final int GPU_DRAW_PULL_COMBINER = -5;
+    public static final int GPU_DRAW_PULL_TEXTURE = -6;
+    public static final int GPU_DRAW_PULL_PRIM = -7;
+
+    public static String gpuDrawPullReason(int code) {
+        switch (code) {
+            case GPU_DRAW_PULL_OVERFLOW: return "overflow";
+            case GPU_DRAW_PULL_BUFSIZE: return "bufsize";
+            case GPU_DRAW_PULL_READBACK: return "readback";
+            case GPU_DRAW_PULL_COMBINER: return "combiner";
+            case GPU_DRAW_PULL_TEXTURE: return "texture";
+            case GPU_DRAW_PULL_PRIM: return "prim";
+            default: return "off";
+        }
+    }
+
+    public static boolean isGpuDrawPullTransient(int code) {
+        return code == GPU_DRAW_PULL_OVERFLOW || code == GPU_DRAW_PULL_BUFSIZE;
+    }
 
     // --- Phase 8: audio output pipeline (48 kHz stereo 16-bit PCM) ---
 

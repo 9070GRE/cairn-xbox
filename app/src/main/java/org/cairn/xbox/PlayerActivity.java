@@ -199,7 +199,12 @@ public final class PlayerActivity extends Activity {
     private volatile boolean renderRunning = false;
     // Phase 17: direct ByteBuffer size for the serialised NV2A PGRAPH GPU
     // drawlist ("CGD1" stream: 20-byte header + clears/triangles/textures).
-    private static final int GPU_DRAW_LIST_BYTES = 256 * 1024;
+    // Phase 19 hotfix: the native command cap is 4096 (two or more nxdk frames
+    // per render pull), so the buffer starts at 256 KiB and grows only when a
+    // frame actually needs it, up to the worst-case CGD1 size (20 + 4096*124 +
+    // 4*8 + 2 MiB texture budget ≈ 2.49 MiB, capped at 3 MiB).
+    private static final int GPU_DRAW_LIST_INITIAL_BYTES = 256 * 1024;
+    private static final int GPU_DRAW_LIST_MAX_BYTES = 3 * 1024 * 1024;
     private Thread renderThread;
 
     private volatile boolean runStarted = false;
@@ -754,6 +759,7 @@ public final class PlayerActivity extends Activity {
         // serialised NV2A PGRAPH frame drawlist ("CGD1"); gpuOffloadArmed
         // mirrors whether nativeSetGpuDrawOffload(true) is active.
         ByteBuffer gpuDrawList = null;
+        int gpuDrawListBytes = GPU_DRAW_LIST_INITIAL_BYTES;
         boolean gpuPgraphFailed = false;
         boolean gpuOffloadArmed = false;
 
@@ -861,8 +867,10 @@ public final class PlayerActivity extends Activity {
                         // NV2A PGRAPH drawlist (clears + diffuse triangles) without
                         // CPU rasterising it; the GPU renders it into the FBO texture
                         // and the Phase-16 presenter shader scales/filters/interpolates
-                        // it. Any failure disables the offload permanently for this
-                        // session and falls back to the CPU rasteriser + software frame.
+                        // it. Phase 19 hotfix: a transient overflow/bufsize fallback
+                        // only skips this one frame on the CPU (offload stays armed);
+                        // fatal reasons and GL draw failures disable the offload for
+                        // this session and fall back to the CPU rasteriser.
                         boolean gpuFramePresented = false;
                         if (presenter.supportsPgraph() && !gpuPgraphFailed) {
                             try {
@@ -871,11 +879,23 @@ public final class PlayerActivity extends Activity {
                                     gpuOffloadArmed = true;
                                 }
                                 if (gpuDrawList == null) {
-                                    gpuDrawList = ByteBuffer.allocateDirect(GPU_DRAW_LIST_BYTES)
+                                    gpuDrawList = ByteBuffer.allocateDirect(gpuDrawListBytes)
                                             .order(ByteOrder.nativeOrder());
                                 }
-                                final int drawBytes = NativeBridge.nativeRenderGpuDrawList(
-                                        gpuDrawList, GPU_DRAW_LIST_BYTES);
+                                int drawBytes = NativeBridge.nativeRenderGpuDrawList(
+                                        gpuDrawList, gpuDrawListBytes);
+                                // Phase 19 hotfix: bufsize is transient — the native
+                                // frame list is kept, so grow the direct buffer (only
+                                // as far as this frame needs) and retry immediately.
+                                while (drawBytes == NativeBridge.GPU_DRAW_PULL_BUFSIZE
+                                        && gpuDrawListBytes < GPU_DRAW_LIST_MAX_BYTES) {
+                                    gpuDrawListBytes = Math.min(GPU_DRAW_LIST_MAX_BYTES,
+                                            gpuDrawListBytes * 2);
+                                    gpuDrawList = ByteBuffer.allocateDirect(gpuDrawListBytes)
+                                            .order(ByteOrder.nativeOrder());
+                                    drawBytes = NativeBridge.nativeRenderGpuDrawList(
+                                            gpuDrawList, gpuDrawListBytes);
+                                }
                                 if (drawBytes > 0) {
                                     if (presenter.drawGpuFrame(gpuDrawList, drawBytes, videoFilter,
                                             videoFrameInterp, widescreen)) {
@@ -890,12 +910,23 @@ public final class PlayerActivity extends Activity {
                                         presenter.disablePgraph();
                                     }
                                 } else if (drawBytes < 0) {
-                                    Log.w(TAG, "GPU drawlist fallback; using CPU rasteriser");
-                                    appendSessionLog("[GPU3D] GPU drawlist fallback; using CPU rasteriser");
-                                    NativeBridge.nativeSetGpuDrawOffload(false);
-                                    gpuOffloadArmed = false;
-                                    gpuPgraphFailed = true;
-                                    presenter.disablePgraph();
+                                    final String reason = NativeBridge.gpuDrawPullReason(drawBytes);
+                                    Log.w(TAG, "GPU drawlist fallback (" + reason
+                                            + "); using CPU rasteriser");
+                                    appendSessionLog("[GPU3D] GPU drawlist fallback (" + reason
+                                            + "); using CPU rasteriser");
+                                    if (NativeBridge.isGpuDrawPullTransient(drawBytes)) {
+                                        // Phase 19 hotfix: overflow (the pull spanned
+                                        // more than 4096 commands) or bufsize is a
+                                        // one-frame hiccup. The offload stays armed;
+                                        // this frame is presented from the CPU path
+                                        // below and the next pull resumes on the GPU.
+                                    } else {
+                                        NativeBridge.nativeSetGpuDrawOffload(false);
+                                        gpuOffloadArmed = false;
+                                        gpuPgraphFailed = true;
+                                        presenter.disablePgraph();
+                                    }
                                 }
                                 // drawBytes == 0: no PGRAPH command captured this
                                 // frame (2D-only title / status screen) -> the

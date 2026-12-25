@@ -72,14 +72,20 @@ final class GlesPgraphRenderer {
     static final int HEIGHT = 480;
     static final int MAX_TEXTURES = 4;
     // Must match kNv2aGpuDrawMaxCommands in include/cairn/nv2a_pgraph.hpp.
-    private static final int MAX_COMMANDS = 1024;
+    // Phase 19 hotfix: raised from 1024 to 4096 because one render pull can
+    // span two or more nxdk guest frames (~410-650 commands each).
+    private static final int MAX_COMMANDS = 4096;
 
     private static final int CMD_CLEAR = 1;
     private static final int CMD_TRIANGLE = 2;
 
     private static final int VERTEX_FLOATS = 9;  // x, y, z, r, g, b, a, u, v
     private static final int VERTEX_BYTES = VERTEX_FLOATS * 4;
-    private static final int MAX_BATCH_VERTICES = MAX_COMMANDS * 6;
+    // Phase 19 hotfix: one vertex batch stays at 1024 clear quads (6144
+    // vertices, 216 KiB VBO + FloatBuffer) regardless of the 4096 command
+    // cap; a longer same-state run is split into consecutive draws instead of
+    // sizing the VBO for 4096 quads (864 KiB) that no frame ever uses.
+    private static final int MAX_BATCH_VERTICES = 6144;
     private static final int VBO_BYTES = MAX_BATCH_VERTICES * VERTEX_BYTES;
 
     private static final int BATCH_NONE = 0;
@@ -143,8 +149,8 @@ final class GlesPgraphRenderer {
     private final int[] textures = new int[MAX_TEXTURES];
     private int textureCount = 0;
     // One reusable batch vertex buffer (float x, y, z, r, g, b, a, u, v):
-    // up to MAX_COMMANDS clear quads (6 vertices each) or MAX_COMMANDS
-    // triangles (3 vertices each) fit in one batch.
+    // up to MAX_BATCH_VERTICES/6 clear quads or MAX_BATCH_VERTICES/3
+    // triangles fit in one batch; longer runs are split into several draws.
     private final FloatBuffer vertexScratch =
             ByteBuffer.allocateDirect(VBO_BYTES).order(ByteOrder.nativeOrder()).asFloatBuffer();
     private int attachedColorTexture = 0;
@@ -656,8 +662,11 @@ final class GlesPgraphRenderer {
                         batchClearDepthBits = Float.floatToRawIntBits(depth);
                     }
                     if (batchVertexCount + 6 > MAX_BATCH_VERTICES) {
-                        Log.w(TAG, "GLES pgraph: clear batch overflow");
-                        return false;
+                        // Phase 19 hotfix: split a long same-state clear run
+                        // into another identical batch instead of failing the
+                        // frame (4096 same-state clears no longer fit one VBO).
+                        flushBatch();
+                        beginBatch(BATCH_CLEAR_QUADS);
                     }
                     putClearQuad(x0, y0, x1, y1, depth,
                             ((color >> 16) & 0xFF) / 255.0f,
@@ -700,8 +709,10 @@ final class GlesPgraphRenderer {
                         batchTextureIndex = batchTexture;
                     }
                     if (batchVertexCount + 3 > MAX_BATCH_VERTICES) {
-                        Log.w(TAG, "GLES pgraph: triangle batch overflow");
-                        return false;
+                        // Phase 19 hotfix: split a long same-state triangle run
+                        // into another identical batch (order preserved).
+                        flushBatch();
+                        beginBatch(BATCH_TRIANGLES);
                     }
                     for (int k = 0; k < 27; ++k) {
                         vertexScratch.put(drawList.getFloat(vertexBase + k * 4));

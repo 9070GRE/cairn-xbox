@@ -243,15 +243,109 @@ struct PgraphVertex {
 // snapshot). When "offload" is also enabled the CPU rasterisation of those
 // recorded commands is skipped so the Android GLES 3.0 renderer can execute
 // the list on the GPU; unsupported draws (non-passthrough register combiners,
-// points/lines, un-snapshottable textures, list overflow) mark the frame as
-// failed so the caller falls back to the CPU path.
+// points/lines, un-snapshottable textures) mark the frame as failed so the
+// caller falls back to the CPU path.
+//
+// Phase 19 hotfix: a render pull can legitimately span more than one guest
+// frame (the nxdk triangle sample records ~410-650 commands per frame), so the
+// cap was raised from 1024 to 4096 — two or more frames fit, and the remaining
+// overflow case is a transient failure reported as "overflow" that keeps the
+// GPU offload armed instead of killing it for the session.
 // ---------------------------------------------------------------------------
-inline constexpr std::uint32_t kNv2aGpuDrawMaxCommands = 1024U;
+inline constexpr std::uint32_t kNv2aGpuDrawMaxCommands = 4096U;
 inline constexpr std::uint32_t kNv2aGpuDrawMaxTextures = 4U;
 inline constexpr std::uint32_t kNv2aGpuDrawMaxTextureDimension = 512U;
 inline constexpr std::uint32_t kNv2aGpuDrawMaxTextureBytes = 2U * 1024U * 1024U;
 inline constexpr std::uint32_t kNv2aGpuDrawMagic = 0x31444743U;   // little-endian "CGD1"
 inline constexpr std::uint32_t kNv2aGpuDrawVersion = 1U;
+
+// Worst-case serialised CGD1 byte count: 20-byte header, 8-byte texture
+// headers + the texture byte budget, and 124 bytes per triangle command
+// (the largest command). The Android direct ByteBuffer is grown up to this
+// size only when a frame actually needs it (3 MiB cap in PlayerActivity).
+[[nodiscard]] constexpr std::size_t nv2aGpuDrawWorstCaseSerializedBytes() noexcept {
+    return 20U + static_cast<std::size_t>(kNv2aGpuDrawMaxCommands) * 124U +
+           static_cast<std::size_t>(kNv2aGpuDrawMaxTextures) * 8U +
+           static_cast<std::size_t>(kNv2aGpuDrawMaxTextureBytes);
+}
+
+// Phase 19 hotfix — why a GPU drawlist frame failed. The single [GPU3D]
+// fallback log line prints the matching name (overflow / readback / combiner /
+// texture / prim). Overflow is transient (the offload stays armed); every other
+// reason is fatal for the session's GPU 3D path.
+enum class GpuDrawFailReason : std::uint8_t {
+    None = 0,
+    Overflow = 1,   // > kNv2aGpuDrawMaxCommands recorded in one render pull
+    Readback = 2,   // guest read the colour surface (guest RAM readback)
+    Combiner = 3,   // register-combiner program outside the GPU fast paths
+    Texture = 4,    // texture stage / bind / snapshot not executable on the GPU
+    Primitive = 5,  // line / point draw (only clears + triangles are offloaded)
+};
+
+[[nodiscard]] constexpr const char* nv2aGpuDrawFailReasonName(GpuDrawFailReason reason) noexcept {
+    switch (reason) {
+        case GpuDrawFailReason::Overflow: return "overflow";
+        case GpuDrawFailReason::Readback: return "readback";
+        case GpuDrawFailReason::Combiner: return "combiner";
+        case GpuDrawFailReason::Texture: return "texture";
+        case GpuDrawFailReason::Primitive: return "prim";
+        case GpuDrawFailReason::None: break;
+    }
+    return "none";
+}
+
+// Phase 19 hotfix — negative return codes of RuntimeSession::renderGpuDrawList()
+// and NativeBridge.nativeRenderGpuDrawList() (PlayerActivity mirrors them):
+//   > 0  serialised CGD1 bytes written, frame ready for the GPU renderer
+//   0    no PGRAPH command captured in this pull
+//   -2   overflow   (transient) list exceeded the command cap; the partial list
+//                   is dropped and the offload stays armed for the next pull
+//   -3   bufsize    (transient) caller buffer too small; the frame list is kept
+//                   so the caller can grow its buffer and retry
+//   -4   readback   (fatal) guest framebuffer readback detected
+//   -5   combiner   (fatal) unsupported register-combiner program
+//   -6   texture    (fatal) unsupported texture stage / snapshot
+//   -7   prim       (fatal) line / point primitive
+//   -1   off        (fatal) offload not armed / invalid arguments
+enum class GpuDrawPullResult : int {
+    Unavailable = -1,
+    Overflow = -2,
+    BufferTooSmall = -3,
+    Readback = -4,
+    Combiner = -5,
+    Texture = -6,
+    Primitive = -7,
+};
+
+[[nodiscard]] constexpr const char* nv2aGpuDrawPullReason(int result) noexcept {
+    switch (result) {
+        case static_cast<int>(GpuDrawPullResult::Overflow): return "overflow";
+        case static_cast<int>(GpuDrawPullResult::BufferTooSmall): return "bufsize";
+        case static_cast<int>(GpuDrawPullResult::Readback): return "readback";
+        case static_cast<int>(GpuDrawPullResult::Combiner): return "combiner";
+        case static_cast<int>(GpuDrawPullResult::Texture): return "texture";
+        case static_cast<int>(GpuDrawPullResult::Primitive): return "prim";
+        default: break;
+    }
+    return "off";
+}
+
+[[nodiscard]] constexpr bool nv2aGpuDrawPullTransient(int result) noexcept {
+    return result == static_cast<int>(GpuDrawPullResult::Overflow) ||
+           result == static_cast<int>(GpuDrawPullResult::BufferTooSmall);
+}
+
+[[nodiscard]] constexpr int nv2aGpuDrawPullResultFor(GpuDrawFailReason reason) noexcept {
+    switch (reason) {
+        case GpuDrawFailReason::Overflow: return static_cast<int>(GpuDrawPullResult::Overflow);
+        case GpuDrawFailReason::Readback: return static_cast<int>(GpuDrawPullResult::Readback);
+        case GpuDrawFailReason::Combiner: return static_cast<int>(GpuDrawPullResult::Combiner);
+        case GpuDrawFailReason::Texture: return static_cast<int>(GpuDrawPullResult::Texture);
+        case GpuDrawFailReason::Primitive: return static_cast<int>(GpuDrawPullResult::Primitive);
+        case GpuDrawFailReason::None: break;
+    }
+    return static_cast<int>(GpuDrawPullResult::Unavailable);
+}
 
 // Phase 19 — GPU 3D orientation contract. Guest (Xbox) pixels and texels are
 // top-left origin, y down, and the GPU renderer keeps that layout end to end:
@@ -796,6 +890,12 @@ public:
     }
     [[nodiscard]] bool gpuDrawListFailed() const noexcept { return drawListFailed_; }
     [[nodiscard]] bool gpuDrawListOverflowed() const noexcept { return drawListOverflow_; }
+    // Phase 19 hotfix: the reason of the most recent failure (first reason wins
+    // until the next setGpuDrawOffload(true)); "none" when nothing failed.
+    [[nodiscard]] GpuDrawFailReason gpuDrawFailReason() const noexcept { return failReason_; }
+    [[nodiscard]] const char* gpuDrawFailReasonName() const noexcept {
+        return nv2aGpuDrawFailReasonName(failReason_);
+    }
     // True once any command (or failure) was captured since the last clear.
     [[nodiscard]] bool gpuFrameCaptured() const noexcept { return gpuFrameActive_; }
     // Set when the guest code reads the colour surface while offload skipped
@@ -855,7 +955,7 @@ private:
                                                     const GuestMemory* memory);
     [[nodiscard]] std::uint16_t snapshotGpuTexture(const GuestMemory& memory) noexcept;
     void armGpuReadWatch() noexcept;
-    void failGpuDrawList() noexcept;
+    void failGpuDrawList(GpuDrawFailReason reason = GpuDrawFailReason::None) noexcept;
 
     void beginEnd(std::uint32_t op);
     void finishInlineVertex(const GuestMemory* memory);
@@ -1013,6 +1113,7 @@ private:
     bool gpuFrameActive_ = false;
     bool drawListFailed_ = false;
     bool drawListOverflow_ = false;
+    GpuDrawFailReason failReason_ = GpuDrawFailReason::None;
     bool gpuWatchSuppressed_ = false;
     std::vector<PgraphDrawCommand> gpuDrawList_;
     std::vector<PgraphGpuTexture> gpuDrawTextures_;

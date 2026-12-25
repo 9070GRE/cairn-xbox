@@ -12215,16 +12215,26 @@ void testPhase17GpuDrawlistOffload() {
         int written = session.renderGpuDrawList(out.data(), out.size());
         CHECK(written == 40);  // header (20) + one clear (20)
         CHECK(session.renderGpuDrawList(out.data(), out.size()) == 0);  // list reset
-        // Guest framebuffer readback -> fallback (-1) and offload disabled.
+        // Guest framebuffer readback -> fatal fallback (-4 readback) and offload disabled.
         session.pgraph().clear(0x000000F0U);
         CHECK(guestRead32(session.memory(), 0x00204000U) == 0U);
-        CHECK(session.renderGpuDrawList(out.data(), out.size()) == -1);
+        CHECK(session.renderGpuDrawList(out.data(), out.size()) == -4);
+        CHECK(std::string(nv2aGpuDrawPullReason(-4)) == "readback");
+        CHECK(!nv2aGpuDrawPullTransient(-4));
         CHECK(!session.gpuDrawOffloadEnabled());
-        // Buffer too small -> fallback (-1) and offload disabled.
+        // Phase 19 hotfix: buffer too small is transient (-3 bufsize): the
+        // frame list is kept and the offload stays armed so a grown buffer
+        // retries the same frame without losing the GPU path.
         session.setGpuDrawOffload(true);
         session.pgraph().clear(0x000000F0U);
-        CHECK(session.renderGpuDrawList(out.data(), 8) == -1);
-        CHECK(!session.gpuDrawOffloadEnabled());
+        CHECK(session.renderGpuDrawList(out.data(), 8) == -3);
+        CHECK(std::string(nv2aGpuDrawPullReason(-3)) == "bufsize");
+        CHECK(nv2aGpuDrawPullTransient(-3));
+        CHECK(session.gpuDrawOffloadEnabled());
+        CHECK(session.pgraph().gpuFrameCaptured());
+        CHECK(session.pgraph().gpuDrawList().size() == 1U);
+        CHECK(session.renderGpuDrawList(out.data(), out.size()) == 40);  // header + clear
+        CHECK(session.renderGpuDrawList(out.data(), out.size()) == 0);   // list reset after success
         // Disabling restores the ordinary CPU sync path (the next clear is
         // rasterised/cleared on the CPU again).
         session.setGpuDrawOffload(false);
@@ -12974,6 +12984,273 @@ void testPhase19GpuCombinerOffloadAndOrientation() {
     CHECK(beyond.y == 480U && beyond.height == 0U);
 }
 
+
+// ---------------------------------------------------------------------------
+// Phase 19 hotfix: GPU drawlist overflow/bufsize recovery, the raised 4096
+// command cap and the explicit fallback reason codes.
+//
+// Device root cause (Galaxy A15, v0.8.0-dev, nxdk-sample-triangle.xbe): one
+// render pull can span two nxdk guest frames. Each frame records ~410-650
+// commands (partial CLEAR_SURFACE boxes for the debug text + triangles), so
+// 2 x 646 = 1292 commands exceeded kNv2aGpuDrawMaxCommands = 1024, triggered
+// failGpuDrawList() and permanently disabled the GPU offload
+// ("[GPU3D] GPU drawlist fallback; using CPU rasteriser").
+// ---------------------------------------------------------------------------
+
+void testPhase19HotfixGpuDrawlistRecovery() {
+    // --- 1) Contract constants + reason names --------------------------------
+    CHECK(kNv2aGpuDrawMaxCommands == 4096U);
+    CHECK(nv2aGpuDrawWorstCaseSerializedBytes() ==
+          20U + 4096U * 124U + 4U * 8U + 2U * 1024U * 1024U);
+    CHECK(nv2aGpuDrawWorstCaseSerializedBytes() < 3U * 1024U * 1024U);  // Java buffer cap
+    CHECK(std::string(nv2aGpuDrawFailReasonName(GpuDrawFailReason::None)) == "none");
+    CHECK(std::string(nv2aGpuDrawFailReasonName(GpuDrawFailReason::Overflow)) == "overflow");
+    CHECK(std::string(nv2aGpuDrawFailReasonName(GpuDrawFailReason::Readback)) == "readback");
+    CHECK(std::string(nv2aGpuDrawFailReasonName(GpuDrawFailReason::Combiner)) == "combiner");
+    CHECK(std::string(nv2aGpuDrawFailReasonName(GpuDrawFailReason::Texture)) == "texture");
+    CHECK(std::string(nv2aGpuDrawFailReasonName(GpuDrawFailReason::Primitive)) == "prim");
+    CHECK(std::string(nv2aGpuDrawPullReason(static_cast<int>(GpuDrawPullResult::Overflow))) == "overflow");
+    CHECK(std::string(nv2aGpuDrawPullReason(static_cast<int>(GpuDrawPullResult::BufferTooSmall))) == "bufsize");
+    CHECK(std::string(nv2aGpuDrawPullReason(static_cast<int>(GpuDrawPullResult::Readback))) == "readback");
+    CHECK(std::string(nv2aGpuDrawPullReason(static_cast<int>(GpuDrawPullResult::Combiner))) == "combiner");
+    CHECK(std::string(nv2aGpuDrawPullReason(static_cast<int>(GpuDrawPullResult::Texture))) == "texture");
+    CHECK(std::string(nv2aGpuDrawPullReason(static_cast<int>(GpuDrawPullResult::Primitive))) == "prim");
+    CHECK(std::string(nv2aGpuDrawPullReason(static_cast<int>(GpuDrawPullResult::Unavailable))) == "off");
+    CHECK(std::string(nv2aGpuDrawPullReason(123)) == "off");
+    CHECK(nv2aGpuDrawPullTransient(static_cast<int>(GpuDrawPullResult::Overflow)));
+    CHECK(nv2aGpuDrawPullTransient(static_cast<int>(GpuDrawPullResult::BufferTooSmall)));
+    CHECK(!nv2aGpuDrawPullTransient(static_cast<int>(GpuDrawPullResult::Unavailable)));
+    CHECK(!nv2aGpuDrawPullTransient(static_cast<int>(GpuDrawPullResult::Readback)));
+    CHECK(!nv2aGpuDrawPullTransient(static_cast<int>(GpuDrawPullResult::Combiner)));
+    CHECK(!nv2aGpuDrawPullTransient(static_cast<int>(GpuDrawPullResult::Texture)));
+    CHECK(!nv2aGpuDrawPullTransient(static_cast<int>(GpuDrawPullResult::Primitive)));
+    CHECK(!nv2aGpuDrawPullTransient(0));
+    CHECK(!nv2aGpuDrawPullTransient(40));
+    CHECK(nv2aGpuDrawPullResultFor(GpuDrawFailReason::Overflow) == -2);
+    CHECK(nv2aGpuDrawPullResultFor(GpuDrawFailReason::Readback) == -4);
+    CHECK(nv2aGpuDrawPullResultFor(GpuDrawFailReason::Combiner) == -5);
+    CHECK(nv2aGpuDrawPullResultFor(GpuDrawFailReason::Texture) == -6);
+    CHECK(nv2aGpuDrawPullResultFor(GpuDrawFailReason::Primitive) == -7);
+    CHECK(nv2aGpuDrawPullResultFor(GpuDrawFailReason::None) == -1);
+
+    // --- 2) Exact device failure mode: one pull spans two nxdk frames
+    //        (2 x 646 = 1292 commands > old 1024 cap) --------------------------
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        pg.processMethod(kNv097SetColorClearValue, 0x00102030U, memory);
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        a.x = 20.0F; a.y = 20.0F; a.z = 0.5F; a.r = 1.0F; a.a = 1.0F;
+        b.x = 120.0F; b.y = 20.0F; b.z = 0.5F; b.g = 1.0F; b.a = 1.0F;
+        c.x = 20.0F; c.y = 120.0F; c.z = 0.5F; c.b = 1.0F; c.a = 1.0F;
+        constexpr std::uint32_t kPerFrameClears = 620U;
+        constexpr std::uint32_t kPerFrameTriangles = 26U;
+        CHECK(kPerFrameClears + kPerFrameTriangles == 646U);
+        for (int frame = 0; frame < 2; ++frame) {
+            // Full-surface clear (1 command) then 619 partial rectangles like
+            // the nxdk debug-text boxes, then 26 triangles: 646 per frame.
+            pg.processMethod(kNv097SetClearRectHorizontal, 0U | (639U << 16), memory);
+            pg.processMethod(kNv097SetClearRectVertical, 0U | (479U << 16), memory);
+            pg.clear(0x000000F0U);
+            for (std::uint32_t i = 1U; i < kPerFrameClears; ++i) {
+                const std::uint32_t x = (i * 7U + static_cast<std::uint32_t>(frame)) % 630U;
+                const std::uint32_t y = (i * 5U) % 470U;
+                pg.processMethod(kNv097SetClearRectHorizontal, x | ((x + 8U) << 16), memory);
+                pg.processMethod(kNv097SetClearRectVertical, y | ((y + 8U) << 16), memory);
+                pg.clear(0x000000F0U);
+            }
+            for (std::uint32_t i = 0U; i < kPerFrameTriangles; ++i) {
+                pg.drawTriangle(a, b, c);
+            }
+        }
+        CHECK(pg.gpuDrawList().size() == 1292U);
+        CHECK(pg.gpuDrawList().size() > 1024U);  // the old cap overflowed here
+        CHECK(!pg.gpuDrawListFailed());
+        CHECK(!pg.gpuDrawListOverflowed());
+        CHECK(pg.gpuDrawOffload());
+        CHECK(pg.gpuDrawFailReason() == GpuDrawFailReason::None);
+        CHECK(std::string(pg.gpuDrawFailReasonName()) == "none");
+        const std::size_t expected = 20U + 1240U * 20U + 52U * 124U;
+        CHECK(pg.gpuDrawListSerializedSize() == expected);
+        std::vector<std::byte> buffer(256U * 1024U);  // Java initial ByteBuffer
+        CHECK(pg.serializeGpuDrawList(buffer.data(), buffer.size()) == expected);
+        const auto plan = planGpuDrawBatches(pg.gpuDrawList());
+        std::size_t planned = 0U;
+        for (const auto& batch : plan) {
+            planned += batch.commandCount;
+        }
+        CHECK(planned == 1292U);
+    }
+
+    // --- 3) Overflow at the new 4096 cap: reason recorded, CPU fallback ------
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        pg.processMethod(kNv097SetColorClearValue, 0x00102030U, memory);
+        for (std::uint32_t i = 0U; i < kNv2aGpuDrawMaxCommands; ++i) {
+            pg.processMethod(kNv097SetClearRectHorizontal, 0U | (7U << 16), memory);
+            pg.processMethod(kNv097SetClearRectVertical, 0U | (7U << 16), memory);
+            pg.clear(0x000000F0U);
+        }
+        CHECK(pg.gpuDrawList().size() == kNv2aGpuDrawMaxCommands);
+        CHECK(!pg.gpuDrawListFailed());
+        CHECK(pg.gpuDrawOffload());
+        // Full-surface clear = command 4097 -> overflow.
+        pg.processMethod(kNv097SetClearRectHorizontal, 0U | (639U << 16), memory);
+        pg.processMethod(kNv097SetClearRectVertical, 0U | (479U << 16), memory);
+        pg.clear(0x000000F0U);
+        CHECK(pg.gpuDrawListOverflowed());
+        CHECK(pg.gpuDrawListFailed());
+        CHECK(!pg.gpuDrawOffload());
+        CHECK(pg.gpuDrawFailReason() == GpuDrawFailReason::Overflow);
+        CHECK(std::string(pg.gpuDrawFailReasonName()) == "overflow");
+        CHECK(pg.gpuDrawList().size() == kNv2aGpuDrawMaxCommands);
+        CHECK(pg.colorPixel(0U, 0U) == 0xFF102030U);  // overflow clear ran on CPU
+        pg.clearGpuDrawList();
+        CHECK(!pg.gpuDrawListFailed());
+        CHECK(!pg.gpuDrawListOverflowed());
+        CHECK(pg.gpuDrawFailReason() == GpuDrawFailReason::None);
+        CHECK(pg.gpuDrawList().empty());
+    }
+
+    // --- 4) Fatal reasons: combiner / texture / prim -------------------------
+    {
+        GuestMemory memory(kGuestRamSize);
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        a.x = 20.0F; a.y = 20.0F; a.z = 0.5F; a.r = 1.0F; a.a = 1.0F;
+        b.x = 120.0F; b.y = 20.0F; b.z = 0.5F; b.g = 1.0F; b.a = 1.0F;
+        c.x = 20.0F; c.y = 120.0F; c.z = 0.5F; c.b = 1.0F; c.a = 1.0F;
+        {
+            // Final combiner A=B=C=D=V0 is outside every GPU fast path.
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            pg.setGpuDrawOffload(true);
+            pg.processMethod(kNv097SetCombinerSpecularFogCw0, 0x04040404U, memory);
+            pg.processMethod(kNv097SetCombinerSpecularFogCw1, 0x00000400U, memory);
+            CHECK(pg.registerCombinerEnabled());
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::None);
+            pg.drawTriangle(a, b, c);
+            CHECK(pg.gpuDrawListFailed());
+            CHECK(!pg.gpuDrawOffload());
+            CHECK(pg.gpuDrawFailReason() == GpuDrawFailReason::Combiner);
+            CHECK(std::string(pg.gpuDrawFailReasonName()) == "combiner");
+            CHECK(nv2aGpuDrawPullResultFor(pg.gpuDrawFailReason()) == -5);
+        }
+        {
+            // TextureReplace combiner (D = T0) but texture stage 0 program NONE.
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            pg.setGpuDrawOffload(true);
+            pg.processMethod(kNv097SetCombinerSpecularFogCw0, 0x00000008U, memory);
+            CHECK(pg.registerCombinerEnabled());
+            CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::TextureReplace);
+            pg.processMethod(kNv097SetShaderStageProgram, 0U, memory);
+            pg.drawTriangle(a, b, c, &memory);
+            CHECK(pg.gpuDrawListFailed());
+            CHECK(!pg.gpuDrawOffload());
+            CHECK(pg.gpuDrawFailReason() == GpuDrawFailReason::Texture);
+            CHECK(std::string(pg.gpuDrawFailReasonName()) == "texture");
+            CHECK(nv2aGpuDrawPullResultFor(pg.gpuDrawFailReason()) == -6);
+        }
+        {
+            Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+            pg.setGpuDrawOffload(true);
+            pg.drawLine(a, b, &memory);
+            CHECK(pg.gpuDrawListFailed());
+            CHECK(!pg.gpuDrawOffload());
+            CHECK(pg.gpuDrawFailReason() == GpuDrawFailReason::Primitive);
+            CHECK(std::string(pg.gpuDrawFailReasonName()) == "prim");
+            CHECK(nv2aGpuDrawPullResultFor(pg.gpuDrawFailReason()) == -7);
+        }
+    }
+
+    // --- 5) RuntimeSession: -2 overflow and -3 bufsize are transient ---------
+    {
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe({std::byte{0xF4}}, {49}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+        Framebuffer fb(640, 480);
+        RuntimeSession session;
+        session.attachFramebuffer(&fb);
+        CHECK(session.start(reader, "gpu-hotfix-demo.xbe"));
+        while (session.step(1000)) {
+        }
+        CHECK(session.result().halted);
+        session.setGpuDrawOffload(true);
+        session.pgraph().processMethod(kNv097SetColorClearValue, 0x00123456U, session.memory());
+        std::vector<std::byte> small(256U * 1024U);
+
+        // (a) Overflow -> -2, offload stays armed, list reset, next pull works.
+        for (std::uint32_t i = 0U; i < kNv2aGpuDrawMaxCommands; ++i) {
+            session.pgraph().processMethod(kNv097SetClearRectHorizontal, 0U | (7U << 16),
+                                           session.memory());
+            session.pgraph().processMethod(kNv097SetClearRectVertical, 0U | (7U << 16),
+                                           session.memory());
+            session.pgraph().clear(0x000000F0U);
+        }
+        session.pgraph().processMethod(kNv097SetClearRectHorizontal, 0U | (639U << 16),
+                                       session.memory());
+        session.pgraph().processMethod(kNv097SetClearRectVertical, 0U | (479U << 16),
+                                       session.memory());
+        session.pgraph().clear(0x000000F0U);  // command 4097 -> overflow
+        CHECK(session.pgraph().gpuDrawListFailed());
+        CHECK(session.renderGpuDrawList(small.data(), small.size()) == -2);
+        CHECK(std::string(nv2aGpuDrawPullReason(-2)) == "overflow");
+        CHECK(nv2aGpuDrawPullTransient(-2));
+        CHECK(session.gpuDrawOffloadEnabled());  // GPU path stays armed
+        CHECK(!session.pgraph().gpuDrawListFailed());
+        CHECK(session.pgraph().gpuDrawList().empty());
+        CHECK(session.pgraph().gpuDrawFailReason() == GpuDrawFailReason::None);
+        session.pgraph().clear(0x000000F0U);
+        CHECK(session.renderGpuDrawList(small.data(), small.size()) == 40);  // header + clear
+        CHECK(session.gpuDrawOffloadEnabled());
+
+        // (b) bufsize -> -3 keeps the frame list; a grown buffer retries it.
+        session.setGpuDrawOffload(true);
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        a.x = 20.0F; a.y = 20.0F; a.z = 0.5F; a.r = 1.0F; a.a = 1.0F;
+        b.x = 120.0F; b.y = 20.0F; b.z = 0.5F; b.g = 1.0F; b.a = 1.0F;
+        c.x = 20.0F; c.y = 120.0F; c.z = 0.5F; c.b = 1.0F; c.a = 1.0F;
+        for (std::uint32_t i = 0U; i < kNv2aGpuDrawMaxCommands; ++i) {
+            session.pgraph().drawTriangle(a, b, c);
+        }
+        CHECK(session.pgraph().gpuDrawList().size() == kNv2aGpuDrawMaxCommands);
+        CHECK(session.renderGpuDrawList(small.data(), small.size()) == -3);
+        CHECK(std::string(nv2aGpuDrawPullReason(-3)) == "bufsize");
+        CHECK(nv2aGpuDrawPullTransient(-3));
+        CHECK(session.gpuDrawOffloadEnabled());
+        CHECK(session.pgraph().gpuDrawList().size() == kNv2aGpuDrawMaxCommands);
+        std::vector<std::byte> big(nv2aGpuDrawWorstCaseSerializedBytes());
+        CHECK(big.size() < 3U * 1024U * 1024U);  // fits the Java max buffer
+        const int written = session.renderGpuDrawList(big.data(), big.size());
+        CHECK(written == static_cast<int>(20U + kNv2aGpuDrawMaxCommands * 124U));
+        CHECK(session.gpuDrawOffloadEnabled());
+        CHECK(session.pgraph().gpuDrawList().empty());
+        CHECK(session.renderGpuDrawList(big.data(), big.size()) == 0);
+
+        // (c) Fatal combiner -> -5, distinct reason code, offload switched off.
+        session.setGpuDrawOffload(true);
+        session.pgraph().processMethod(kNv097SetCombinerSpecularFogCw0, 0x04040404U,
+                                       session.memory());
+        session.pgraph().processMethod(kNv097SetCombinerSpecularFogCw1, 0x00000400U,
+                                       session.memory());
+        CHECK(session.pgraph().registerCombinerFastPath() == PgraphCombinerFastPath::None);
+        session.pgraph().drawTriangle(a, b, c);
+        CHECK(session.pgraph().gpuDrawFailReason() == GpuDrawFailReason::Combiner);
+        CHECK(session.renderGpuDrawList(big.data(), big.size()) == -5);
+        CHECK(std::string(nv2aGpuDrawPullReason(-5)) == "combiner");
+        CHECK(!session.gpuDrawOffloadEnabled());
+        // Pulling again after a fatal failure reports "off" (-1) without touching state.
+        CHECK(session.renderGpuDrawList(big.data(), big.size()) == -1);
+        CHECK(std::string(nv2aGpuDrawPullReason(-1)) == "off");
+    }
+}
+
 int main() { 
     testReaderBasics();
     testXbeRetail();
@@ -13048,6 +13325,7 @@ int main() {
     testPhase17GpuDrawlistOffload();
     testPhase18GpuBatchPlan();
     testPhase19GpuCombinerOffloadAndOrientation();
+    testPhase19HotfixGpuDrawlistRecovery();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

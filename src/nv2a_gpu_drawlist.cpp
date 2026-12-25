@@ -64,6 +64,7 @@ void Nv2aPgraph::setGpuDrawOffload(bool enabled) noexcept {
         gpuDrawCapture_ = false;
         gpuDrawOffload_ = false;
     }
+    failReason_ = GpuDrawFailReason::None;
     if (activeMemory_ != nullptr) {
         activeMemory_->clearReadWatch();
     }
@@ -77,9 +78,13 @@ void Nv2aPgraph::clearGpuDrawList() noexcept {
     gpuFrameActive_ = false;
     drawListFailed_ = false;
     drawListOverflow_ = false;
+    failReason_ = GpuDrawFailReason::None;
 }
 
-void Nv2aPgraph::failGpuDrawList() noexcept {
+void Nv2aPgraph::failGpuDrawList(GpuDrawFailReason reason) noexcept {
+    if (failReason_ == GpuDrawFailReason::None) {
+        failReason_ = reason;  // the first failure explains the frame
+    }
     drawListFailed_ = true;
     gpuFrameActive_ = true;
     // Stop skipping CPU work: the remaining commands of this frame are
@@ -115,7 +120,7 @@ void Nv2aPgraph::recordGpuClearCommand(std::uint32_t mask, std::uint32_t xmin, s
     }
     if (gpuDrawList_.size() >= kNv2aGpuDrawMaxCommands) {
         drawListOverflow_ = true;
-        failGpuDrawList();
+        failGpuDrawList(GpuDrawFailReason::Overflow);
         return;
     }
     PgraphDrawCommand command;
@@ -309,7 +314,7 @@ Nv2aPgraph::GpuRecordResult Nv2aPgraph::recordGpuTriangle(const PgraphVertex& a,
     if (combinerEnabled && fastPath == PgraphCombinerFastPath::None) {
         // Full register-combiner chains are not compiled into a GPU shader:
         // fall back to the CPU rasteriser.
-        failGpuDrawList();
+        failGpuDrawList(GpuDrawFailReason::Combiner);
         return GpuRecordResult::Unsupported;
     }
     // Texture sampling per path:
@@ -326,7 +331,7 @@ Nv2aPgraph::GpuRecordResult Nv2aPgraph::recordGpuTriangle(const PgraphVertex& a,
     if (fastPath == PgraphCombinerFastPath::TextureModulate ||
         fastPath == PgraphCombinerFastPath::TextureReplace) {
         if ((shaderStageProgram_ & 0x1FU) == 0U || !textureEnabled_ || memory == nullptr) {
-            failGpuDrawList();
+            failGpuDrawList(GpuDrawFailReason::Texture);
             return GpuRecordResult::Unsupported;
         }
         useTexture = true;
@@ -337,14 +342,14 @@ Nv2aPgraph::GpuRecordResult Nv2aPgraph::recordGpuTriangle(const PgraphVertex& a,
     if (useTexture) {
         textureIndex = snapshotGpuTexture(*memory);
         if (textureIndex == 0xFFFFU) {
-            failGpuDrawList();
+            failGpuDrawList(GpuDrawFailReason::Texture);
             return GpuRecordResult::Unsupported;
         }
         bilinear = textureBilinear() ? 1U : 0U;
     }
     if (gpuDrawList_.size() >= kNv2aGpuDrawMaxCommands) {
         drawListOverflow_ = true;
-        failGpuDrawList();
+        failGpuDrawList(GpuDrawFailReason::Overflow);
         return GpuRecordResult::Unsupported;
     }
     PgraphDrawCommand command;

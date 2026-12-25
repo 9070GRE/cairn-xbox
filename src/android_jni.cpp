@@ -1004,10 +1004,12 @@ Java_org_cairn_xbox_NativeBridge_nativeSetGpuDrawOffload(JNIEnv* /* env */,
 // (CPU rasterisation skipped while offload is enabled), serialises it as the
 // little-endian "CGD1" stream into the caller-owned direct ByteBuffer, and
 // resets the list. Returns bytes written (> 0), 0 when no PGRAPH command was
-// captured this frame (present the software/2D source instead), or -1 when
-// the caller must fall back to the CPU path (offload not armed, unsupported
-// draw, list overflow or guest framebuffer readback was detected; offload is
-// switched off on failure).
+// captured this frame (present the software/2D source instead), or a negative
+// GpuDrawPullResult code (Phase 19 hotfix): -2 overflow and -3 bufsize are
+// transient (offload stays armed; bufsize keeps the frame list so the caller
+// can grow its buffer and retry), -4 readback / -5 combiner / -6 texture /
+// -7 prim are fatal (offload switched off), -1 is "off" (not armed / invalid
+// arguments). nv2aGpuDrawPullReason() names each code for the [GPU3D] log line.
 extern "C" JNIEXPORT jint JNICALL
 Java_org_cairn_xbox_NativeBridge_nativeRenderGpuDrawList(JNIEnv* env,
                                                          jclass /* clazz */,

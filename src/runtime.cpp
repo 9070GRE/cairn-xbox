@@ -693,32 +693,57 @@ bool RuntimeSession::gpuDrawOffloadEnabled() const noexcept {
 int RuntimeSession::renderGpuDrawList(std::byte* out, std::size_t capacity) {
     std::lock_guard<std::mutex> lock(impl_->stepMutex);
     if (!impl_->loaded || !impl_->memory || out == nullptr) {
-        return -1;
+        return static_cast<int>(GpuDrawPullResult::Unavailable);
+    }
+    if (impl_->pgraph.gpuDrawOffload()) {
+        if (capacity < 20U) {
+            // Phase 19 hotfix: transient bufsize. Keep the offload armed and
+            // the frame list intact so the caller can grow its buffer and retry.
+            return static_cast<int>(GpuDrawPullResult::BufferTooSmall);
+        }
+        (void)impl_->pgraph.executePending(*impl_->memory);
+    }
+    if (impl_->pgraph.gpuReadbackRequested()) {
+        // Guest framebuffer readback: fatal for the GPU path.
+        impl_->memory->clearReadWatch();
+        impl_->pgraph.setGpuDrawOffload(false);
+        return static_cast<int>(GpuDrawPullResult::Readback);
+    }
+    // Note: failGpuDrawList() (called while guest steps execute PGRAPH
+    // methods directly, or inside executePending above) already cleared
+    // gpuDrawOffload_, so the failure state must be checked before the
+    // "offload armed" check below.
+    if (impl_->pgraph.gpuDrawListFailed()) {
+        const GpuDrawFailReason reason = impl_->pgraph.gpuDrawFailReason();
+        if (reason == GpuDrawFailReason::Overflow) {
+            // Phase 19 hotfix: transient overflow. A render pull spanned more
+            // than kNv2aGpuDrawMaxCommands (e.g. two nxdk frames at ~646
+            // commands each when the render thread missed a frame boundary).
+            // Commands after the overflow were already rasterised on the CPU;
+            // drop the partial list, re-arm capture for the next pull and keep
+            // the GPU path armed instead of killing it for the session.
+            impl_->pgraph.setGpuDrawOffload(true);
+            return static_cast<int>(GpuDrawPullResult::Overflow);
+        }
+        // Unsupported draw (combiner / texture / line / point): fatal fallback.
+        impl_->memory->clearReadWatch();
+        impl_->pgraph.setGpuDrawOffload(false);
+        return nv2aGpuDrawPullResultFor(reason);
     }
     if (!impl_->pgraph.gpuDrawOffload()) {
-        return -1;
-    }
-    if (capacity < 20U) {
-        impl_->memory->clearReadWatch();
-        impl_->pgraph.setGpuDrawOffload(false);
-        return -1;
-    }
-    (void)impl_->pgraph.executePending(*impl_->memory);
-    if (impl_->pgraph.gpuReadbackRequested() || impl_->pgraph.gpuDrawListFailed()) {
-        // Guest framebuffer readback, an unsupported draw or list overflow:
-        // turn offload off and let the caller use the CPU rasteriser path.
-        impl_->memory->clearReadWatch();
-        impl_->pgraph.setGpuDrawOffload(false);
-        return -1;
+        return static_cast<int>(GpuDrawPullResult::Unavailable);
     }
     if (!impl_->pgraph.gpuFrameCaptured()) {
         return 0;  // nothing captured this frame (e.g. 2D-only title)
     }
+    if (impl_->pgraph.gpuDrawListSerializedSize() > capacity) {
+        // Phase 19 hotfix: transient bufsize. Keep the frame list so the
+        // caller can grow its direct ByteBuffer and retry this same frame.
+        return static_cast<int>(GpuDrawPullResult::BufferTooSmall);
+    }
     const std::size_t written = impl_->pgraph.serializeGpuDrawList(out, capacity);
     if (written == 0U) {
-        impl_->memory->clearReadWatch();
-        impl_->pgraph.setGpuDrawOffload(false);
-        return -1;
+        return static_cast<int>(GpuDrawPullResult::BufferTooSmall);
     }
     impl_->pgraph.clearGpuDrawList();
     impl_->pgraph.clearGpuReadbackFlag();
