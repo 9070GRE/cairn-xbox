@@ -654,6 +654,12 @@ bool RuntimeSession::syncFramebuffer() {
     // attached Framebuffer (presentGuestBuffer -> guestActive, so the existing
     // VideoSettings filter / scale / interpolation chain applies to it too).
     (void)impl_->pgraph.executePending(*impl_->memory);
+    // Phase 17: when the GPU drawlist path owns this frame, the CPU-side
+    // scan-out copy is skipped; the caller reads the serialised drawlist via
+    // renderGpuDrawList() instead.
+    if (impl_->pgraph.gpuDrawOffload() && impl_->pgraph.gpuFrameCaptured()) {
+        return true;
+    }
     // Phase 14: when the PGRAPH rendered into a real guest surface (pbkit /
     // nxdk path), the displayed picture is whatever PCRTC_START scans out.
     if (impl_->pgraph.guestSurfaceActive() && impl_->nv2a.enabled() &&
@@ -668,6 +674,55 @@ bool RuntimeSession::syncFramebuffer() {
         return false;
     }
     return impl_->nv2a.flushToFramebuffer(*impl_->memory, *impl_->framebuffer);
+}
+
+// --- Phase 17: GPU 3D drawlist offload ------------------------------------
+
+void RuntimeSession::setGpuDrawOffload(bool enabled) {
+    std::lock_guard<std::mutex> lock(impl_->stepMutex);
+    if (impl_->memory) {
+        impl_->memory->clearReadWatch();
+    }
+    impl_->pgraph.setGpuDrawOffload(enabled);
+}
+
+bool RuntimeSession::gpuDrawOffloadEnabled() const noexcept {
+    return impl_->pgraph.gpuDrawOffload();
+}
+
+int RuntimeSession::renderGpuDrawList(std::byte* out, std::size_t capacity) {
+    std::lock_guard<std::mutex> lock(impl_->stepMutex);
+    if (!impl_->loaded || !impl_->memory || out == nullptr) {
+        return -1;
+    }
+    if (!impl_->pgraph.gpuDrawOffload()) {
+        return -1;
+    }
+    if (capacity < 20U) {
+        impl_->memory->clearReadWatch();
+        impl_->pgraph.setGpuDrawOffload(false);
+        return -1;
+    }
+    (void)impl_->pgraph.executePending(*impl_->memory);
+    if (impl_->pgraph.gpuReadbackRequested() || impl_->pgraph.gpuDrawListFailed()) {
+        // Guest framebuffer readback, an unsupported draw or list overflow:
+        // turn offload off and let the caller use the CPU rasteriser path.
+        impl_->memory->clearReadWatch();
+        impl_->pgraph.setGpuDrawOffload(false);
+        return -1;
+    }
+    if (!impl_->pgraph.gpuFrameCaptured()) {
+        return 0;  // nothing captured this frame (e.g. 2D-only title)
+    }
+    const std::size_t written = impl_->pgraph.serializeGpuDrawList(out, capacity);
+    if (written == 0U) {
+        impl_->memory->clearReadWatch();
+        impl_->pgraph.setGpuDrawOffload(false);
+        return -1;
+    }
+    impl_->pgraph.clearGpuDrawList();
+    impl_->pgraph.clearGpuReadbackFlag();
+    return static_cast<int>(written);
 }
 
 Nv2a2D& RuntimeSession::nv2a() {

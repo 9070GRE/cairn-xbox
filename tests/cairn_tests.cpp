@@ -11725,6 +11725,520 @@ void testPhase16EarlyZAndPresenter() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Phase 17: GLES 3.0 GPU 3D draw-call offload — drawlist recording, serialisation,
+// texture snapshots, overflow/unsupported fallback and guest readback watch.
+// ---------------------------------------------------------------------------
+
+void testPhase17GpuDrawlistOffload() {
+    auto setTriColor = [](PgraphVertex& v, float r, float g, float b) {
+        v.r = r;
+        v.g = g;
+        v.b = b;
+        v.a = 1.0F;
+    };
+    auto makeTriangle = [&setTriColor](float ox, float oy, float z, float r, float g, float b) {
+        PgraphVertex a;
+        PgraphVertex bb;
+        PgraphVertex c;
+        a.x = ox + 10.0F;
+        a.y = oy + 10.0F;
+        bb.x = ox + 110.0F;
+        bb.y = oy + 10.0F;
+        c.x = ox + 10.0F;
+        c.y = oy + 110.0F;
+        a.z = bb.z = c.z = z;
+        setTriColor(a, r, g, b);
+        setTriColor(bb, r, g, b);
+        setTriColor(c, r, g, b);
+        return std::array<PgraphVertex, 3>{a, bb, c};
+    };
+    auto configureClear = [](Nv2aPgraph& pg, GuestMemory& memory, std::uint32_t color,
+                             std::uint32_t zvalue) {
+        pg.processMethod(kNv097SetColorClearValue, color, memory);
+        pg.processMethod(kNv097SetZStencilClearValue, zvalue, memory);
+        pg.processMethod(kNv097SetClearRectHorizontal, 0U | (639U << 16), memory);
+        pg.processMethod(kNv097SetClearRectVertical, 0U | (479U << 16), memory);
+    };
+    auto surfaceDiff = [](const Nv2aPgraph& a, const Nv2aPgraph& b) {
+        std::uint32_t diff = 0;
+        for (std::uint32_t y = 0; y < kNv2aPgraphHeight; ++y) {
+            for (std::uint32_t x = 0; x < kNv2aPgraphWidth; ++x) {
+                if (a.colorPixel(x, y) != b.colorPixel(x, y)) {
+                    ++diff;
+                }
+            }
+        }
+        return diff;
+    };
+    auto depthDiff = [](const Nv2aPgraph& a, const Nv2aPgraph& b) {
+        std::uint32_t diff = 0;
+        for (std::uint32_t y = 0; y < kNv2aPgraphHeight; ++y) {
+            for (std::uint32_t x = 0; x < kNv2aPgraphWidth; ++x) {
+                if (a.depthPixel(x, y) != b.depthPixel(x, y)) {
+                    ++diff;
+                }
+            }
+        }
+        return diff;
+    };
+
+    // --- 1) Capture disabled (default): no recording, zero output change ---
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        CHECK(!pg.gpuDrawCapture());
+        CHECK(!pg.gpuDrawOffload());
+        configureClear(pg, memory, 0x00102030U, 0xFFFFFF00U);
+        pg.processMethod(kNv097ClearSurface, 0x000000F1U, memory);
+        const auto tri = makeTriangle(0.0F, 0.0F, 0.5F, 1.0F, 0.0F, 0.0F);
+        pg.drawTriangle(tri[0], tri[1], tri[2]);
+        CHECK(pg.gpuDrawList().empty());
+        CHECK(pg.gpuDrawTextures().empty());
+        CHECK(!pg.gpuFrameCaptured());
+        CHECK(pg.colorPixel(0U, 0U) == 0xFF102030U);
+        CHECK(pg.colorPixel(20U, 20U) == 0xFFFF0000U);
+        CHECK(pg.stats().clearCalls == 1U);
+        CHECK(pg.stats().triangles == 1U);
+    }
+
+    // --- 2) Capture-only: drawlist state matches the CPU rasteriser exactly ---
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph ref(static_cast<std::size_t>(kGuestRamSize));
+        Nv2aPgraph cap(static_cast<std::size_t>(kGuestRamSize));
+        cap.setGpuDrawCapture(true);
+        CHECK(cap.gpuDrawCapture());
+        CHECK(!cap.gpuDrawOffload());
+        for (Nv2aPgraph* pg : {&ref, &cap}) {
+            configureClear(*pg, memory, 0x00112233U, 0xFFFFFF00U);
+            pg->processMethod(kNv097SetSurfaceFormat,
+                              0x00000128U, memory);  // A8R8G8B8 | Z24S8 | PITCH
+            pg->processMethod(kNv097SetSurfacePitch, 0x00000A00U | (0x00000A00U << 16), memory);
+            pg->processMethod(kNv097ClearSurface, 0x000000F1U, memory);
+            pg->processMethod(kNv097SetDepthTestEnable, 1U, memory);
+            pg->processMethod(kNv097SetDepthFunc, 0x0203U, memory);  // LEQUAL
+            pg->processMethod(kNv097SetDepthMask, 1U, memory);
+            pg->processMethod(kNv097SetColorMask, kNv097ColorMaskAll, memory);
+        }
+        const auto nearTri = makeTriangle(0.0F, 0.0F, 0.25F, 1.0F, 0.0F, 0.0F);
+        const auto farTri = makeTriangle(0.0F, 0.0F, 0.75F, 0.0F, 1.0F, 0.0F);
+        for (Nv2aPgraph* pg : {&ref, &cap}) {
+            pg->drawTriangle(nearTri[0], nearTri[1], nearTri[2]);
+            pg->drawTriangle(farTri[0], farTri[1], farTri[2]);  // rejected by LEQUAL
+        }
+        // Capture-only output is bit-identical to capture-off output.
+        CHECK(surfaceDiff(ref, cap) == 0U);
+        CHECK(depthDiff(ref, cap) == 0U);
+        CHECK(ref.stats().triangles == cap.stats().triangles);
+        CHECK(ref.stats().shadedPixels == cap.stats().shadedPixels);
+        CHECK(ref.stats().clearCalls == cap.stats().clearCalls);
+        CHECK(cap.gpuDrawList().size() == 3U);  // 1 clear + 2 triangles
+        CHECK(!cap.gpuDrawListFailed());
+        CHECK(!cap.gpuDrawListOverflowed());
+        CHECK(cap.gpuFrameCaptured());
+
+        const PgraphDrawCommand& clear = cap.gpuDrawList()[0];
+        CHECK(clear.type == PgraphDrawCommand::Type::Clear);
+        CHECK(clear.x0 == 0U && clear.y0 == 0U && clear.x1 == 639U && clear.y1 == 479U);
+        CHECK(clear.color == 0xFF112233U);
+        CHECK(clear.clearFlags == 3U);  // colour + depth
+        CHECK(clear.channelMask == 0x0FU);  // R | G | B | A
+        CHECK(std::fabs(clear.depth - 1.0F) < 1e-6F);
+
+        const PgraphDrawCommand& tri = cap.gpuDrawList()[1];
+        CHECK(tri.type == PgraphDrawCommand::Type::Triangle);
+        CHECK(tri.v[0].x == nearTri[0].x && tri.v[0].y == nearTri[0].y && tri.v[0].z == 0.25F);
+        CHECK(tri.v[1].x == nearTri[1].x && tri.v[1].y == nearTri[1].y);
+        CHECK(tri.v[2].x == nearTri[2].x && tri.v[2].y == nearTri[2].y);
+        CHECK(tri.v[0].r == 1.0F && tri.v[0].g == 0.0F && tri.v[0].b == 0.0F && tri.v[0].a == 1.0F);
+        CHECK(tri.clipX0 == 0U && tri.clipY0 == 0U && tri.clipX1 == 640U && tri.clipY1 == 480U);
+        CHECK(tri.depthTest == 1U);
+        CHECK(tri.depthFunc == 3U);  // GL_LEQUAL (0x203 - 0x200)
+        CHECK(tri.depthMask == 1U);
+        CHECK(tri.colorMask == 7U);  // R | G | B
+        CHECK(tri.textureIndex == 0xFFFFU);
+        CHECK(tri.textureBilinear == 0U);
+        // The rejected far triangle was still recorded with its own vertex data;
+        // the GPU depth test rejects it exactly like the CPU rasteriser.
+        CHECK(cap.gpuDrawList()[2].v[0].z == 0.75F);
+
+        // State changes are captured per triangle: GREATER, no depth write,
+        // red-only colour mask and a clipped surface rectangle.
+        cap.processMethod(kNv097SetDepthFunc, 0x0204U, memory);  // GREATER
+        cap.processMethod(kNv097SetDepthMask, 0U, memory);
+        cap.processMethod(kNv097SetColorMask, kNv097ColorMaskRed, memory);
+        cap.processMethod(kNv097SetSurfaceClipHorizontal, 4U | (100U << 16), memory);
+        cap.processMethod(kNv097SetSurfaceClipVertical, 6U | (80U << 16), memory);
+        const auto blueTri = makeTriangle(0.0F, 0.0F, 0.10F, 0.0F, 0.0F, 1.0F);
+        cap.drawTriangle(blueTri[0], blueTri[1], blueTri[2]);
+        CHECK(cap.gpuDrawList().size() == 4U);
+        const PgraphDrawCommand& last = cap.gpuDrawList()[3];
+        CHECK(last.depthFunc == 4U);  // GL_GREATER
+        CHECK(last.depthMask == 0U);
+        CHECK(last.colorMask == 1U);  // red only
+        CHECK(last.clipX0 == 4U && last.clipY0 == 6U && last.clipX1 == 104U && last.clipY1 == 86U);
+        CHECK(cap.colorPixel(20U, 20U) == 0xFFFF0000U);  // CPU reference unchanged
+        // reset() drops the list/flags but keeps the capture configuration.
+        cap.reset();
+        CHECK(cap.gpuDrawList().empty());
+        CHECK(!cap.gpuFrameCaptured());
+        CHECK(cap.gpuDrawCapture());
+    }
+
+    // --- 3) Sub-rectangle clears (the nxdk debug-text runs) + channel masks ---
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph ref(static_cast<std::size_t>(kGuestRamSize));
+        Nv2aPgraph cap(static_cast<std::size_t>(kGuestRamSize));
+        cap.setGpuDrawCapture(true);
+        for (Nv2aPgraph* pg : {&ref, &cap}) {
+            configureClear(*pg, memory, 0x00102030U, 0xFFFFFF00U);
+            pg->clear(0x000000F0U);  // full-screen colour clear
+            pg->processMethod(kNv097SetClearRectHorizontal, 20U | (26U << 16), memory);
+            pg->processMethod(kNv097SetClearRectVertical, 25U | (26U << 16), memory);
+            pg->processMethod(kNv097SetColorClearValue, 0x00FFFFFFU, memory);
+            pg->clear(0x000000F0U);  // white text run (R|G|B|A)
+        }
+        CHECK(cap.gpuDrawList().size() == 2U);
+        const PgraphDrawCommand& run = cap.gpuDrawList()[1];
+        CHECK(run.type == PgraphDrawCommand::Type::Clear);
+        CHECK(run.x0 == 20U && run.y0 == 25U && run.x1 == 26U && run.y1 == 26U);
+        CHECK(run.color == 0xFFFFFFFFU);
+        CHECK(run.clearFlags == 1U);  // colour only (no depth)
+        CHECK(run.channelMask == 0x0FU);
+        CHECK(surfaceDiff(ref, cap) == 0U);
+        CHECK(ref.colorPixel(22U, 25U) == 0xFFFFFFFFU);
+        CHECK(ref.colorPixel(19U, 25U) == 0xFF102030U);
+        // Partial channel clear: R|G only keeps blue from the destination.
+        cap.processMethod(kNv097SetColorClearValue, 0x00FF8000U, memory);
+        cap.clear(kNv097ClearSurfaceR | kNv097ClearSurfaceG);
+        CHECK(cap.gpuDrawList().size() == 3U);
+        const PgraphDrawCommand& partial = cap.gpuDrawList()[2];
+        CHECK(partial.clearFlags == 1U);
+        CHECK(partial.channelMask == 0x0BU);  // R | G | A (alpha forced opaque)
+    }
+
+    // --- 4) Offload skips CPU rasterisation and arms the readback watch ---
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2a2D nv2a(static_cast<std::size_t>(kGuestRamSize));
+        memory.attachNv2a(&nv2a);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        CHECK(pg.gpuDrawCapture());
+        CHECK(pg.gpuDrawOffload());
+        pg.processMethod(kNv097SetSurfaceFormat, 0x00000128U, memory);
+        pg.processMethod(kNv097SetSurfacePitch, 0x00000A00U | (0x00000A00U << 16), memory);
+        pg.setColorDmaContext(0x000110D0U, 0x00204003U);
+        configureClear(pg, memory, 0x00123456U, 0xFFFFFF00U);
+        pg.clear(0x000000F1U);
+        const auto tri = makeTriangle(0.0F, 0.0F, 0.5F, 0.0F, 1.0F, 0.0F);
+        pg.drawTriangle(tri[0], tri[1], tri[2]);
+        CHECK(pg.gpuDrawList().size() == 2U);
+        CHECK(pg.gpuDrawList()[0].type == PgraphDrawCommand::Type::Clear);
+        CHECK(pg.gpuDrawList()[1].type == PgraphDrawCommand::Type::Triangle);
+        CHECK(pg.stats().clearCalls == 1U);
+        CHECK(pg.stats().triangles == 1U);
+        CHECK(pg.stats().shadedPixels == 0U);
+        CHECK(pg.stats().guestPixelsWritten == 0U);
+        CHECK(pg.colorPixel(0U, 0U) == 0xFF000000U);  // CPU surface never drawn
+        CHECK(pg.guestSurfaceActive());
+        CHECK(!pg.gpuReadbackRequested());
+        // A guest read from the colour surface is detected as readback and
+        // the guest surface itself was never written while offloaded.
+        CHECK(guestRead32(memory, 0x00204000U) == 0U);
+        CHECK(pg.gpuReadbackRequested());
+        pg.clearGpuReadbackFlag();
+        CHECK(!pg.gpuReadbackRequested());
+        // Reads outside the watched colour surface are ignored.
+        (void)guestRead32(memory, 0x00001000U);
+        CHECK(!pg.gpuReadbackRequested());
+        pg.setGpuDrawOffload(false);
+        CHECK(!pg.gpuDrawOffload());
+        CHECK(!pg.gpuDrawCapture());
+    }
+
+    // --- 5) Serialisation ("CGD1" stream) round-trip ---
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawCapture(true);
+        configureClear(pg, memory, 0x00A1B2C3U, 0xFFFFFF00U);
+        pg.processMethod(kNv097SetDepthTestEnable, 1U, memory);
+        pg.processMethod(kNv097SetDepthFunc, 0x0203U, memory);
+        pg.processMethod(kNv097SetDepthMask, 1U, memory);
+        auto tri = makeTriangle(12.0F, 34.0F, 0.375F, 0.25F, 0.5F, 0.75F);
+        tri[0].u = 0.125F;
+        tri[0].v = 0.875F;
+        pg.drawTriangle(tri[0], tri[1], tri[2]);
+        pg.clear(0x000000F0U);
+        CHECK(pg.gpuDrawList().size() == 2U);
+        const std::size_t need = pg.gpuDrawListSerializedSize();
+        CHECK(need == 20U + 20U + 124U);
+        std::vector<std::byte> small(need - 1U);
+        CHECK(pg.serializeGpuDrawList(small.data(), small.size()) == 0U);
+        std::vector<std::byte> buffer(need);
+        CHECK(pg.serializeGpuDrawList(buffer.data(), buffer.size()) == need);
+        auto readU32 = [&buffer](std::size_t off) {
+            return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buffer[off])) |
+                   (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buffer[off + 1])) << 8) |
+                   (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buffer[off + 2])) << 16) |
+                   (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buffer[off + 3])) << 24);
+        };
+        auto readU16 = [&buffer](std::size_t off) {
+            return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buffer[off])) |
+                   (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buffer[off + 1])) << 8);
+        };
+        auto readF32 = [&readU32](std::size_t off) {
+            const std::uint32_t bits = readU32(off);
+            float value = 0.0F;
+            std::memcpy(&value, &bits, sizeof(value));
+            return value;
+        };
+        CHECK(readU32(0) == kNv2aGpuDrawMagic);
+        CHECK(readU32(4) == kNv2aGpuDrawVersion);
+        CHECK(readU32(8) == 2U);   // command count
+        CHECK(readU32(12) == 0U);  // texture count
+        CHECK(readU32(16) == 0U);  // flags
+        // Command 0: triangle (clear came second in the list order above).
+        CHECK(std::to_integer<std::uint8_t>(buffer[20]) == 2U);
+        CHECK(std::to_integer<std::uint8_t>(buffer[21]) == 3U);  // depth test + depth mask
+        CHECK(std::to_integer<std::uint8_t>(buffer[22]) == 7U);  // colour mask RGB
+        CHECK(std::to_integer<std::uint8_t>(buffer[23]) == 3U);  // LEQUAL
+        CHECK(readU16(24) == 0U && readU16(26) == 0U && readU16(28) == 640U && readU16(30) == 480U);
+        CHECK(readU16(32) == 0xFFFFU);  // no texture
+        CHECK(readF32(36) == tri[0].x && readF32(40) == tri[0].y && readF32(44) == tri[0].z);
+        CHECK(readF32(48) == 0.25F && readF32(52) == 0.5F && readF32(56) == 0.75F && readF32(60) == 1.0F);
+        CHECK(readF32(64) == 0.125F && readF32(68) == 0.875F);
+        CHECK(readF32(36 + 36) == tri[1].x);  // vertex 1 starts at +16+36
+        CHECK(readF32(36 + 72) == tri[2].x);  // vertex 2 starts at +16+72
+        // Command 1: clear (byte offset 20 + 124 = 144).
+        CHECK(std::to_integer<std::uint8_t>(buffer[144]) == 1U);
+        CHECK(std::to_integer<std::uint8_t>(buffer[145]) == 1U);  // colour only
+        CHECK(std::to_integer<std::uint8_t>(buffer[146]) == 0x0FU);
+        CHECK(readU16(148) == 0U && readU16(150) == 0U && readU16(152) == 639U && readU16(154) == 479U);
+        CHECK(readU32(156) == 0xFFA1B2C3U);
+        CHECK(readF32(160) == 1.0F);
+    }
+
+    // --- 6) Texture-0 snapshot (linear A8R8G8B8) + dedupe + bilinear flag ---
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph ref(static_cast<std::size_t>(kGuestRamSize));
+        Nv2aPgraph cap(static_cast<std::size_t>(kGuestRamSize));
+        cap.setGpuDrawCapture(true);
+        constexpr std::uint32_t kTexAddr = 0x00910000U;
+        const std::uint32_t texels[16] = {
+            0xFFE03030U, 0xFF30C050U, 0xFF3050E0U, 0xFFE0C040U,
+            0xFF30C0D0U, 0xFFD040C0U, 0xFFF0F0F0U, 0xFF808080U,
+            0xFF102030U, 0xFF405060U, 0xFF708090U, 0xFFA0B0C0U,
+            0xFFFF0000U, 0xFF00FF00U, 0xFF0000FFU, 0xFFFFFFFFU,
+        };
+        for (std::uint32_t i = 0; i < 16U; ++i) {
+            CHECK(putGuest32(memory, kTexAddr + i * 4U, texels[i]));
+        }
+        for (Nv2aPgraph* pg : {&ref, &cap}) {
+            configureClear(*pg, memory, 0xFF000000U, 0xFFFFFF00U);
+            pg->processMethod(kNv097ClearSurface, 0x000000F0U, memory);
+            pg->processMethod(kNv097SetTextureOffset, kTexAddr, memory);
+            pg->processMethod(kNv097SetTextureFormat, (kNv097TextureColorLuImageA8R8G8B8 << 8) | (2U << 4), memory);
+            pg->processMethod(kNv097SetTextureAddress, 1U, memory);
+            pg->processMethod(kNv097SetTextureFilter, 0U, memory);
+            pg->processMethod(kNv097SetTextureImageRect, (4U << 16) | 4U, memory);
+            pg->processMethod(kNv097SetTextureControl0, kNv097TextureControl0Enable, memory);
+            PgraphVertex a;
+            PgraphVertex bb;
+            PgraphVertex c;
+            a.x = 20.0F; a.y = 20.0F; a.z = 0.5F; a.u = 0.0F; a.v = 0.0F;
+            bb.x = 200.0F; bb.y = 20.0F; bb.z = 0.5F; bb.u = 1.0F; bb.v = 0.0F;
+            c.x = 20.0F; c.y = 200.0F; c.z = 0.5F; c.u = 0.0F; c.v = 1.0F;
+            a.r = a.g = a.b = 1.0F; a.a = 1.0F;
+            bb.r = bb.g = bb.b = 1.0F; bb.a = 1.0F;
+            c.r = c.g = c.b = 1.0F; c.a = 1.0F;
+            pg->drawTriangle(a, bb, c, &memory);
+            pg->drawTriangle(a, bb, c, &memory);  // second draw reuses the snapshot
+        }
+        CHECK(surfaceDiff(ref, cap) == 0U);
+        CHECK(cap.gpuDrawTextures().size() == 1U);
+        const PgraphGpuTexture& tex = cap.gpuDrawTextures()[0];
+        CHECK(tex.width == 4U && tex.height == 4U);
+        CHECK(tex.bilinear == 0U);
+        CHECK(tex.rgba.size() == 64U);
+        // Texel 0 = 0xFFE03030 -> R=E0, G=30, B=30, A=FF (opaque).
+        CHECK(tex.rgba[0] == 0xE0U && tex.rgba[1] == 0x30U && tex.rgba[2] == 0x30U && tex.rgba[3] == 0xFFU);
+        // Texel 15 (row 3, col 3) = 0xFFFFFFFF.
+        CHECK(tex.rgba[63] == 0xFFU && tex.rgba[60] == 0xFFU);
+        // Texel 12 (row 3, col 0) = 0xFFFF0000 -> R=FF, G=00, B=00.
+        CHECK(tex.rgba[48] == 0xFFU && tex.rgba[49] == 0x00U && tex.rgba[50] == 0x00U);
+        CHECK(cap.gpuDrawList().size() == 3U);  // 1 clear + 2 triangles
+        const PgraphDrawCommand& tri = cap.gpuDrawList()[1];
+        CHECK(tri.textureIndex == 0U);
+        CHECK(tri.textureBilinear == 0U);
+        CHECK(tri.v[0].u == 0.0F && tri.v[0].v == 0.0F && tri.v[1].u == 1.0F && tri.v[1].v == 0.0F);
+        CHECK(cap.gpuDrawList()[2].textureIndex == 0U);
+        // Serialisation includes the texture snapshot.
+        std::vector<std::byte> buffer(cap.gpuDrawListSerializedSize());
+        CHECK(cap.serializeGpuDrawList(buffer.data(), buffer.size()) == buffer.size());
+        CHECK(buffer.size() == 20U + 8U + 64U + 20U + 124U * 2U);
+        auto readU32 = [&buffer](std::size_t off) {
+            return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buffer[off])) |
+                   (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buffer[off + 1])) << 8) |
+                   (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buffer[off + 2])) << 16) |
+                   (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buffer[off + 3])) << 24);
+        };
+        CHECK(readU32(12) == 1U);  // texture count
+        CHECK(std::to_integer<std::uint8_t>(buffer[20]) == 4U && std::to_integer<std::uint8_t>(buffer[21]) == 0U);
+        CHECK(std::to_integer<std::uint8_t>(buffer[22]) == 4U && std::to_integer<std::uint8_t>(buffer[23]) == 0U);
+        CHECK(std::to_integer<std::uint8_t>(buffer[28]) == 0xE0U);
+        // Linear filter sets the bilinear flag on a new snapshot.
+        cap.processMethod(kNv097SetTextureFilter, kNv097TextureFilterLinearNibble << 24, memory);
+        auto tri2 = makeTriangle(0.0F, 0.0F, 0.5F, 1.0F, 1.0F, 1.0F);
+        tri2[0].u = 0.5F;
+        cap.drawTriangle(tri2[0], tri2[1], tri2[2], &memory);
+        CHECK(cap.gpuDrawTextures().size() == 2U);
+        CHECK(cap.gpuDrawTextures()[1].bilinear == 1U);
+        CHECK(cap.gpuDrawList().back().textureIndex == 1U);
+        CHECK(cap.gpuDrawList().back().textureBilinear == 1U);
+    }
+
+    // --- 7) Unsupported draws fail the list and fall back to the CPU path ---
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        // A non-passthrough register combiner chain cannot be compiled on GPU.
+        pg.processMethod(kNv097SetCombinerControl, 1U, memory);
+        CHECK(pg.registerCombinerEnabled());
+        CHECK(!pg.registerCombinerIsDiffusePassthrough());
+        const auto tri = makeTriangle(0.0F, 0.0F, 0.5F, 1.0F, 0.0F, 0.0F);
+        pg.drawTriangle(tri[0], tri[1], tri[2]);
+        CHECK(pg.gpuDrawListFailed());
+        CHECK(!pg.gpuDrawOffload());  // CPU path restored for the rest of the frame
+        CHECK(pg.gpuDrawList().empty());
+        CHECK(pg.stats().shadedPixels > 0U);  // CPU rasteriser drew it
+        CHECK((pg.colorPixel(20U, 20U) >> 16) >= 0xF0U);
+        // Lines / points are unsupported too.
+        Nv2aPgraph lines(static_cast<std::size_t>(kGuestRamSize));
+        lines.setGpuDrawOffload(true);
+        PgraphVertex a;
+        PgraphVertex bb;
+        a.x = 10.0F; a.y = 10.0F;
+        bb.x = 50.0F; bb.y = 10.0F;
+        lines.drawLine(a, bb);
+        CHECK(lines.gpuDrawListFailed());
+        CHECK(!lines.gpuDrawOffload());
+        CHECK(lines.stats().lines == 1U);
+        Nv2aPgraph points(static_cast<std::size_t>(kGuestRamSize));
+        points.setGpuDrawOffload(true);
+        points.drawPoint(a);
+        CHECK(points.gpuDrawListFailed());
+        CHECK(!points.gpuDrawOffload());
+        CHECK(points.stats().points == 1U);
+        // Un-snapshottable texture (DXT-style unknown format) falls back.
+        Nv2aPgraph badTex(static_cast<std::size_t>(kGuestRamSize));
+        badTex.setGpuDrawOffload(true);
+        badTex.processMethod(kNv097SetTextureOffset, 0x00910000U, memory);
+        badTex.processMethod(kNv097SetTextureFormat, (0x20U << 8) | (2U << 4), memory);
+        badTex.processMethod(kNv097SetTextureImageRect, (4U << 16) | 4U, memory);
+        badTex.processMethod(kNv097SetTextureControl0, kNv097TextureControl0Enable, memory);
+        badTex.drawTriangle(tri[0], tri[1], tri[2], &memory);
+        CHECK(badTex.gpuDrawListFailed());
+        CHECK(!badTex.gpuDrawOffload());
+        CHECK(badTex.gpuDrawTextures().empty());
+    }
+
+    // --- 8) Overflow cap (kNv2aGpuDrawMaxCommands) ---
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        configureClear(pg, memory, 0x00223344U, 0xFFFFFF00U);
+        for (std::uint32_t i = 0; i < kNv2aGpuDrawMaxCommands; ++i) {
+            pg.clear(0x000000F0U);
+        }
+        CHECK(pg.gpuDrawList().size() == kNv2aGpuDrawMaxCommands);
+        CHECK(!pg.gpuDrawListOverflowed());
+        CHECK(!pg.gpuDrawListFailed());
+        CHECK(pg.gpuDrawOffload());
+        CHECK(pg.colorPixel(0U, 0U) == 0xFF000000U);  // all clears were offloaded
+        pg.clear(0x000000F0U);  // exceeds the cap -> overflow + fallback
+        CHECK(pg.gpuDrawListOverflowed());
+        CHECK(pg.gpuDrawListFailed());
+        CHECK(!pg.gpuDrawOffload());  // failure restores the CPU path
+        CHECK(pg.gpuDrawList().size() == kNv2aGpuDrawMaxCommands);
+        CHECK(pg.colorPixel(0U, 0U) == 0xFF223344U);  // this clear ran on CPU
+
+        // --- 9) GuestMemory readback watch incl. the Shadow RAM alias ---
+        GuestMemory watched(kGuestRamSize);
+        std::atomic<bool> flag{false};
+        watched.watchReads(0x00200000U, 0x00201000U, &flag);
+        (void)guestRead32(watched, 0x00001000U);
+        CHECK(!flag.load());
+        (void)guestRead32(watched, 0xF0200000U);  // Shadow RAM alias of 0x00200000
+        CHECK(flag.load());
+        flag.store(false);
+        watched.clearReadWatch();
+        (void)guestRead32(watched, 0x00200000U);
+        CHECK(!flag.load());
+        // Writes never trigger the read watch.
+        watched.watchReads(0x00200000U, 0x00201000U, &flag);
+        CHECK(putGuest32(watched, 0x00200000U, 0x12345678U));
+        CHECK(!flag.load());
+    }
+
+    // --- 10) RuntimeSession renderGpuDrawList API ---
+    {
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe({std::byte{0xF4}}, {49}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+        Framebuffer fb(640, 480);
+        RuntimeSession session;
+        session.attachFramebuffer(&fb);
+        CHECK(session.start(reader, "gpu-drawlist-demo.xbe"));
+        while (session.step(1000)) {
+        }
+        CHECK(session.result().halted);
+        CHECK(!session.gpuDrawOffloadEnabled());
+        session.setGpuDrawOffload(true);
+        CHECK(session.gpuDrawOffloadEnabled());
+        session.pgraph().processMethod(kNv097SetSurfaceFormat, 0x00000128U, session.memory());
+        session.pgraph().processMethod(kNv097SetSurfacePitch, 0x00000A00U | (0x00000A00U << 16),
+                                       session.memory());
+        session.pgraph().setColorDmaContext(0x000110D0U, 0x00204003U);
+        session.pgraph().processMethod(kNv097SetColorClearValue, 0x00123456U, session.memory());
+        session.pgraph().processMethod(kNv097SetClearRectHorizontal, 0U | (639U << 16),
+                                       session.memory());
+        session.pgraph().processMethod(kNv097SetClearRectVertical, 0U | (479U << 16),
+                                       session.memory());
+        session.pgraph().clear(0x000000F0U);
+        std::vector<std::byte> out(4096);
+        int written = session.renderGpuDrawList(out.data(), out.size());
+        CHECK(written == 40);  // header (20) + one clear (20)
+        CHECK(session.renderGpuDrawList(out.data(), out.size()) == 0);  // list reset
+        // Guest framebuffer readback -> fallback (-1) and offload disabled.
+        session.pgraph().clear(0x000000F0U);
+        CHECK(guestRead32(session.memory(), 0x00204000U) == 0U);
+        CHECK(session.renderGpuDrawList(out.data(), out.size()) == -1);
+        CHECK(!session.gpuDrawOffloadEnabled());
+        // Buffer too small -> fallback (-1) and offload disabled.
+        session.setGpuDrawOffload(true);
+        session.pgraph().clear(0x000000F0U);
+        CHECK(session.renderGpuDrawList(out.data(), 8) == -1);
+        CHECK(!session.gpuDrawOffloadEnabled());
+        // Disabling restores the ordinary CPU sync path (the next clear is
+        // rasterised/cleared on the CPU again).
+        session.setGpuDrawOffload(false);
+        session.pgraph().clear(0x000000F0U);
+        CHECK(session.pgraph().colorPixel(0U, 0U) == 0xFF123456U);
+        CHECK(session.syncFramebuffer());
+        // syncFramebuffer with offload active but no captured commands (2D path)
+        // still copies the guest framebuffer normally.
+        session.setGpuDrawOffload(true);
+        CHECK(session.syncFramebuffer());
+        CHECK(session.renderGpuDrawList(out.data(), out.size()) == 0);
+    }
+}
+
 int main() {
     testReaderBasics();
     testXbeRetail();
@@ -11796,6 +12310,7 @@ int main() {
     testPhase15SessionLogBuffer();
     testPhase15RegisterCombiners();
     testPhase16EarlyZAndPresenter();
+    testPhase17GpuDrawlistOffload();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

@@ -511,6 +511,17 @@ bool Nv2aPgraph::runRegisterCombiner(const float diffuse[4], bool hasTexel,
 
 void Nv2aPgraph::drawTriangle(const PgraphVertex& a, const PgraphVertex& b,
                               const PgraphVertex& c, const GuestMemory* memory) {
+    // Phase 17: when GPU drawlist capture is enabled, record the triangle with
+    // the state the CPU rasteriser would use. With offload active the recorded
+    // triangle is left to the GPU; with capture only (or after an unsupported
+    // draw failed the list) the CPU rasteriser still produces the reference
+    // frame, so capture-only output is bit-identical to capture-off output.
+    if (gpuDrawCapture_ && !drawListFailed_) {
+        const GpuRecordResult result = recordGpuTriangle(a, b, c, memory);
+        if (result != GpuRecordResult::Unsupported && gpuDrawOffload_) {
+            return;
+        }
+    }
     // Phase-15 dispatch: register-combiner rasteriser when the guest
     // programmed combiners, otherwise the legacy diffuse rasteriser.
     if (registerCombinerEnabled()) {

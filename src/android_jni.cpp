@@ -212,6 +212,10 @@ std::atomic<jlong> g_perfHitRatePermille{0};
 std::atomic<jlong> g_perfInvalidations{0};
 std::atomic<jlong> g_perfAudioUnderruns{0};
 std::atomic<bool> g_blockCacheEnabled{true};
+// Phase 17: remembered GLES 3.0 GPU 3D drawlist offload request. Applied to
+// every new session so a session created while the GPU presenter is active
+// keeps the offload, and cleared when the GPU path fails or is disabled.
+std::atomic<bool> g_gpuDrawOffloadRequested{false};
 
 void clearPerfSnapshot() {
     g_perfStepsPerSec.store(0);
@@ -592,6 +596,9 @@ Java_org_cairn_xbox_NativeBridge_nativeStartSessionFd(JNIEnv* env,
                 }
             }
         }
+        // Phase 17: apply the remembered GPU drawlist offload request before
+        // the stepping thread starts using the session.
+        session->setGpuDrawOffload(g_gpuDrawOffloadRequested.load(std::memory_order_relaxed));
         g_runProgress.running.store(true);
         g_runProgress.steps.store(0);
         g_runProgress.eip.store(session->progress().eip.load());
@@ -921,6 +928,61 @@ Java_org_cairn_xbox_NativeBridge_nativeRenderSourceFrame(JNIEnv* env,
             g_statusFramebuffer.setFrameInterpolation(settings.frameInterp);
         }
         return guestActive;
+    } catch (...) {
+        return -1;
+    }
+}
+
+// Phase 17: enables/disables the GLES 3.0 GPU 3D drawlist offload (drawlist
+// capture + CPU-rasteriser skip in Nv2aPgraph) for the live session and
+// remembers the request for the next session. Disabling restores the
+// authoritative CPU rasteriser path on the next sync.
+extern "C" JNIEXPORT void JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeSetGpuDrawOffload(JNIEnv* /* env */,
+                                                         jclass /* clazz */,
+                                                         jboolean enabled) {
+    const bool on = enabled == JNI_TRUE;
+    g_gpuDrawOffloadRequested.store(on, std::memory_order_relaxed);
+    try {
+        std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+        if (g_session) {
+            g_session->setGpuDrawOffload(on);
+        }
+    } catch (...) {
+        // Never let a C++ exception cross the JNI boundary.
+    }
+}
+
+// Phase 17: executes the queued PGRAPH pushbuffers into the frame drawlist
+// (CPU rasterisation skipped while offload is enabled), serialises it as the
+// little-endian "CGD1" stream into the caller-owned direct ByteBuffer, and
+// resets the list. Returns bytes written (> 0), 0 when no PGRAPH command was
+// captured this frame (present the software/2D source instead), or -1 when
+// the caller must fall back to the CPU path (offload not armed, unsupported
+// draw, list overflow or guest framebuffer readback was detected; offload is
+// switched off on failure).
+extern "C" JNIEXPORT jint JNICALL
+Java_org_cairn_xbox_NativeBridge_nativeRenderGpuDrawList(JNIEnv* env,
+                                                         jclass /* clazz */,
+                                                         jobject outDrawList,
+                                                         jint capacityBytes) {
+    try {
+        if (outDrawList == nullptr || capacityBytes < 20) {
+            return -1;
+        }
+        void* raw = env->GetDirectBufferAddress(outDrawList);
+        const jlong capacity = env->GetDirectBufferCapacity(outDrawList);
+        if (raw == nullptr || capacity < static_cast<jlong>(capacityBytes)) {
+            return -1;
+        }
+        std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+        if (!g_session) {
+            return -1;
+        }
+        return static_cast<jint>(g_session->renderGpuDrawList(
+            static_cast<std::byte*>(raw), static_cast<std::size_t>(capacityBytes)));
+    } catch (const std::exception&) {
+        return -1;
     } catch (...) {
         return -1;
     }

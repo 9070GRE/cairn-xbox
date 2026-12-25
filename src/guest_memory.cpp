@@ -51,18 +51,31 @@ inline bool shadowRamOffset(std::uint32_t address, std::size_t length, std::size
 
 }  // namespace
 
+void GuestMemory::notifyReadWatch(std::uint32_t offset, std::size_t length) const noexcept {
+    if (readWatchFlag_ == nullptr || length == 0U) {
+        return;
+    }
+    if (offset < readWatchEnd_ && offset + length > readWatchStart_) {
+        if (!readWatchFlag_->load(std::memory_order_relaxed)) {
+            readWatchFlag_->store(true, std::memory_order_relaxed);
+        }
+    }
+}
+
 bool GuestMemory::read(std::uint32_t address, std::span<std::byte> destination) const noexcept {
     if (nv2a_ != nullptr && Nv2a2D::isMmioRange(address, destination.size())) {
         return nv2a_->mmioRead(address, destination);
     }
     std::uint32_t offset = 0;
     if (shadowRamOffset(address, destination.size(), ram_.size(), offset)) {
+        notifyReadWatch(offset, destination.size());
         std::copy_n(ram_.begin() + offset, destination.size(), destination.begin());
         return true;
     }
     if (!contains(address, destination.size())) {
         return false;
     }
+    notifyReadWatch(address, destination.size());
     std::copy_n(ram_.begin() + address, destination.size(), destination.begin());
     return true;
 }

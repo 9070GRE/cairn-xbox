@@ -400,6 +400,14 @@ void Nv2aPgraph::reset() noexcept {
     color_.clear();
     depth_.clear();
     pendingVertices_.clear();
+    // Phase 17: drop any captured GPU drawlist/frame state (capture/offload
+    // configuration flags are session settings and stay as configured).
+    clearGpuDrawList();
+    gpuReadbackFlag_.store(false, std::memory_order_relaxed);
+    if (activeMemory_ != nullptr) {
+        activeMemory_->clearReadWatch();
+    }
+    activeMemory_ = nullptr;
 
     surfaceFormat_ = kNv097SurfaceFormatColorA8R8G8B8 |
                      (kNv097SurfaceFormatZetaZ24S8 << 4) |
@@ -585,6 +593,27 @@ bool Nv2aPgraph::executePushBufferRange(const GuestMemory& memory,
         ++stats_.malformedCommands;
         return false;
     }
+
+    // Phase 17: pushbuffer words may live inside the guest colour surface
+    // range (e.g. the synthetic 3D demo); native method-word reads must not
+    // look like guest framebuffer readback. Suspend the read watch while the
+    // pushbuffer executes and re-arm it afterwards when offload is active.
+    struct GpuReadWatchGuard {
+        Nv2aPgraph* self;
+        bool previous;
+        explicit GpuReadWatchGuard(Nv2aPgraph* p) noexcept : self(p), previous(p->gpuWatchSuppressed_) {
+            self->gpuWatchSuppressed_ = true;
+            if (self->activeMemory_ != nullptr) {
+                self->activeMemory_->clearReadWatch();
+            }
+        }
+        ~GpuReadWatchGuard() {
+            self->gpuWatchSuppressed_ = previous;
+            if (!previous && self->gpuDrawOffload_ && self->guestSurfaceActive_) {
+                self->armGpuReadWatch();
+            }
+        }
+    } watchGuard(this);
 
     auto readWord = [&memory](std::uint32_t address, std::uint32_t& out) noexcept -> bool {
         std::array<std::byte, 4> raw{};
@@ -1152,6 +1181,18 @@ void Nv2aPgraph::clear(std::uint32_t mask) {
     const bool clearColor = (mask & (kNv097ClearSurfaceR | kNv097ClearSurfaceG |
                                      kNv097ClearSurfaceB | kNv097ClearSurfaceA)) != 0U;
     const bool clearDepth = (mask & kNv097ClearSurfaceZ) != 0U;
+    // Phase 17: record the clear (full surface or a sub-rectangle, e.g. the
+    // nxdk debug-text runs) for the GPU drawlist; when offload is active the
+    // CPU-side fill is skipped and the GPU renderer owns this command.
+    if (gpuDrawCapture_) {
+        recordGpuClearCommand(mask, xmin, xmax, ymin, ymax, clearColor, clearDepth);
+        if (gpuDrawOffload_) {
+            hasFrame_ = true;
+            dirty_ = true;
+            ++stats_.clearCalls;
+            return;
+        }
+    }
     if (xmax >= xmin && ymax >= ymin) {
         const std::uint32_t clearColorValue = 0xFF000000U | (colorClearValue_ & 0x00FFFFFFU);
         const float depthValue = depthClearValue();
@@ -1534,6 +1575,11 @@ void Nv2aPgraph::drawTriangleLegacy(const PgraphVertex& a,
 }
 
 void Nv2aPgraph::drawLine(const PgraphVertex& a, const PgraphVertex& b, const GuestMemory* memory) {
+    if (gpuDrawCapture_ && !drawListFailed_) {
+        // Lines are not offloaded in phase 17: mark the frame failed so the
+        // caller falls back to the CPU path, and rasterise this line on CPU.
+        failGpuDrawList();
+    }
     ensureSurface();
     hasFrame_ = true;
     dirty_ = true;
@@ -1575,6 +1621,9 @@ void Nv2aPgraph::drawLine(const PgraphVertex& a, const PgraphVertex& b, const Gu
 }
 
 void Nv2aPgraph::drawPoint(const PgraphVertex& vertex, const GuestMemory* memory) {
+    if (gpuDrawCapture_ && !drawListFailed_) {
+        failGpuDrawList();
+    }
     ensureSurface();
     hasFrame_ = true;
     dirty_ = true;

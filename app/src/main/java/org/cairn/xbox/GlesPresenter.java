@@ -124,6 +124,10 @@ final class GlesPresenter {
     private int uOutSizeLoc = -1;
     private final int[] textures = new int[2];
     private int vao = 0;
+    // Phase 17: optional GLES 3.0 GPU 3D draw-call renderer sharing this EGL
+    // context. Null when its shaders/FBO failed: the Phase-16 presenter still
+    // works and the CPU rasteriser keeps rendering 3D frames.
+    private GlesPgraphRenderer pgraphRenderer = null;
 
     private final int[] queryScratch = new int[1];
     private boolean ready = false;
@@ -261,7 +265,41 @@ final class GlesPresenter {
         GLES30.glDisable(GLES30.GL_BLEND);
         GLES30.glDisable(GLES30.GL_CULL_FACE);
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST);
+        // Phase 17: optional GPU 3D drawlist renderer. Failure here only
+        // disables the 3D offload; the presenter itself stays functional.
+        try {
+            final GlesPgraphRenderer candidate = new GlesPgraphRenderer();
+            if (candidate.initialize() && candidate.initializeTarget(textures[0]) &&
+                    candidate.initializeTarget(textures[1])) {
+                pgraphRenderer = candidate;
+            } else {
+                candidate.release();
+                pgraphRenderer = null;
+                Log.w(TAG, "GLES 3.0 pgraph GPU renderer unavailable; using CPU 3D rasteriser");
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "GLES 3.0 pgraph GPU renderer init failed", error);
+            pgraphRenderer = null;
+        }
         return true;
+    }
+
+    /** True when the Phase-17 GPU 3D draw-call renderer is available. */
+    boolean supportsPgraph() {
+        return ready && pgraphRenderer != null;
+    }
+
+    /** Permanently disables the GPU 3D drawlist path for this presenter (fallback). */
+    void disablePgraph() {
+        final GlesPgraphRenderer renderer = pgraphRenderer;
+        pgraphRenderer = null;
+        if (renderer != null) {
+            try {
+                renderer.release();
+            } catch (Throwable ignored) {
+                // Context may be gone; the CPU path still works.
+            }
+        }
     }
 
     private static int compileShader(int type, String source) {
@@ -374,59 +412,138 @@ final class GlesPresenter {
                         GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, frameRgba);
             }
 
-            // Letter-boxed destination rectangle: 4:3 (native 640x480) or the
-            // 16:9 widescreen stretch, centred on the surface.
-            final float aspect = widescreen ? (16.0f / 9.0f) : (4.0f / 3.0f);
-            int drawW = outW;
-            int drawH = Math.round(outW / aspect);
-            if (drawH > outH) {
-                drawH = outH;
-                drawW = Math.round(outH * aspect);
-            }
-            if (drawW < 1) {
-                drawW = 1;
-            }
-            if (drawH < 1) {
-                drawH = 1;
-            }
-            final int left = (outW - drawW) / 2;
-            final int top = (outH - drawH) / 2;
-
-            GLES30.glViewport(0, 0, outW, outH);
-            GLES30.glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
-            GLES30.glViewport(left, top, drawW, drawH);
-
-            GLES30.glUseProgram(program);
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[curIdx]);
-            GLES30.glUniform1i(uCurrentLoc, 0);
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[prevIdx]);
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, glFilter);
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, glFilter);
-            GLES30.glUniform1i(uPreviousLoc, 1);
-            GLES30.glUniform1i(uFilterLoc, filter);
-            GLES30.glUniform1f(uMixPrevLoc, (interpolate && hasPrevious) ? 0.5f : 0.0f);
-            GLES30.glUniform2f(uOutSizeLoc, (float) drawW, (float) drawH);
-            GLES30.glBindVertexArray(vao);
-            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
-            GLES30.glBindVertexArray(0);
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
-
-            if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
-                Log.w(TAG, "eglSwapBuffers failed: 0x" +
-                        Integer.toHexString(EGL14.eglGetError()));
-                return false;
-            }
-            // The frame just drawn becomes the previous frame for interpolation.
-            currentTextureIndex = prevIdx;
-            hasPrevious = true;
-            return true;
+            return presentCurrent(curIdx, prevIdx, filter, glFilter,
+                    (interpolate && hasPrevious) ? 0.5f : 0.0f, outW, outH, widescreen);
         } catch (Throwable error) {
             Log.w(TAG, "GLES presenter draw failed", error);
             return false;
         }
+    }
+
+    /**
+     * Phase 17: renders a captured NV2A PGRAPH drawlist on the GPU into the
+     * offscreen FBO (colours land in the current frame texture) and then
+     * presents it through the same Phase-16 shader (scaling, 4:3/16:9,
+     * Nearest/Bilinear/Sharpen, optional 50:50 frame interpolation).
+     *
+     * <p>Returns false on any GL / FBO / drawlist failure so PlayerActivity
+     * disables the GPU 3D offload and falls back to the CPU rasteriser and
+     * software-frame presenter.
+     */
+    boolean drawGpuFrame(ByteBuffer drawList, int byteCount, int filterMode,
+                         boolean interpolate, boolean widescreen) {
+        if (!ready || pgraphRenderer == null || drawList == null || byteCount < 20) {
+            return false;
+        }
+        try {
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                return false;
+            }
+            final int outW = querySurfaceWidth();
+            final int outH = querySurfaceHeight();
+            if (outW <= 0 || outH <= 0) {
+                return false;
+            }
+            final int filter = Math.max(0, Math.min(2, filterMode));
+            final int glFilter = (filter == 0) ? GLES30.GL_NEAREST : GLES30.GL_LINEAR;
+            final int curIdx = currentTextureIndex;
+            final int prevIdx = 1 - curIdx;
+
+            // Do not keep the render target texture bound to a unit while the
+            // FBO renders into it (avoids a feedback loop on strict drivers).
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0);
+            if (!pgraphRenderer.render(drawList, byteCount, textures[curIdx])) {
+                try {
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+                } catch (Throwable ignored) {
+                }
+                return false;
+            }
+            if (interpolate && !hasPrevious) {
+                // First interpolated frame: previous = just rendered frame.
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, pgraphRenderer.framebufferId());
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[prevIdx]);
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, glFilter);
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, glFilter);
+                GLES30.glCopyTexSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, 0, 0,
+                        SRC_WIDTH, SRC_HEIGHT);
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+            }
+            return presentCurrent(curIdx, prevIdx, filter, glFilter,
+                    (interpolate && hasPrevious) ? 0.5f : 0.0f, outW, outH, widescreen);
+        } catch (Throwable error) {
+            Log.w(TAG, "GLES presenter GPU frame failed", error);
+            try {
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
+    }
+
+    /** Presents textures[curIdx] (with textures[prevIdx] when mixing) on the EGL surface. */
+    private boolean presentCurrent(int curIdx, int prevIdx, int filter, int glFilter,
+                                   float mixPrev, int outW, int outH, boolean widescreen) {
+        // Letter-boxed destination rectangle: 4:3 (native 640x480) or the
+        // 16:9 widescreen stretch, centred on the surface.
+        final float aspect = widescreen ? (16.0f / 9.0f) : (4.0f / 3.0f);
+        int drawW = outW;
+        int drawH = Math.round(outW / aspect);
+        if (drawH > outH) {
+            drawH = outH;
+            drawW = Math.round(outH * aspect);
+        }
+        if (drawW < 1) {
+            drawW = 1;
+        }
+        if (drawH < 1) {
+            drawH = 1;
+        }
+        final int left = (outW - drawW) / 2;
+        final int top = (outH - drawH) / 2;
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST);
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST);
+        GLES30.glDisable(GLES30.GL_CULL_FACE);
+        GLES30.glDisable(GLES30.GL_BLEND);
+        GLES30.glColorMask(true, true, true, true);
+        GLES30.glDepthMask(true);
+        GLES30.glViewport(0, 0, outW, outH);
+        GLES30.glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
+        GLES30.glViewport(left, top, drawW, drawH);
+
+        GLES30.glUseProgram(program);
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[curIdx]);
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, glFilter);
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, glFilter);
+        GLES30.glUniform1i(uCurrentLoc, 0);
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1);
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[prevIdx]);
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, glFilter);
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, glFilter);
+        GLES30.glUniform1i(uPreviousLoc, 1);
+        GLES30.glUniform1i(uFilterLoc, filter);
+        GLES30.glUniform1f(uMixPrevLoc, mixPrev);
+        GLES30.glUniform2f(uOutSizeLoc, (float) drawW, (float) drawH);
+        GLES30.glBindVertexArray(vao);
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4);
+        GLES30.glBindVertexArray(0);
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+
+        if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+            Log.w(TAG, "eglSwapBuffers failed: 0x" +
+                    Integer.toHexString(EGL14.eglGetError()));
+            return false;
+        }
+        // The frame just drawn becomes the previous frame for interpolation.
+        currentTextureIndex = prevIdx;
+        hasPrevious = true;
+        return true;
     }
 
     /** Releases every EGL / GLES object (safe to call more than once). */
@@ -440,6 +557,14 @@ final class GlesPresenter {
                             EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
                 } catch (Throwable ignored) {
                     // Context may already be gone.
+                }
+                if (pgraphRenderer != null) {
+                    try {
+                        pgraphRenderer.release();
+                    } catch (Throwable ignored) {
+                        // Ignore GL errors while tearing down.
+                    }
+                    pgraphRenderer = null;
                 }
                 if (program != 0) {
                     try {
@@ -499,6 +624,7 @@ final class GlesPresenter {
             vao = 0;
             textures[0] = 0;
             textures[1] = 0;
+            pgraphRenderer = null;
             ready = false;
         }
     }

@@ -70,6 +70,21 @@ public final class NativeBridge {
     // invalid arguments or failure.
     public static native int nativeRenderSourceFrame(java.nio.ByteBuffer outRgba, int width, int height, long frameIndex);
 
+    // --- Phase 17: OpenGL ES 3.0 GPU 3D draw-call offload ---
+
+    // Enables/disables GPU drawlist capture + CPU-rasteriser skip in the
+    // NV2A PGRAPH for the live session (and remembers the request for the
+    // next session). Disabling restores the CPU reference rasteriser path.
+    public static native void nativeSetGpuDrawOffload(boolean enabled);
+
+    // Executes the queued PGRAPH pushbuffers into the frame drawlist (no CPU
+    // rasterisation while offload is enabled), serialises it into the direct
+    // ByteBuffer as the little-endian "CGD1" stream and resets the list.
+    // Returns bytes written (> 0), 0 when no PGRAPH command was captured this
+    // frame (present the software/2D source instead), or -1 when the caller
+    // must fall back to the CPU path (offload is switched off on failure).
+    public static native int nativeRenderGpuDrawList(java.nio.ByteBuffer outDrawList, int capacityBytes);
+
     // --- Phase 8: audio output pipeline (48 kHz stereo 16-bit PCM) ---
 
     // Reads up to `frames` interleaved stereo frames into a caller-reused

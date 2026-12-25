@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -133,6 +134,23 @@ public:
     // 2D guest framebuffer selected by PCRTC_START is copied from guest RAM.
     // Returns false when no Framebuffer is attached or nothing is enabled.
     [[nodiscard]] bool syncFramebuffer();
+
+    // --- Phase-17 GLES 3.0 GPU 3D draw-call offload -------------------------
+    // Enables/disables drawlist capture + CPU-rasteriser skip on the session's
+    // Nv2aPgraph (Android sets this only while the GLES 3.0 presenter and its
+    // GlesPgraphRenderer are ready, and turns it off on any GPU failure or
+    // when the software presenter is selected). Disabling restores the
+    // authoritative CPU rasteriser path for subsequent frames.
+    void setGpuDrawOffload(bool enabled);
+    [[nodiscard]] bool gpuDrawOffloadEnabled() const noexcept;
+    // Executes the queued PGRAPH pushbuffers into the frame drawlist (without
+    // CPU rasterisation when offload is enabled), serialises the drawlist into
+    // `out` (little-endian "CGD1" stream) and resets it for the next frame.
+    // Returns bytes written (> 0), 0 when no PGRAPH command was captured
+    // (e.g. a 2D-only title), or -1 when the caller must fall back to the CPU
+    // path (offload not armed, unsupported draw, list overflow or guest
+    // framebuffer readback).
+    int renderGpuDrawList(std::byte* out, std::size_t capacity);
 
     // NV2A 2D register state / MMIO device attached to this session's guest
     // memory bus (0xFD000000..0xFDFFFFFF).

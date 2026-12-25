@@ -185,6 +185,9 @@ public final class PlayerActivity extends Activity {
     private volatile boolean resumed = false;
     private volatile boolean surfaceReady = false;
     private volatile boolean renderRunning = false;
+    // Phase 17: direct ByteBuffer size for the serialised NV2A PGRAPH GPU
+    // drawlist ("CGD1" stream: 20-byte header + clears/triangles/textures).
+    private static final int GPU_DRAW_LIST_BYTES = 256 * 1024;
     private Thread renderThread;
 
     private volatile boolean runStarted = false;
@@ -726,6 +729,12 @@ public final class PlayerActivity extends Activity {
         ByteBuffer gpuFrame = null;
         boolean gpuFailed = false;
         int lastRendererMode = -1;
+        // Phase 17: GPU 3D draw-call offload state. gpuDrawList holds the
+        // serialised NV2A PGRAPH frame drawlist ("CGD1"); gpuOffloadArmed
+        // mirrors whether nativeSetGpuDrawOffload(true) is active.
+        ByteBuffer gpuDrawList = null;
+        boolean gpuPgraphFailed = false;
+        boolean gpuOffloadArmed = false;
 
         long slotIndex = 0;
         long renderedFrame = 0;
@@ -756,9 +765,14 @@ public final class PlayerActivity extends Activity {
                 if (rendererMode != lastRendererMode) {
                     lastRendererMode = rendererMode;
                     gpuFailed = false;
+                    gpuPgraphFailed = false;
                 }
                 final boolean wantGpu = rendererMode == 0 && isGles3Supported() && !gpuFailed;
                 if (!wantGpu && presenter != null) {
+                    if (gpuOffloadArmed) {
+                        NativeBridge.nativeSetGpuDrawOffload(false);
+                        gpuOffloadArmed = false;
+                    }
                     presenter.release();
                     presenter = null;
                 }
@@ -817,16 +831,83 @@ public final class PlayerActivity extends Activity {
                     // Canvas path below instead.
                     boolean presented = false;
                     if (presenter != null) {
-                        final int srcStatus = NativeBridge.nativeRenderSourceFrame(gpuFrame,
-                                GlesPresenter.SRC_WIDTH, GlesPresenter.SRC_HEIGHT, renderedFrame);
-                        if (srcStatus >= 0 && presenter.drawFrame(gpuFrame, videoFilter,
-                                videoFrameInterp, widescreen)) {
-                            presented = true;
-                        } else {
-                            Log.w(TAG, "GLES 3.0 presenter draw failed; falling back to software");
-                            presenter.release();
-                            presenter = null;
-                            gpuFailed = true;
+                        // Phase 17: GPU 3D draw-call offload. When the presenter's
+                        // GlesPgraphRenderer is ready, the native core records the
+                        // NV2A PGRAPH drawlist (clears + diffuse triangles) without
+                        // CPU rasterising it; the GPU renders it into the FBO texture
+                        // and the Phase-16 presenter shader scales/filters/interpolates
+                        // it. Any failure disables the offload permanently for this
+                        // session and falls back to the CPU rasteriser + software frame.
+                        boolean gpuFramePresented = false;
+                        if (presenter.supportsPgraph() && !gpuPgraphFailed) {
+                            try {
+                                if (!gpuOffloadArmed) {
+                                    NativeBridge.nativeSetGpuDrawOffload(true);
+                                    gpuOffloadArmed = true;
+                                }
+                                if (gpuDrawList == null) {
+                                    gpuDrawList = ByteBuffer.allocateDirect(GPU_DRAW_LIST_BYTES)
+                                            .order(ByteOrder.nativeOrder());
+                                }
+                                final int drawBytes = NativeBridge.nativeRenderGpuDrawList(
+                                        gpuDrawList, GPU_DRAW_LIST_BYTES);
+                                if (drawBytes > 0) {
+                                    if (presenter.drawGpuFrame(gpuDrawList, drawBytes, videoFilter,
+                                            videoFrameInterp, widescreen)) {
+                                        gpuFramePresented = true;
+                                        presented = true;
+                                    } else {
+                                        Log.w(TAG, "GPU 3D frame draw failed; using CPU rasteriser");
+                                        NativeBridge.nativeSetGpuDrawOffload(false);
+                                        gpuOffloadArmed = false;
+                                        gpuPgraphFailed = true;
+                                        presenter.disablePgraph();
+                                    }
+                                } else if (drawBytes < 0) {
+                                    Log.w(TAG, "GPU drawlist fallback; using CPU rasteriser");
+                                    NativeBridge.nativeSetGpuDrawOffload(false);
+                                    gpuOffloadArmed = false;
+                                    gpuPgraphFailed = true;
+                                    presenter.disablePgraph();
+                                }
+                                // drawBytes == 0: no PGRAPH command captured this
+                                // frame (2D-only title / status screen) -> the
+                                // software-frame path below presents it.
+                            } catch (Throwable error) {
+                                Log.w(TAG, "GPU 3D drawlist path threw; falling back to CPU", error);
+                                gpuOffloadArmed = false;
+                                gpuPgraphFailed = true;
+                                try {
+                                    NativeBridge.nativeSetGpuDrawOffload(false);
+                                } catch (Throwable ignored) {
+                                }
+                                try {
+                                    presenter.disablePgraph();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        } else if (gpuOffloadArmed) {
+                            // Pgraph renderer unavailable: make sure the CPU
+                            // rasteriser is active again.
+                            NativeBridge.nativeSetGpuDrawOffload(false);
+                            gpuOffloadArmed = false;
+                        }
+                        if (!gpuFramePresented) {
+                            final int srcStatus = NativeBridge.nativeRenderSourceFrame(gpuFrame,
+                                    GlesPresenter.SRC_WIDTH, GlesPresenter.SRC_HEIGHT, renderedFrame);
+                            if (srcStatus >= 0 && presenter != null && presenter.drawFrame(gpuFrame,
+                                    videoFilter, videoFrameInterp, widescreen)) {
+                                presented = true;
+                            } else {
+                                Log.w(TAG, "GLES 3.0 presenter draw failed; falling back to software");
+                                if (gpuOffloadArmed) {
+                                    NativeBridge.nativeSetGpuDrawOffload(false);
+                                    gpuOffloadArmed = false;
+                                }
+                                presenter.release();
+                                presenter = null;
+                                gpuFailed = true;
+                            }
                         }
                     }
 
@@ -945,6 +1026,14 @@ public final class PlayerActivity extends Activity {
         } finally {
             // Release the EGL surface / context on the thread that owns it
             // before the render loop exits (surfaceDestroyed / onPause).
+            if (gpuOffloadArmed) {
+                try {
+                    NativeBridge.nativeSetGpuDrawOffload(false);
+                } catch (Throwable ignored) {
+                    // Session may already be gone.
+                }
+                gpuOffloadArmed = false;
+            }
             if (presenter != null) {
                 presenter.release();
                 presenter = null;

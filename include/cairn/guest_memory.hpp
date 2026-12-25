@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -52,6 +53,26 @@ public:
     void attachNv2a(Nv2a2D* device) noexcept { nv2a_ = device; }
     [[nodiscard]] Nv2a2D* nv2a() const noexcept { return nv2a_; }
 
+    // Phase-17 GPU offload readback watch: while armed, read() sets *flag when
+    // the guest (x86 / HLE) reads any byte of [start, end) of main RAM. The
+    // Android GPU drawlist path uses it to detect guest framebuffer readback
+    // and fall back to the CPU rasteriser. Inactive (nullptr) by default, so
+    // there is no cost on the normal path.
+    void watchReads(std::uint32_t start, std::uint32_t end, std::atomic<bool>* flag) noexcept {
+        if (flag == nullptr || end <= start) {
+            readWatchFlag_ = nullptr;
+            return;
+        }
+        readWatchStart_ = start;
+        readWatchEnd_ = end;
+        readWatchFlag_ = flag;
+    }
+    void clearReadWatch() noexcept {
+        readWatchFlag_ = nullptr;
+        readWatchStart_ = 0;
+        readWatchEnd_ = 0;
+    }
+
     // Phase-9 x86 block cache hook (not owned; must outlive this GuestMemory
     // or be detached). Every RAM write notifies the cache so cached blocks
     // overlapping the written bytes are invalidated immediately (SMC safety).
@@ -64,10 +85,14 @@ public:
 
 private:
     [[nodiscard]] bool contains(std::uint32_t address, std::size_t length) const noexcept;
+    void notifyReadWatch(std::uint32_t offset, std::size_t length) const noexcept;
 
     std::vector<std::byte> ram_;
     Nv2a2D* nv2a_ = nullptr;
     BasicBlockCache* blockCache_ = nullptr;
+    std::atomic<bool>* readWatchFlag_ = nullptr;
+    std::uint32_t readWatchStart_ = 0;
+    std::uint32_t readWatchEnd_ = 0;
 };
 
 }  // namespace cairn

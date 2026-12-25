@@ -7,13 +7,23 @@
 [![Original Xbox](https://img.shields.io/badge/platform-original%20Xbox-107C10?logo=xbox&logoColor=white)](#what-works-now)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Languages: EN / KO / ZH / JA](https://img.shields.io/badge/languages-EN%20%7C%20KO%20%7C%20ZH%20%7C%20JA-orange)](#supported-languages)
-[![Status: Phase 16](https://img.shields.io/badge/status-phase%2016-green)](#what-works-now)
+[![Status: Phase 17](https://img.shields.io/badge/status-phase%2017-green)](#what-works-now)
 
 CAIRNX (the native core and CLI keep the name `cairn`) is an experimental **original Xbox (2001)** emulator built for low-end Android phones — budget devices with limited RAM, a modest CPU and no dedicated emulation hardware. The app is designed around a lightweight game library and a simple APK install, with a PPSSPP-style dark UI, 4 languages (English, 한국어, 简体中文, 日本語) and an `org.cairn.xbox` application ID.
 
-> **Status:** Phase 16 implemented. Phase 14 was the real external **nxdk** `samples/triangle` 3D breakthrough, verified on a Galaxy A15. Phase 15 added GPU IRQ/DPC log throttling, bounded logs, a rasteriser hot-path speed-up and NV2A register combiner basics. Phase 16 fixes the Phase-15 phone slow-down (the Android debug native library was compiled without optimisation — now **`-O2`** for Android) and adds **true Early-Z**, a **cached combiner classification**, aligned guest stores, streamlined present/filter fast paths and a real **OpenGL ES 3.0 GPU presenter** (texture upload, scaling, 4:3/16:9 aspect, Nearest/Bilinear/Sharpen filtering and frame interpolation in a GLSL ES 3.00 shader, with automatic software fallback).
+> **Status:** Phase 16 implemented. Phase 14 was the real external **nxdk** `samples/triangle` 3D breakthrough, verified on a Galaxy A15. Phase 15 added GPU IRQ/DPC log throttling, bounded logs, a rasteriser hot-path speed-up and NV2A register combiner basics. Phase 16 fixes the Phase-15 phone slow-down (the Android debug native library was compiled without optimisation — now **`-O2`** for Android) and adds **true Early-Z**, a **cached combiner classification**, aligned guest stores, streamlined present/filter fast paths and a real **OpenGL ES 3.0 GPU presenter** (texture upload, scaling, 4:3/16:9 aspect, Nearest/Bilinear/Sharpen filtering and frame interpolation in a GLSL ES 3.00 shader, with automatic software fallback). Phase 17 adds a **GLES 3.0 GPU 3D draw-call offload (first stage)**: NV2A PGRAPH `CLEAR_SURFACE` rectangles and diffuse / textured-0 triangles are recorded into a frame drawlist and rendered on the GPU into an offscreen FBO, with automatic fallback to the authoritative CPU rasteriser (non-passthrough register-combiner chains, lines/points, list overflow and guest framebuffer readback).
 
-## What's new in Phase 16
+## What's new in Phase 17 (on top of Phase 16)
+
+- **GPU 3D drawlist capture in `Nv2aPgraph`** (`include/cairn/nv2a_pgraph.hpp`, `src/nv2a_gpu_drawlist.cpp`): when GPU offload capture is enabled, every `CLEAR_SURFACE` (full-surface or sub-rectangle — the nxdk debug text is drawn by the guest as white clear rectangles, so recording every clear preserves `TRIANGLE DEMO / FRAMES: …` without any CPU overlay) and every diffuse / legacy textured-0 triangle is recorded with the state the CPU rasteriser uses (screen-space vertices + RGBA + UV, depth test/func/mask, RGB colour mask, clip rect, optional texture-0 snapshot, deduplicated per frame). With capture disabled (the default) nothing is recorded and every pixel/hash is unchanged; with capture on + offload off the CPU rasteriser still runs and the output is bit-identical to capture-off.
+- **`RuntimeSession::renderGpuDrawList()`** executes queued PGRAPH pushbuffers without CPU rasterisation while offload is enabled, serialises the frame drawlist as the little-endian `CGD1` stream (header, texture snapshots, CLEAR / TRIANGLE commands) and resets it. List overflow (1,024 commands), unsupported draws (non-passthrough register combiners, points/lines, un-snapshottable textures) or any guest read from the colour surface (readback watch on `GuestMemory`) return `-1`, disable the offload and restore the CPU path.
+- **Android GLES 3.0 GPU 3D renderer** (`GlesPgraphRenderer.java`, `GlesPresenter.drawGpuFrame()`, `PlayerActivity`, JNI `nativeSetGpuDrawOffload` / `nativeRenderGpuDrawList` — **25 JNI symbols**): inside the same `cairn-render` EGL/GLES 3.0 context, GLSL ES 3.00 shaders draw the recorded commands into an offscreen 640×480 FBO (RGBA8 colour = the presenter's current frame texture, DEPTH_COMPONENT24 renderbuffer) using `glScissor` + `glClear` / `glClearColor` / `glClearDepthf` for clears and `glEnable(GL_DEPTH_TEST)` / `glDepthFunc` / `glDepthMask` / `glColorMask` + `glBufferSubData` / `glDrawArrays` for triangles (optional texture-0 sampling). The result flows through the existing Phase-16 presenter shader (Nearest/Bilinear/Sharpen, 4:3/16:9, 50:50 frame interpolation). Any shader/FBO/GL error or drawlist failure disables only the 3D offload (`try/catch` around every GL call) and falls back to the CPU rasteriser + Phase-16 software-frame presenter — the app never crashes.
+- **Host verification** (x86-64, `triangle.xbe` 80,000,000 steps, sync every 500 k steps, 3 runs): capture OFF 1,723.1 ms median vs capture ON (record only) 1,737.5 ms (+~0.8 %), offload ON **1,177.7 ms** (~−32 % host total with CPU rasterisation skipped); capture-off and capture-only framebuffer FNV `0xCD72D7837A8E2902`, RAM FNV `0x5DB455078989F8B9` identical. Drawlist replay records 25,684 commands (25,291 clears + 393 triangles) across 42 GPU frames with 0 fallbacks; `hello.xbe` 20 M steps unchanged (2D-only → drawlist empty → software path).
+- **Tests**: `cairn_tests` now runs **5,580 checks** (5,391 carried + 189 new for drawlist recording/state, sub-rect clears, offload skipping + readback watch, `CGD1` serialisation, texture snapshots, unsupported fallback, overflow cap and the `RuntimeSession` API).
+
+### Phase 16 (previous)
+
+
 
 - **Root cause of the Phase-15 slow-down on the phone: the Android debug APK's native code was built without optimisation.** The Phase-15 APK's `arm64-v8a` `libcairn_android.so` has the unoptimised `-O0` call pattern — `rasterizeCombinedTriangle` 1,013 instructions / 43 `BL` calls and `registerCombinerIsDiffusePassthrough` 11 `BL` calls, versus about 610 instructions / 7 `BL` and 71 instructions / 0 `BL` in an optimised ARM64 build — while every host benchmark was compiled with `-O2`. `CMakeLists.txt` now forces **`-O2`** on the Android `cairn_core` / `cairn_android` targets. Host proxy for the same `triangle.xbe` 80,000,000-step run: unoptimised build **58,216 ms → 3,355 ms** optimised (~17×), with bit-identical framebuffer/RAM hashes.
 - **True Early-Z** (`src/nv2a_combiner.cpp`, `src/nv2a_pgraph.cpp`): the depth test (and depth write on pass) now runs **before** diffuse interpolation, texture sampling, register-combiner evaluation and `floatToByte`, so occluded pixels skip all shading work. Z is only interpolated when the depth test is enabled. Output stays bit-identical.
@@ -42,8 +52,8 @@ CAIRNX (the native core and CLI keep the name `cairn`) is an experimental **orig
 | Real nxdk `samples/triangle` (`triangle.xbe`) | Renders the RGB Gouraud triangle + dark-blue background + `TRIANGLE DEMO / FRAMES: …` text on the Galaxy A15 (screenshot `downloads/CAIRNX-nxdk-triangle-first-boot.png`, 640×480; pixel probes: bottom-left `(244,5,6)` red, top `(5,244,6)` green, bottom-right `(5,5,245)` blue, background `(16,16,96)`) — no hardcoding: the vertex program, transform constants, vertex arrays and `DRAW_ARRAYS` come from the guest binary |
 | Real nxdk `samples/hello` (`hello.xbe`) | CRT + guest thread + `XVideoSetMode` + `debugPrint` render 23 lines of `Hello nxdk!` (screenshot `downloads/CAIRNX-nxdk-hello-first-boot.png`) |
 | Self-authored demos | `CAIRNX-Hello-Test`, `CAIRNX-ColorBar-Test`, `CAIRNX-NV2A-Demo`, `CAIRNX-VFS-Demo.xiso`, `CAIRNX-3D-Demo`, `CAIRNX-Audio-Demo`, `CAIRNX-Bench-Demo`, `CAIRNX-CRT-Demo`, `CAIRNX-SEH-TEB-Demo`, `CAIRNX-C-Homebrew-Demo` (10 self-made assets on the release, all synthetic) |
-| CI | GitHub Actions `desktop-core` (5,391 checks) + `android-apk` both green on `main` |
-| APK checks | zip integrity, `arm64-v8a` + `armeabi-v7a` native libraries with all **23 JNI symbols**, 4 locales (EN/KO/ZH/JA), 13 launcher icons |
+| CI | GitHub Actions `desktop-core` (5,580 checks) + `android-apk` both green on `main` |
+| APK checks | zip integrity, `arm64-v8a` + `armeabi-v7a` native libraries with all **25 JNI symbols**, 4 locales (EN/KO/ZH/JA), 13 launcher icons |
 
 > The externally built nxdk binaries are test inputs only and are **not** redistributed in this repository or its releases.
 
@@ -51,9 +61,9 @@ CAIRNX (the native core and CLI keep the name `cairn`) is an experimental **orig
 
 Prebuilt debug APKs are on the [Releases page](https://github.com/9070GRE/cairn-xbox/releases).
 
-**Current pre-release:** [`v0.5.0-dev` — CAIRNX-v0.5.0-dev-debug.apk](https://github.com/9070GRE/cairn-xbox/releases/tag/v0.5.0-dev) (Phase 14 · Real nxdk 3D Triangle Verified Build). The newest Phase-16 debug APK is attached to the latest `Build` GitHub Actions run (`android-apk` → `app-debug.apk`) until a new release is cut.
+**Current Dev release (rolling):** [`dev` — CAIRNX Dev Builds (Rolling), latest build v0.6.0-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.6.0-dev-debug.apk` (Phase 16 · `-O2`, Early-Z & GLES 3.0 presenter). All development builds (v0.1.0-dev → v0.6.0-dev → …) are grouped in this single rolling Dev release; stable builds will be grouped separately.
 
-1. On your Android phone, open the release page and download **`CAIRNX-v0.5.0-dev-debug.apk`**.
+1. On your Android phone, open the release page and download **`CAIRNX-v0.6.0-dev-debug.apk`**.
 2. Tap the downloaded file (notification shade or file manager) to start the install.
 3. If Android blocks the install, allow **Install unknown apps** for the browser / file manager you used, then tap the APK again.
 4. Updating from an older CAIRNX build? Try installing over it first. Development builds use a throwaway debug key that can change between CI builds, so if Android reports **"App not installed"**, uninstall the old CAIRNX and install again.
@@ -62,22 +72,22 @@ Prebuilt debug APKs are on the [Releases page](https://github.com/9070GRE/cairn-
 > [!NOTE]
 > Release builds are debug-signed development APKs (not Play Store builds; `minSdk` 26, `targetSdk` 37). No Xbox firmware, BIOS or game files are included — you supply your own `.xbe` / `.xiso` files from the in-app picker.
 
-## What works now (phases 0–16)
+## What works now (phases 0–17)
 
 - **Library & inspection** — dark PPSSPP-style game cards, SAF file picker with persistent URI permissions, `.xbe` / `.xiso` metadata inspection, recent files, 4-language UI.
 - **XBE loader & 32-bit x86 interpreter** — 64 MiB guest RAM, kernel-thunk patching, ModR/M + SIB, ALU/flags, string ops, x87 FPU subset, SSE (MOVSS/UPS/APS, ADD/SUB/MUL/DIV, SQRT/RSQ/RCP, MIN/MAX, UCOMISS, CVT*, SHUFPS, UNPCK*, LDMXCSR/STMXCSR, fences), x86 basic-block decode cache (4,096 slots, SMC-safe, ON/OFF toggle) and `PerfStats`.
 - **BIOS-less xboxkrnl HLE** — memory/pool/contiguous allocation (incl. the `0x80000000` kernel-VA alias), events/mutants/semaphores, timers, cooperative guest threads (`PsCreateSystemThreadEx`, `NtWaitForSingleObject`, `PsTerminateSystemThread`), DPC/interrupt delivery with guest ISR/DPC return trampolines, file I/O + `.xiso` `D:` / memory `T:` / `U:` VFS with host-persisted saves (`HostSaveStore`), CRNS v2/v3 save states, ~100 real xboxkrnl exports.
-- **Display & input** — 30 fps render loop; **OpenGL ES 3.0 GPU presenter** for the 640×480 frame (texture upload, scaling, 4:3/16:9, Nearest/Bilinear/Sharpen, frame interpolation in a GLSL ES 3.00 shader) with automatic software `SurfaceView`/`Canvas` fallback; 3-layer controller stack (virtual touch pad, physical USB/Bluetooth pad, shared native backend), quick menu with run log, video/audio/quality dialogs (0.5x 240p – 2.25x 1080p, 16:9, frame skip/interpolation, Nearest/Bilinear/Sharpen).
+- **Display & input** — 30 fps render loop; **OpenGL ES 3.0 GPU presenter** for the 640×480 frame (texture upload, scaling, 4:3/16:9, Nearest/Bilinear/Sharpen, frame interpolation in a GLSL ES 3.00 shader) plus the **Phase-17 GPU 3D drawlist renderer** (clears + diffuse/textured-0 triangles rendered into an offscreen FBO), with automatic software `SurfaceView`/`Canvas` fallback; 3-layer controller stack (virtual touch pad, physical USB/Bluetooth pad, shared native backend), quick menu with run log, video/audio/quality dialogs (0.5x 240p – 2.25x 1080p, 16:9, frame skip/interpolation, Nearest/Bilinear/Sharpen).
 - **NV2A graphics** — 2D MMIO framebuffer (`PCRTC_START`), PFIFO DMA pusher (PRAMIN/RAMHT/DMA contexts, jump/call/return), PGRAPH register window + `FIRE_INTERRUPT` trap, NV2A vertex-program (VP) interpreter, NV097 transform/constant/array-draw methods, **register combiner basics**, 640×480 software rasteriser with Z-buffer, texture 0, culling, back-face rejection and guest-surface writeback.
 - **Audio** — 48 kHz stereo 16-bit ring buffer, `CairnAudioSubmit`/`CairnAudioTone` HLE hooks, Android `AudioTrack` stream.
-- **Android app** — `CAIRNX` name, launcher icon, 4 languages, 23 JNI symbols, persistent saves and per-game profiles; Android native libraries built with `-O2`.
+- **Android app** — `CAIRNX` name, launcher icon, 4 languages, 25 JNI symbols, persistent saves and per-game profiles; Android native libraries built with `-O2`.
 
 ## Build & test from source
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/cairn_tests          # 5,391 checks
+./build/cairn_tests          # 5,580 checks
 ./build/cairn --inspect my.xbe
 ./build/cairn --run my.xbe --max-steps 20000000
 ```
@@ -94,9 +104,9 @@ The app UI follows the device language: **English · 한국어 (Korean) · 简�
 - The VP interpreter has no branches / macro calls / context writes; vertex arrays support `F` and `S32K` only; no geometric clipping.
 - Register combiners are a per-pixel CPU evaluator (no shader compile/cache): only texture slot 0 (`t0`) is sampled, `t1`–`t3` stay `PS_TEXTUREMODES_NONE`, `v1` (specular) is zero, and blending / alpha test / stencil / fog stages are not implemented.
 - Depth/stencil are host-surface only (guest zeta memory is not written); GPU state and guest threads are not part of CRNS save states.
-- No NV2A hardware draw calls or ARM64 JIT — `BasicBlockCache` is a pre-decoded block cache over the interpreter; the NV2A PGRAPH rasteriser is still a 640×480 CPU software rasteriser and GLES 3.0 only accelerates presentation (texture upload, scaling, filtering, frame interpolation).
+- No ARM64 JIT — `BasicBlockCache` is a pre-decoded block cache over the interpreter. GLES 3.0 accelerates presentation and (Phase 17, first stage) NV2A PGRAPH `CLEAR_SURFACE` rectangles plus diffuse / legacy textured-0 triangles into an offscreen 640×480 FBO; the CPU rasteriser remains the authoritative reference path and fallback (non-passthrough register-combiner chains, lines/points, textures > 512 px or unsupported formats, guest framebuffer readback). The guest framebuffer in RAM is not updated while the GPU offload owns a frame, no guest zeta memory is written, no hardware clipping, and GPU state is not part of CRNS save states.
 - Audio is CAIRNX's own pipeline only; the real MCPX APU DSP, AC'97 codec and DirectSound are not emulated. No FATX hard-disk stack.
-- The Phase 16 host benchmark numbers are **x86-64 desktop measurements** of `triangle.xbe`, not phone measurements; the `-O2` Android build and the GLES 3.0 presenter have not been benchmarked on the Galaxy A15 in this run (verify FPS on the device).
+- The Phase 16/17 host benchmark numbers are **x86-64 desktop measurements** of `triangle.xbe`, not phone measurements. Phase 17's GPU 3D drawlist path was validated on the host (drawlist state/serialisation tests, a Python replay of the captured `triangle.xbe` frame confirming the `TRIANGLE DEMO / FRAMES:` text and gradient survive the GPU clear/triangle order) and compiled in CI; real Galaxy A15 FPS/driver behaviour must still be verified on the device.
 
 ## Legal
 

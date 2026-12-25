@@ -148,7 +148,7 @@
     <string name="video_renderer_gles2">"OpenGL ES 2.0 (legacy fallback)"</string>
     <string name="video_renderer_supported">"supported"</string>
     <string name="video_renderer_unsupported">"not supported"</string>
-    <string name="video_renderer_notice">"※ OpenGL ES 3.0 selected: the 640×480 frame is presented by an OpenGL ES 3.0 GPU presenter (texture upload, scaling, 4:3/16:9 aspect, Nearest/Bilinear/Sharpen filter and frame interpolation run in a GLSL ES 3.00 shader). x86 CPU emulation and the NV2A PGRAPH rasteriser still run on the CPU. Vulkan / OpenGL ES 2.0 selection uses the software Canvas presenter; if EGL/GLES 3.0 init fails the app falls back to software automatically."</string>
+    <string name="video_renderer_notice">"※ OpenGL ES 3.0 selected: the 640×480 frame is presented by an OpenGL ES 3.0 GPU presenter (texture upload, scaling, 4:3/16:9 aspect, Nearest/Bilinear/Sharpen filter and frame interpolation in a GLSL ES 3.00 shader). NV2A PGRAPH CLEAR_SURFACE rectangles (including the nxdk debug text) and diffuse / textured-0 triangles are also executed on the GPU; non-passthrough register-combiner chains, lines/points and guest framebuffer readback automatically fall back to the authoritative CPU rasteriser. x86 CPU emulation still runs on the CPU. Vulkan / OpenGL ES 2.0 selection uses the software Canvas presenter; if EGL/GLES 3.0 init fails the app falls back to software automatically."</string>
     <string name="video_frameskip_label">"Frame skip: %1$s"</string>
     <string name="video_frameskip_off">"OFF"</string>
     <string name="video_frameskip_auto">"Auto"</string>

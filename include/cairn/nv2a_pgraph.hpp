@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cmath>
 #include <cstdint>
@@ -227,6 +228,83 @@ struct PgraphVertex {
     float a = 1.0F;
     float u = 0.0F;
     float v = 0.0F;
+};
+
+// ---------------------------------------------------------------------------
+// Phase 17 — GLES 3.0 GPU 3D draw-call offload: a lightweight, frame-scoped
+// drawlist recorded by Nv2aPgraph while GPU capture is enabled.
+//
+// The CPU rasteriser stays the authoritative reference path and the fallback:
+// with capture disabled (the default) recording costs nothing and every pixel
+// and hash is unchanged. With capture enabled each CLEAR_SURFACE (full-surface
+// or sub-rectangle, e.g. the nxdk debug text runs) and each diffuse/legacy
+// TRIANGLE is appended to the list with the state the CPU rasteriser would
+// have used (depth test/func/mask, colour channel mask, clip rect, texture
+// snapshot). When "offload" is also enabled the CPU rasterisation of those
+// recorded commands is skipped so the Android GLES 3.0 renderer can execute
+// the list on the GPU; unsupported draws (non-passthrough register combiners,
+// points/lines, un-snapshottable textures, list overflow) mark the frame as
+// failed so the caller falls back to the CPU path.
+// ---------------------------------------------------------------------------
+inline constexpr std::uint32_t kNv2aGpuDrawMaxCommands = 1024U;
+inline constexpr std::uint32_t kNv2aGpuDrawMaxTextures = 4U;
+inline constexpr std::uint32_t kNv2aGpuDrawMaxTextureDimension = 512U;
+inline constexpr std::uint32_t kNv2aGpuDrawMaxTextureBytes = 2U * 1024U * 1024U;
+inline constexpr std::uint32_t kNv2aGpuDrawMagic = 0x31444743U;   // little-endian "CGD1"
+inline constexpr std::uint32_t kNv2aGpuDrawVersion = 1U;
+
+// One vertex in the recorded GPU drawlist: screen-space pixels (top-left
+// origin, y down), depth 0..1 (smaller = nearer), clamped diffuse RGBA 0..1 and
+// normalised texture coordinates.
+struct PgraphGpuVertex {
+    float x = 0.0F;
+    float y = 0.0F;
+    float z = 0.0F;
+    float r = 1.0F;
+    float g = 1.0F;
+    float b = 1.0F;
+    float a = 1.0F;
+    float u = 0.0F;
+    float v = 0.0F;
+};
+
+struct PgraphDrawCommand {
+    enum class Type : std::uint8_t { Clear = 1, Triangle = 2 };
+    Type type = Type::Clear;
+
+    // --- Clear fields (pixel coordinates inclusive) ---
+    std::uint16_t x0 = 0;
+    std::uint16_t y0 = 0;
+    std::uint16_t x1 = 0;
+    std::uint16_t y1 = 0;
+    std::uint32_t color = 0xFF000000U;  // opaque ARGB (alpha always 0xFF)
+    float depth = 1.0F;                 // quantised depth clear value
+    std::uint8_t clearFlags = 0;        // bit0 = colour, bit1 = depth
+    std::uint8_t channelMask = 0;       // bit0 = R, bit1 = G, bit2 = B cleared
+
+    // --- Triangle fields ---
+    PgraphGpuVertex v[3];
+    std::uint16_t clipX0 = 0;
+    std::uint16_t clipY0 = 0;
+    std::uint16_t clipX1 = static_cast<std::uint16_t>(kNv2aPgraphWidth);   // exclusive
+    std::uint16_t clipY1 = static_cast<std::uint16_t>(kNv2aPgraphHeight);  // exclusive
+    std::uint8_t depthTest = 0;
+    std::uint8_t depthFunc = 3;  // 0..7 = GL_NEVER .. GL_ALWAYS (0x200 + value)
+    std::uint8_t depthMask = 1;
+    std::uint8_t colorMask = 7;  // bit0 = R, bit1 = G, bit2 = B
+    std::uint16_t textureIndex = 0xFFFFU;  // 0xFFFF = untextured
+    std::uint8_t textureBilinear = 0;
+};
+
+// Snapshot of texture slot 0 decoded to RGBA8888 bytes (R, G, B, A per texel)
+// so the GPU renderer can sample it without decoding NV2A layouts itself.
+struct PgraphGpuTexture {
+    std::uint16_t width = 0;
+    std::uint16_t height = 0;
+    std::uint32_t sourceOffset = 0;
+    std::uint32_t sourceFormat = 0;
+    std::uint8_t bilinear = 0;
+    std::vector<std::uint8_t> rgba;
 };
 
 // NV097_SET_DEPTH_FUNC values (GL-style 0x200..0x207, as the NV2A expects).
@@ -570,6 +648,42 @@ public:
     bool fetchVertexArray(std::uint32_t vertexIndex, const GuestMemory& memory,
                           float input[16][4]) const noexcept;
 
+    // --- Phase-17 GPU 3D drawlist capture / offload -------------------------
+    // Capture records supported CLEAR_SURFACE commands and diffuse/legacy
+    // triangles into a frame-scoped drawlist. Recording alone (offload off)
+    // still runs the CPU rasteriser, so tests can compare the drawlist with
+    // the CPU reference output bit-for-bit. Offload (implies capture) skips
+    // CPU rasterisation of recorded commands so a GPU can execute them.
+    void setGpuDrawCapture(bool enabled) noexcept;
+    [[nodiscard]] bool gpuDrawCapture() const noexcept { return gpuDrawCapture_; }
+    void setGpuDrawOffload(bool enabled) noexcept;
+    [[nodiscard]] bool gpuDrawOffload() const noexcept { return gpuDrawOffload_; }
+    void clearGpuDrawList() noexcept;
+    [[nodiscard]] const std::vector<PgraphDrawCommand>& gpuDrawList() const noexcept {
+        return gpuDrawList_;
+    }
+    [[nodiscard]] const std::vector<PgraphGpuTexture>& gpuDrawTextures() const noexcept {
+        return gpuDrawTextures_;
+    }
+    [[nodiscard]] bool gpuDrawListFailed() const noexcept { return drawListFailed_; }
+    [[nodiscard]] bool gpuDrawListOverflowed() const noexcept { return drawListOverflow_; }
+    // True once any command (or failure) was captured since the last clear.
+    [[nodiscard]] bool gpuFrameCaptured() const noexcept { return gpuFrameActive_; }
+    // Set when the guest code reads the colour surface while offload skipped
+    // the CPU rasterisation (guest RAM framebuffer readback is required).
+    [[nodiscard]] bool gpuReadbackRequested() const noexcept {
+        return gpuReadbackFlag_.load(std::memory_order_relaxed);
+    }
+    void clearGpuReadbackFlag() const noexcept {
+        gpuReadbackFlag_.store(false, std::memory_order_relaxed);
+    }
+    // Serialises the frame drawlist for the GLES 3.0 renderer (little-endian):
+    // header (magic, version, commandCount, textureCount, flags), texture
+    // snapshots, then commands. Returns bytes written, or 0 when capacity is
+    // too small.
+    [[nodiscard]] std::size_t gpuDrawListSerializedSize() const noexcept;
+    std::size_t serializeGpuDrawList(std::byte* out, std::size_t capacity) const noexcept;
+
     // Restores power-on defaults and clears the render target.
     void reset() noexcept;
 
@@ -601,6 +715,18 @@ private:
                             const PgraphVertex& c, const GuestMemory* memory);
     void rasterizeCombinedTriangle(const PgraphVertex& a, const PgraphVertex& b,
                                    const PgraphVertex& c, const GuestMemory* memory);
+
+    // Phase-17 GPU drawlist recording helpers (nv2a_gpu_drawlist.cpp).
+    enum class GpuRecordResult : std::uint8_t { Skipped, Recorded, Unsupported };
+    void recordGpuClearCommand(std::uint32_t mask, std::uint32_t xmin, std::uint32_t xmax,
+                               std::uint32_t ymin, std::uint32_t ymax, bool clearColor,
+                               bool clearDepth) noexcept;
+    [[nodiscard]] GpuRecordResult recordGpuTriangle(const PgraphVertex& a, const PgraphVertex& b,
+                                                    const PgraphVertex& c,
+                                                    const GuestMemory* memory);
+    [[nodiscard]] std::uint16_t snapshotGpuTexture(const GuestMemory& memory) noexcept;
+    void armGpuReadWatch() noexcept;
+    void failGpuDrawList() noexcept;
 
     void beginEnd(std::uint32_t op);
     void finishInlineVertex(const GuestMemory* memory);
@@ -751,6 +877,18 @@ private:
     std::uint32_t pgraphFifo_ = 0;
     bool waitingForNop_ = false;
     GuestMemory* activeMemory_ = nullptr;
+
+    // Phase-17 GPU 3D drawlist state (frame-scoped; cleared by clearGpuDrawList).
+    bool gpuDrawCapture_ = false;
+    bool gpuDrawOffload_ = false;
+    bool gpuFrameActive_ = false;
+    bool drawListFailed_ = false;
+    bool drawListOverflow_ = false;
+    bool gpuWatchSuppressed_ = false;
+    std::vector<PgraphDrawCommand> gpuDrawList_;
+    std::vector<PgraphGpuTexture> gpuDrawTextures_;
+    std::uint32_t gpuDrawTextureBytes_ = 0;
+    mutable std::atomic<bool> gpuReadbackFlag_{false};
 
     PgraphStats stats_;
 };

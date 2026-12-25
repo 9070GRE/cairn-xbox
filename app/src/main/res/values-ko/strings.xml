@@ -146,7 +146,7 @@
     <string name="video_renderer_gles2">"OpenGL ES 2.0 (구형 폴백)"</string>
     <string name="video_renderer_supported">"지원됨"</string>
     <string name="video_renderer_unsupported">"미지원"</string>
-    <string name="video_renderer_notice">"※ OpenGL ES 3.0을 선택하면 640×480 프레임을 OpenGL ES 3.0 GPU 프리젠터로 출력합니다(텍스처 업로드, 스케일링, 4:3/16:9 비율, Nearest/Bilinear/Sharpen 필터, 프레임 보간을 GLSL ES 3.00 셰이더에서 처리). x86 CPU 에뮬레이션과 NV2A PGRAPH 래스터라이저는 여전히 CPU에서 실행됩니다. Vulkan / OpenGL ES 2.0을 선택하면 소프트웨어 Canvas 프리젠터를 사용하며, EGL/GLES 3.0 초기화에 실패하면 자동으로 소프트웨어 프리젠터로 전환합니다."</string>
+    <string name="video_renderer_notice">"※ OpenGL ES 3.0을 선택하면 640×480 프레임을 OpenGL ES 3.0 GPU 프리젠터로 출력합니다(텍스처 업로드, 스케일링, 4:3/16:9 비율, Nearest/Bilinear/Sharpen 필터, 프레임 보간을 GLSL ES 3.00 셰이더에서 처리). NV2A PGRAPH의 CLEAR_SURFACE 사각형(초기 nxdk 디버그 텍스트 포함)과 디퓨즈/텍스처 0 삼각형도 GPU에서 실행하며, 패스스루가 아닌 레지스터 컴바이너 체인·선/점·게스트 프레임버퍼 읽기는 기준 CPU 래스터라이저로 자동 폴백합니다. x86 CPU 에뮬레이션은 여전히 CPU에서 실행됩니다. Vulkan / OpenGL ES 2.0을 선택하면 소프트웨어 Canvas 프리젠터를 사용하며, EGL/GLES 3.0 초기화에 실패하면 자동으로 소프트웨어 프리젠터로 전환합니다."</string>
     <string name="video_frameskip_label">"프레임 스킵: %1$s"</string>
     <string name="video_frameskip_off">"OFF"</string>
     <string name="video_frameskip_auto">"Auto"</string>
