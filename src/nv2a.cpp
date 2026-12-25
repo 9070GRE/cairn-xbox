@@ -355,6 +355,18 @@ void Nv2a2D::writeRegisterWithMemory(std::uint32_t alignedAddress,
             pcrtcStart_ = masked;
             enabled_ = true;
             dirty_ = true;
+            // Phase 20: a PCRTC_START write is the scanout flip. nxdk pbkit and
+            // D3D swap surfaces by rewriting this register once per completed
+            // frame (nxdk triangle.xbe cycles three surfaces). Flush any queued
+            // CAIRNX pushbuffer first so the commands submitted before the flip
+            // belong to the frame being completed, then let the completed-frame
+            // gate promote the frame to the render thread.
+            if (pgraph_ != nullptr) {
+                if (memory != nullptr) {
+                    (void)pgraph_->executePending(*memory);
+                }
+                pgraph_->notifyFrameBoundary();
+            }
             return;
         }
         case kNv2aOffPfbCfg0:

@@ -46,12 +46,104 @@ inline void putVertex(std::byte* out, const PgraphGpuVertex& v) noexcept {
     putF32(out + 32, v.v);
 }
 
+// Phase 20: shared serialisation for both the staging list and the ready
+// (completed) frame.
+std::size_t serializedSizeFor(const std::vector<PgraphDrawCommand>& commands,
+                              const std::vector<PgraphGpuTexture>& textures) noexcept {
+    std::size_t total = 20U;  // header
+    for (const PgraphGpuTexture& texture : textures) {
+        total += 8U + texture.rgba.size();
+    }
+    for (const PgraphDrawCommand& command : commands) {
+        total += command.type == PgraphDrawCommand::Type::Clear ? 20U : 124U;
+    }
+    return total;
+}
+
+std::size_t serializeFor(const std::vector<PgraphDrawCommand>& commands,
+                         const std::vector<PgraphGpuTexture>& textures,
+                         std::byte* out, std::size_t capacity) noexcept {
+    if (out == nullptr) {
+        return 0U;
+    }
+    const std::size_t needed = serializedSizeFor(commands, textures);
+    if (capacity < needed) {
+        return 0U;
+    }
+    std::byte* cursor = out;
+    putU32(cursor, kNv2aGpuDrawMagic);
+    putU32(cursor + 4, kNv2aGpuDrawVersion);
+    putU32(cursor + 8, static_cast<std::uint32_t>(commands.size()));
+    putU32(cursor + 12, static_cast<std::uint32_t>(textures.size()));
+    putU32(cursor + 16, 0U);  // flags (reserved)
+    cursor += 20;
+    for (const PgraphGpuTexture& texture : textures) {
+        putU16(cursor, texture.width);
+        putU16(cursor + 2, texture.height);
+        cursor[4] = std::byte{0};  // RGBA8888
+        cursor[5] = std::byte{0};
+        cursor[6] = std::byte{0};
+        cursor[7] = std::byte{0};
+        cursor += 8;
+        if (!texture.rgba.empty()) {
+            std::memcpy(cursor, texture.rgba.data(), texture.rgba.size());
+            cursor += texture.rgba.size();
+        }
+    }
+    for (const PgraphDrawCommand& command : commands) {
+        if (command.type == PgraphDrawCommand::Type::Clear) {
+            cursor[0] = std::byte{1};
+            cursor[1] = static_cast<std::byte>(command.clearFlags);
+            cursor[2] = static_cast<std::byte>(command.channelMask);
+            cursor[3] = std::byte{0};
+            putU16(cursor + 4, command.x0);
+            putU16(cursor + 6, command.y0);
+            putU16(cursor + 8, command.x1);
+            putU16(cursor + 10, command.y1);
+            putU32(cursor + 12, command.color);
+            putF32(cursor + 16, command.depth);
+            cursor += 20;
+        } else {
+            cursor[0] = std::byte{2};
+            const bool hasTexture = command.textureIndex != 0xFFFFU;
+            const std::uint8_t flags = static_cast<std::uint8_t>(
+                (command.depthTest ? 1U : 0U) | (command.depthMask ? 2U : 0U) |
+                (command.textureBilinear ? 4U : 0U) | (hasTexture ? 8U : 0U) |
+                (hasTexture && command.textureReplace != 0U ? 16U : 0U) |  // bit4: replace
+                (command.blendEnable != 0U ? 32U : 0U));                    // bit5: blend (Phase 20)
+            cursor[1] = static_cast<std::byte>(flags);
+            cursor[2] = static_cast<std::byte>(command.colorMask);
+            cursor[3] = static_cast<std::byte>(command.depthFunc);
+            putU16(cursor + 4, command.clipX0);
+            putU16(cursor + 6, command.clipY0);
+            putU16(cursor + 8, command.clipX1);
+            putU16(cursor + 10, command.clipY1);
+            putU16(cursor + 12, command.textureIndex);
+            // Phase 20: blend factor codes in the previously reserved u16:
+            // low nibble = source factor, high nibble = destination factor.
+            const std::uint16_t blendFactors = command.blendEnable != 0U
+                ? static_cast<std::uint16_t>(
+                      (static_cast<std::uint16_t>(command.blendSrcFactor) & 0x0FU) |
+                      ((static_cast<std::uint16_t>(command.blendDstFactor) & 0x0FU) << 4))
+                : static_cast<std::uint16_t>(0U);
+            putU16(cursor + 14, blendFactors);
+            putVertex(cursor + 16, command.v[0]);
+            putVertex(cursor + 52, command.v[1]);
+            putVertex(cursor + 88, command.v[2]);
+            cursor += 124;
+        }
+    }
+    return static_cast<std::size_t>(cursor - out);
+}
+
 }  // namespace
 
 void Nv2aPgraph::setGpuDrawCapture(bool enabled) noexcept {
     gpuDrawCapture_ = enabled;
     if (!enabled) {
         gpuDrawOffload_ = false;
+        gpuFlipGating_ = false;
+        gpuSkipStagingUntilFlip_ = false;
     }
 }
 
@@ -63,6 +155,9 @@ void Nv2aPgraph::setGpuDrawOffload(bool enabled) noexcept {
     } else {
         gpuDrawCapture_ = false;
         gpuDrawOffload_ = false;
+        gpuFlipGating_ = false;
+        gpuSkipStagingUntilFlip_ = false;
+        clearGpuDrawList();
     }
     failReason_ = GpuDrawFailReason::None;
     if (activeMemory_ != nullptr) {
@@ -71,7 +166,7 @@ void Nv2aPgraph::setGpuDrawOffload(bool enabled) noexcept {
     clearGpuReadbackFlag();
 }
 
-void Nv2aPgraph::clearGpuDrawList() noexcept {
+void Nv2aPgraph::resetGpuStaging() noexcept {
     gpuDrawList_.clear();
     gpuDrawTextures_.clear();
     gpuDrawTextureBytes_ = 0;
@@ -79,6 +174,108 @@ void Nv2aPgraph::clearGpuDrawList() noexcept {
     drawListFailed_ = false;
     drawListOverflow_ = false;
     failReason_ = GpuDrawFailReason::None;
+}
+
+void Nv2aPgraph::clearGpuReadyFrame() noexcept {
+    gpuReadyList_.clear();
+    gpuReadyTextures_.clear();
+    gpuFrameReady_ = false;
+}
+
+void Nv2aPgraph::clearGpuDrawList() noexcept {
+    resetGpuStaging();
+    clearGpuReadyFrame();
+}
+
+void Nv2aPgraph::resetGpuFrameGating() noexcept {
+    clearGpuDrawList();
+    gpuFlipGating_ = false;
+    gpuSkipStagingUntilFlip_ = false;
+    gpuCompletedFrames_ = 0;
+    gpuFrameBoundaries_ = 0;
+    gpuOverwrittenReadyFrames_ = 0;
+    gpuDroppedPartialFrames_ = 0;
+}
+
+void Nv2aPgraph::commitGpuFrame() noexcept {
+    // Only a frame captured while the offload is armed, with at least one
+    // command and no failed command, becomes a completed frame. An un-pulled
+    // older ready frame is replaced: the newest complete frame wins (a
+    // dropped stale frame is still a complete frame, never a partial one).
+    if (!gpuDrawOffload_ || drawListFailed_ || !gpuFrameActive_ || gpuDrawList_.empty() ||
+        gpuSkipStagingUntilFlip_) {
+        return;
+    }
+    if (gpuFrameReady_) {
+        ++gpuOverwrittenReadyFrames_;
+    }
+    gpuReadyList_.swap(gpuDrawList_);
+    gpuDrawList_.clear();
+    gpuReadyTextures_.swap(gpuDrawTextures_);
+    gpuDrawTextures_.clear();
+    gpuDrawTextureBytes_ = 0;
+    gpuFrameReady_ = true;
+    gpuFrameActive_ = false;
+    ++gpuCompletedFrames_;
+}
+
+void Nv2aPgraph::notifyFrameBoundary() noexcept {
+    // Phase 20 completed-frame gate: a scanout flip (PCRTC_START write),
+    // PGRAPH flip method or explicit CairnFramePresent marks the end of a
+    // guest frame. Only a flip-armed drawlist offload is gated; capture-only
+    // reference recording keeps accumulating in the staging list as before.
+    if (!gpuDrawOffload_) {
+        return;
+    }
+    ++gpuFrameBoundaries_;
+    if (gpuSkipStagingUntilFlip_) {
+        // Overflow recovery: the staging list holds the tail of a dropped
+        // frame — discard it and resume normal capture with the next frame.
+        // The last completed frame stays on screen.
+        resetGpuStaging();
+        gpuSkipStagingUntilFlip_ = false;
+        gpuFlipGating_ = true;
+        ++gpuDroppedPartialFrames_;
+        return;
+    }
+    if (!gpuFrameActive_ || gpuDrawList_.empty()) {
+        // Idle flip (mode set at boot, or a frame with no 3D commands):
+        // nothing new to present, keep the previous completed frame.
+        return;
+    }
+    commitGpuFrame();
+    if (gpuFrameReady_) {
+        gpuFlipGating_ = true;
+    }
+}
+
+void Nv2aPgraph::notifyWaitForIdle() noexcept {
+    if (!gpuDrawOffload_ || gpuFlipGating_) {
+        return;
+    }
+    if (gpuSkipStagingUntilFlip_) {
+        // Non-flipping guest after an overflow recovery: the frame end
+        // discards the dropped frame's tail; the next frame commits normally.
+        resetGpuStaging();
+        gpuSkipStagingUntilFlip_ = false;
+        ++gpuDroppedPartialFrames_;
+        return;
+    }
+    if (!gpuFrameActive_ || gpuDrawList_.empty()) {
+        return;
+    }
+    commitGpuFrame();
+}
+
+void Nv2aPgraph::rearmGpuDrawOffloadAfterOverflow() noexcept {
+    resetGpuStaging();
+    gpuDrawCapture_ = true;
+    gpuDrawOffload_ = true;
+    gpuSkipStagingUntilFlip_ = true;
+    if (activeMemory_ != nullptr) {
+        activeMemory_->clearReadWatch();
+    }
+    clearGpuReadbackFlag();
 }
 
 void Nv2aPgraph::failGpuDrawList(GpuDrawFailReason reason) noexcept {
@@ -317,6 +514,17 @@ Nv2aPgraph::GpuRecordResult Nv2aPgraph::recordGpuTriangle(const PgraphVertex& a,
         failGpuDrawList(GpuDrawFailReason::Combiner);
         return GpuRecordResult::Unsupported;
     }
+    // Phase 20: alpha blending on the GPU uses the vertex diffuse alpha
+    // (vColor.a) as the fragment alpha. That is exact only when both factors
+    // are modelled and, with a register combiner, the combiner's alpha output
+    // is the vertex diffuse alpha (the CPU reference path blends with the
+    // real combiner alpha). Anything else falls back to the CPU rasteriser.
+    const bool blend = blendEnable_;
+    if (blend && (!blendSupported() ||
+                  (combinerEnabled && !registerCombinerAlphaIsVertexAlpha()))) {
+        failGpuDrawList(GpuDrawFailReason::Blend);
+        return GpuRecordResult::Unsupported;
+    }
     // Texture sampling per path:
     //   legacy (no combiner)            -> texture 0 multiplies the diffuse colour;
     //   DiffusePassthrough combiner     -> no texture sampled (matches
@@ -388,6 +596,9 @@ Nv2aPgraph::GpuRecordResult Nv2aPgraph::recordGpuTriangle(const PgraphVertex& a,
     command.textureIndex = textureIndex;
     command.textureBilinear = bilinear;
     command.textureReplace = textureReplace ? 1U : 0U;
+    command.blendEnable = blend ? 1U : 0U;
+    command.blendSrcFactor = blend ? blendSrcFactor() : PgraphBlendFactor::One;
+    command.blendDstFactor = blend ? blendDstFactor() : PgraphBlendFactor::Zero;
     gpuDrawList_.push_back(command);
     if (gpuDrawOffload_) {
         ++stats_.triangles;  // CPU rasteriser is skipped for this triangle
@@ -400,80 +611,24 @@ Nv2aPgraph::GpuRecordResult Nv2aPgraph::recordGpuTriangle(const PgraphVertex& a,
 }
 
 std::size_t Nv2aPgraph::gpuDrawListSerializedSize() const noexcept {
-    std::size_t total = 20U;  // header
-    for (const PgraphGpuTexture& texture : gpuDrawTextures_) {
-        total += 8U + texture.rgba.size();
-    }
-    for (const PgraphDrawCommand& command : gpuDrawList_) {
-        total += command.type == PgraphDrawCommand::Type::Clear ? 20U : 124U;
-    }
-    return total;
+    return serializedSizeFor(gpuDrawList_, gpuDrawTextures_);
 }
 
 std::size_t Nv2aPgraph::serializeGpuDrawList(std::byte* out, std::size_t capacity) const noexcept {
-    if (out == nullptr) {
+    return serializeFor(gpuDrawList_, gpuDrawTextures_, out, capacity);
+}
+
+// --- Phase 20: ready (completed) frame --------------------------------------
+
+std::size_t Nv2aPgraph::gpuReadyFrameSerializedSize() const noexcept {
+    return gpuFrameReady_ ? serializedSizeFor(gpuReadyList_, gpuReadyTextures_) : 0U;
+}
+
+std::size_t Nv2aPgraph::serializeGpuReadyFrame(std::byte* out, std::size_t capacity) const noexcept {
+    if (!gpuFrameReady_) {
         return 0U;
     }
-    const std::size_t needed = gpuDrawListSerializedSize();
-    if (capacity < needed) {
-        return 0U;
-    }
-    std::byte* cursor = out;
-    putU32(cursor, kNv2aGpuDrawMagic);
-    putU32(cursor + 4, kNv2aGpuDrawVersion);
-    putU32(cursor + 8, static_cast<std::uint32_t>(gpuDrawList_.size()));
-    putU32(cursor + 12, static_cast<std::uint32_t>(gpuDrawTextures_.size()));
-    putU32(cursor + 16, 0U);  // flags (reserved)
-    cursor += 20;
-    for (const PgraphGpuTexture& texture : gpuDrawTextures_) {
-        putU16(cursor, texture.width);
-        putU16(cursor + 2, texture.height);
-        cursor[4] = std::byte{0};  // RGBA8888
-        cursor[5] = std::byte{0};
-        cursor[6] = std::byte{0};
-        cursor[7] = std::byte{0};
-        cursor += 8;
-        if (!texture.rgba.empty()) {
-            std::memcpy(cursor, texture.rgba.data(), texture.rgba.size());
-            cursor += texture.rgba.size();
-        }
-    }
-    for (const PgraphDrawCommand& command : gpuDrawList_) {
-        if (command.type == PgraphDrawCommand::Type::Clear) {
-            cursor[0] = std::byte{1};
-            cursor[1] = static_cast<std::byte>(command.clearFlags);
-            cursor[2] = static_cast<std::byte>(command.channelMask);
-            cursor[3] = std::byte{0};
-            putU16(cursor + 4, command.x0);
-            putU16(cursor + 6, command.y0);
-            putU16(cursor + 8, command.x1);
-            putU16(cursor + 10, command.y1);
-            putU32(cursor + 12, command.color);
-            putF32(cursor + 16, command.depth);
-            cursor += 20;
-        } else {
-            cursor[0] = std::byte{2};
-            const bool hasTexture = command.textureIndex != 0xFFFFU;
-            const std::uint8_t flags = static_cast<std::uint8_t>(
-                (command.depthTest ? 1U : 0U) | (command.depthMask ? 2U : 0U) |
-                (command.textureBilinear ? 4U : 0U) | (hasTexture ? 8U : 0U) |
-                (hasTexture && command.textureReplace != 0U ? 16U : 0U));  // bit4: replace
-            cursor[1] = static_cast<std::byte>(flags);
-            cursor[2] = static_cast<std::byte>(command.colorMask);
-            cursor[3] = static_cast<std::byte>(command.depthFunc);
-            putU16(cursor + 4, command.clipX0);
-            putU16(cursor + 6, command.clipY0);
-            putU16(cursor + 8, command.clipX1);
-            putU16(cursor + 10, command.clipY1);
-            putU16(cursor + 12, command.textureIndex);
-            putU16(cursor + 14, 0U);
-            putVertex(cursor + 16, command.v[0]);
-            putVertex(cursor + 52, command.v[1]);
-            putVertex(cursor + 88, command.v[2]);
-            cursor += 124;
-        }
-    }
-    return static_cast<std::size_t>(cursor - out);
+    return serializeFor(gpuReadyList_, gpuReadyTextures_, out, capacity);
 }
 
 // --- Phase 18: drawlist batch plan -----------------------------------------
@@ -505,7 +660,10 @@ bool sameTriangleState(const PgraphGpuBatch& batch, const PgraphDrawCommand& c) 
            batch.clipY1 == c.clipY1 && batch.depthTest == c.depthTest &&
            batch.depthFunc == c.depthFunc && batch.depthMask == c.depthMask &&
            batch.colorMask == c.colorMask && batch.textureIndex == c.textureIndex &&
-           batch.textureBilinear == c.textureBilinear && batch.textureReplace == c.textureReplace;
+           batch.textureBilinear == c.textureBilinear && batch.textureReplace == c.textureReplace &&
+           batch.blendEnable == c.blendEnable &&
+           batch.blendSrcFactor == static_cast<std::uint8_t>(c.blendSrcFactor) &&
+           batch.blendDstFactor == static_cast<std::uint8_t>(c.blendDstFactor);
 }
 
 }  // namespace
@@ -574,6 +732,11 @@ std::vector<PgraphGpuBatch> planGpuDrawBatches(const std::vector<PgraphDrawComma
             batch.textureBilinear = command.textureBilinear;
             batch.textureReplace =
                 (command.textureIndex != 0xFFFFU) ? command.textureReplace : 0U;
+            // Phase 20: blend state is part of the triangle batch key so a
+            // batch only merges triangles that the GPU executes identically.
+            batch.blendEnable = command.blendEnable;
+            batch.blendSrcFactor = static_cast<std::uint8_t>(command.blendSrcFactor);
+            batch.blendDstFactor = static_cast<std::uint8_t>(command.blendDstFactor);
             batches.push_back(batch);
         }
         // Unknown command types are ignored here; the GPU renderer rejects

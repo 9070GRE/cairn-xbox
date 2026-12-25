@@ -397,6 +397,9 @@ struct RuntimeSession::Impl {
     std::uint64_t busyNs = 0;       // time spent inside step() calls (perf stats)
     std::uint64_t lastRenderUs = 0;  // last syncFramebuffer() duration
     std::size_t drainedLogs = 0;
+    // Phase 20: last CairnFramePresent count seen by step(); a change is an
+    // explicit frame boundary for the completed-frame gate.
+    std::uint32_t lastFramePresents = 0;
     InputState* input = nullptr;
     Framebuffer* framebuffer = nullptr;
     AudioBuffer* audio = nullptr;
@@ -494,6 +497,7 @@ bool RuntimeSession::startFromReader(const ByteReader& reader,
     impl_->busyNs = 0;
     impl_->lastRenderUs = 0;
     impl_->drainedLogs = 0;
+    impl_->lastFramePresents = 0;
     impl_->loaded = false;
     impl_->hle.reset();
     impl_->interpreter.reset();
@@ -716,16 +720,15 @@ int RuntimeSession::renderGpuDrawList(std::byte* out, std::size_t capacity) {
     if (impl_->pgraph.gpuDrawListFailed()) {
         const GpuDrawFailReason reason = impl_->pgraph.gpuDrawFailReason();
         if (reason == GpuDrawFailReason::Overflow) {
-            // Phase 19 hotfix: transient overflow. A render pull spanned more
-            // than kNv2aGpuDrawMaxCommands (e.g. two nxdk frames at ~646
-            // commands each when the render thread missed a frame boundary).
-            // Commands after the overflow were already rasterised on the CPU;
-            // drop the partial list, re-arm capture for the next pull and keep
-            // the GPU path armed instead of killing it for the session.
-            impl_->pgraph.setGpuDrawOffload(true);
+            // Phase 19 hotfix / Phase 20: transient overflow. The partial
+            // staging list is dropped, the offload stays armed and the staging
+            // tail of this dropped frame is discarded at the next frame
+            // boundary (never presented as a partial frame). The last
+            // completed frame stays on screen meanwhile.
+            impl_->pgraph.rearmGpuDrawOffloadAfterOverflow();
             return static_cast<int>(GpuDrawPullResult::Overflow);
         }
-        // Unsupported draw (combiner / texture / line / point): fatal fallback.
+        // Unsupported draw (combiner / texture / blend / line / point): fatal fallback.
         impl_->memory->clearReadWatch();
         impl_->pgraph.setGpuDrawOffload(false);
         return nv2aGpuDrawPullResultFor(reason);
@@ -733,19 +736,29 @@ int RuntimeSession::renderGpuDrawList(std::byte* out, std::size_t capacity) {
     if (!impl_->pgraph.gpuDrawOffload()) {
         return static_cast<int>(GpuDrawPullResult::Unavailable);
     }
-    if (!impl_->pgraph.gpuFrameCaptured()) {
-        return 0;  // nothing captured this frame (e.g. 2D-only title)
+    // Phase 20: non-flipping demos (single-buffer homebrew or synthetic demos
+    // that draw once and halt without ever writing PCRTC_START): once the
+    // guest is no longer running, the staged frame is the final completed
+    // frame. Flip-gated guests only ever complete at their flip.
+    if (!impl_->running.load() && !impl_->pgraph.gpuFlipGatingActive()) {
+        impl_->pgraph.commitGpuFrame();
     }
-    if (impl_->pgraph.gpuDrawListSerializedSize() > capacity) {
-        // Phase 19 hotfix: transient bufsize. Keep the frame list so the
+    if (!impl_->pgraph.gpuReadyFramePending()) {
+        // No completed frame since the last pull: the guest is mid-frame.
+        // Return 0 so the caller keeps presenting the last completed frame
+        // instead of drawing a black/partial mid-frame drawlist.
+        return 0;
+    }
+    if (impl_->pgraph.gpuReadyFrameSerializedSize() > capacity) {
+        // Phase 19 hotfix: transient bufsize. Keep the ready frame so the
         // caller can grow its direct ByteBuffer and retry this same frame.
         return static_cast<int>(GpuDrawPullResult::BufferTooSmall);
     }
-    const std::size_t written = impl_->pgraph.serializeGpuDrawList(out, capacity);
+    const std::size_t written = impl_->pgraph.serializeGpuReadyFrame(out, capacity);
     if (written == 0U) {
         return static_cast<int>(GpuDrawPullResult::BufferTooSmall);
     }
-    impl_->pgraph.clearGpuDrawList();
+    impl_->pgraph.clearGpuReadyFrame();
     impl_->pgraph.clearGpuReadbackFlag();
     return static_cast<int>(written);
 }
@@ -879,6 +892,15 @@ bool RuntimeSession::step(std::uint32_t maxSteps) {
     impl_->result.steps = impl_->steps;
     impl_->result.eip = impl_->cpu.eip;
     impl_->result.eax = impl_->cpu.eax;
+    // Phase 20: an explicit CairnFramePresent during this batch is a frame
+    // boundary (non-flipping demos that present a guest framebuffer).
+    if (impl_->hle) {
+        const std::uint32_t presents = impl_->hle->framePresentCount();
+        if (presents != impl_->lastFramePresents) {
+            impl_->lastFramePresents = presents;
+            impl_->pgraph.notifyFrameBoundary();
+        }
+    }
     impl_->busyNs += static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - stepStart)
@@ -1006,6 +1028,7 @@ bool RuntimeSession::loadState(std::span<const std::uint8_t> bytes, std::string*
 
 void RuntimeSession::notifyStateLoaded(std::uint64_t restoredSteps) noexcept {
     impl_->steps = restoredSteps;
+    impl_->lastFramePresents = impl_->hle ? impl_->hle->framePresentCount() : 0U;
     impl_->stopRequested.store(false);
     impl_->running.store(true);
     impl_->result.steps = impl_->steps;

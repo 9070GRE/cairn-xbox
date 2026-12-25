@@ -7,19 +7,23 @@
 [![Original Xbox](https://img.shields.io/badge/platform-original%20Xbox-107C10?logo=xbox&logoColor=white)](#目前已实现的功能)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Languages: EN / KO / ZH / JA](https://img.shields.io/badge/languages-EN%20%7C%20KO%20%7C%20ZH%20%7C%20JA-orange)](#支持的语言)
-[![Status: Phase 18](https://img.shields.io/badge/status-phase%2019-green)](#目前已实现的功能)
+[![Status: Phase 20](https://img.shields.io/badge/status-phase%2020-green)](#目前已实现的功能)
 
 CAIRNX（原生核心与 CLI 仍叫 `cairn`）是一个面向**低配 Android 手机**的**初代 Xbox（2001）**实验性模拟器——针对内存小、CPU 普通、没有专用模拟硬件的设备。应用采用类似 PPSSPP 的深色 UI、轻量游戏库、简单的 APK 安装方式，支持 4 种语言（English、한국어、简体中文、日本語），应用 ID 为 `org.cairn.xbox`。
 
-> **当前状态：** 第 19 阶段已实现。第 14 阶段是外部 **nxdk** `samples/triangle` 的 3D 突破（已在 Galaxy A15 真机确认），第 15 阶段加入了 GPU IRQ/DPC 日志抑制、日志上限、光栅化器热路径提速和 NV2A 寄存器组合器基础。第 16 阶段修复了第 15 阶段在手机上变慢的原因（Android debug APK 的原生库未优化编译 → 对 Android 目标强制 **`-O2`**），并加入**真正的 Early-Z**、**组合器判定缓存**、呈现/滤镜快速路径和 **OpenGL ES 3.0 GPU 呈现器**。第 17 阶段加入 **GLES 3.0 GPU 3D 绘制调用卸载（第一阶段）**：NV2A PGRAPH 的 `CLEAR_SURFACE` 矩形与漫反射/纹理 0 三角形被记录进帧绘制列表并在 GPU 的离屏 FBO 上渲染，失败时自动回退到 CPU 光栅化器。第 18 阶段修复了**第 17 阶段手机帧率下降（Galaxy A15 上 `FPS 3.5`）**：nxdk 调试文字由客户机用每帧约 190–640 个白色 `CLEAR_SURFACE` 子矩形绘制，而第 17 阶段为每个矩形单独发出一次带裁剪的 `glClear`；现在 GPU 3D 渲染器把相邻同状态的 CLEAR **批量合并**为一次四边形绘制（全屏 clear 保持一次快速 `glClear`），相邻同状态三角形也合并为一次绘制，步进线程会把会话锁让给渲染线程。第 19 阶段修复了第 18 阶段 Galaxy A15 截图中 **GPU 3D FBO 画面上下颠倒**的问题（客户机行 0 现在落在 FBO 行 0，与呈现器 v = 0 顶部采样一致），新增 **30 / 60 FPS 上限**设置（视频 / 画质设置），并为 GPU 3D 卸载加入**单级纹理 modulate / replace 寄存器组合器**。
+> **当前状态：** 第 20 阶段已实现。第 14 阶段是外部 **nxdk** `samples/triangle` 的 3D 突破（已在 Galaxy A15 真机确认），第 15 阶段加入了 GPU IRQ/DPC 日志抑制、日志上限、光栅化器热路径提速和 NV2A 寄存器组合器基础。第 16 阶段修复了第 15 阶段在手机上变慢的原因（Android debug APK 的原生库未优化编译 → 对 Android 目标强制 **`-O2`**），并加入**真正的 Early-Z**、**组合器判定缓存**、呈现/滤镜快速路径和 **OpenGL ES 3.0 GPU 呈现器**。第 17 阶段加入 **GLES 3.0 GPU 3D 绘制调用卸载（第一阶段）**：NV2A PGRAPH 的 `CLEAR_SURFACE` 矩形与漫反射/纹理 0 三角形被记录进帧绘制列表并在 GPU 的离屏 FBO 上渲染，失败时自动回退到 CPU 光栅化器。第 18 阶段修复了**第 17 阶段手机帧率下降（Galaxy A15 上 `FPS 3.5`）**：nxdk 调试文字由客户机用每帧约 190–640 个白色 `CLEAR_SURFACE` 子矩形绘制，而第 17 阶段为每个矩形单独发出一次带裁剪的 `glClear`；现在 GPU 3D 渲染器把相邻同状态的 CLEAR **批量合并**为一次四边形绘制（全屏 clear 保持一次快速 `glClear`），相邻同状态三角形也合并为一次绘制，步进线程会把会话锁让给渲染线程。第 19 阶段修复了第 18 阶段 Galaxy A15 截图中 **GPU 3D FBO 画面上下颠倒**的问题（客户机行 0 现在落在 FBO 行 0，与呈现器 v = 0 顶部采样一致），新增 **30 / 60 FPS 上限**设置（视频 / 画质设置），并为 GPU 3D 卸载加入**单级纹理 modulate / replace 寄存器组合器**。
 
-## 第 19 阶段新增内容（在第 18 阶段之上）
+## 第 20 阶段新增内容（在第 19 阶段之上）
 
-- **第 19 阶段热修复（`v0.8.1-dev`）——消除 GPU 回退根因**：在主机上复现了 v0.8.0-dev 真机日志的 `[GPU3D] GPU drawlist fallback; using CPU rasteriser`（之后 CPU 11.4 FPS）。当一次渲染拉取跨越两个 nxdk `triangle.xbe` 帧（每帧约 410–646 条命令）时，2 × 646 = 1,292 条命令超过旧的 `kNv2aGpuDrawMaxCommands = 1024` 上限，`failGpuDrawList()` 会让 GPU 卸载在整个会话内失效。现在上限提升到 **4096**（可容纳两帧以上），Java direct `ByteBuffer` 从 256 KiB 起按帧所需增长（最大 3 MiB，最坏 2,605,108 B），`GlesPgraphRenderer` 的 VBO 保持 221 KiB（6,144 顶点 = 1,024 个四边形）并把长的同状态批拆成连续绘制。单条回退日志现在带原因（`overflow` / `bufsize` / `readback` / `combiner` / `texture` / `prim` / `off`），暂时性的 `overflow`/`bufsize` 只用 CPU 显示该帧并保持 GPU 卸载待命（致命 GL/组合器错误仍回退 CPU）。主机复现：旧代码在 `bpr=200`（每次拉取 1M 步）下于第 61 帧 / 61,000,000 步以 `cmds=1024 overflow` 返回 -1；修复后相同节奏与 5 种抖动节奏（150M 步，每次 5k–600k 步）0 次回退、290–318 个 GPU 帧，`CAIRNX-3D-Demo.xbe` 以 856 B（7 条命令 + 1 个纹理）走 GPU 路径。`cairn_tests` **6,306 项检查**（+114）通过。
+- **第 20 阶段（`v0.9.0-dev`）——完成帧同步（消除 60 FPS 闪烁）、Alpha 混合与输入演示**：v0.8.1-dev 在 Galaxy A15 上 GPU 回退为 0，但 60 FPS 时画面闪烁并时而全黑（`FPS 57.9 · 스텝 189550000` 截图为全黑）。根因：`nativeRenderGpuDrawList()` 返回的是步进线程自上次拉取以来记录的 PGRAPH 命令而不是一个完整的客户机帧——30 FPS 的拉取跨越整个 nxdk 帧（约 403 条命令）所以总是完整，而 60 FPS 的拉取（≈客户机帧周期）落在帧中间：只有 clear 的列表显示为黑屏，clear+三角形的列表缺少调试文字，只有文字的列表被画到另一个交替的 FBO 纹理（两次呈现之前）上。现在 `Nv2aPgraph` 将暂存列表设为私有，只在**帧边界**把它提升为完成帧：`PCRTC_START` 扫描输出翻转（`Nv2a2D` 先执行排队的推送缓冲再调用 `notifyFrameBoundary()`——nxdk pbkit / D3D 交换）、PGRAPH `FLIP_INCREMENT_WRITE` / `FLIP_STALL`、`CairnFramePresent`（`RuntimeSession::step`）、尚未见到翻转时的 `NV097_WAIT_FOR_IDLE`（单缓冲自制程序）或客户机停机（`CAIRNX-3D-Demo.xbe` 这类一次性演示）。`renderGpuDrawList()` 只序列化已就绪的帧，没有新帧时返回 0（“保持”）；溢出时丢弃暂存尾部直到下一个边界。`GlesPresenter.holdLastGpuFrame()` 在不旋转纹理的情况下重新呈现上一完整帧，因此 `PlayerActivity` 在 `drawBytes == 0`（以及暂时性 overflow/bufsize）时保持上一完整画面，而不是退回未光栅化的 CPU 帧缓冲。主机验证：`nxdk-sample-triangle.xbe` 3 亿步，以 115k 步/拉取（≈60 Hz）、57.5k（≈120 Hz）、40k、20k、5k 步/拉取及 4 种抖动节奏 → 呈现 1,475 帧，**1,475 帧完整、0 帧部分、0 帧全黑**；`CAIRNX-3D-Demo.xbe` 仍为 856 B。面向 v1.0.0 的第 20 阶段功能：NV097 的 `SET_BLEND_ENABLE`（0x0304）/ `SET_BLEND_FUNC_SFACTOR`（0x0344）/ `DFACTOR`（0x0348）与 11 个 GL 风格因子，在两种 CPU 光栅化器和 GLES 3.0 绘制列表渲染器中实现（CGD1 标志 bit 5 + 保留 u16 中的因子半字节，`glBlendFunc`，FBO alpha 保持不透明，常量颜色因子或组合器 alpha 非顶点 alpha 时以 `blend` -8 回退），以及自行生成的 `CAIRNX-Input-Demo.xbe`（`tools/make_input_demo_xbe.py`）：无限循环读取 `CairnXidRead`（按键、扳机、双摇杆），在渐变背景上通过 GPU 路径绘制 8 个 Alpha 混合的按键/扳机指示灯和 3×3 左右摇杆标记，每帧以 `PCRTC_START` 翻转完成。`cairn_tests` **6,557 项检查**（+251）通过。
+
+### 第 19 阶段（之前）
+
+- **第 19 阶段热修复（`v0.8.1-dev`）——消除 GPU 回退根因**：在主机上复现了 v0.8.0-dev 真机日志的 `[GPU3D] GPU drawlist fallback; using CPU rasteriser`（之后 CPU 11.4 FPS）。当一次渲染拉取跨越两个 nxdk `triangle.xbe` 帧（每帧约 410–646 条命令）时，2 × 646 = 1,292 条命令超过旧的 `kNv2aGpuDrawMaxCommands = 1024` 上限，`failGpuDrawList()` 会让 GPU 卸载在整个会话内失效。现在上限提升到 **4096**（可容纳两帧以上），Java direct `ByteBuffer` 从 256 KiB 起按帧所需增长（最大 3 MiB，最坏 2,605,108 B），`GlesPgraphRenderer` 的 VBO 保持 221 KiB（6,144 顶点 = 1,024 个四边形）并把长的同状态批拆成连续绘制。单条回退日志现在带原因（`overflow` / `bufsize` / `readback` / `combiner` / `texture` / `prim` / `off`），暂时性的 `overflow`/`bufsize` 只用 CPU 显示该帧并保持 GPU 卸载待命（致命 GL/组合器错误仍回退 CPU）。主机复现：旧代码在 `bpr=200`（每次拉取 1M 步）下于第 61 帧 / 61,000,000 步以 `cmds=1024 overflow` 返回 -1；修复后相同节奏与 5 种抖动节奏（150M 步，每次 5k–600k 步）0 次回退、290–318 个 GPU 帧，`CAIRNX-3D-Demo.xbe` 以 856 B（7 条命令 + 1 个纹理）走 GPU 路径。`cairn_tests` **6,557 项检查**（+114）通过。
 - **修复上下颠倒（已确认根因）**：第 18 阶段 Galaxy A15 截图中整个 GPU 3D 画面是上下颠倒的。`GlesPgraphRenderer` 的顶点着色器把客户机 `y = 0`（顶部）映射到 NDC `+1`（= FBO 行 `HEIGHT-1`、纹理 `v = 1`），而 `GlesPresenter` 与 CPU 上传帧（行 0 = 客户机顶部）一样在屏幕顶部采样 `v = 0`。现在着色器把客户机 y 映射到 NDC `y / HEIGHT * 2 - 1`，客户机行 `y` 落在 FBO 行 `y`（= 纹理 `v = y / HEIGHT`），三角形裁剪也直接使用客户机裁剪行（用 `glScissor(clipX0, clipY0, w, h)` 取代 `HEIGHT - clipY1`）。剔除保持关闭，绕序变化不会丢三角形；纹理快照仍先上传行 0，因此客户机 `v = 0` 仍采样纹理 `v = 0`。现在 CPU 帧与 GPU FBO 帧采用相同的“左上为原点”布局。约定写在 `nv2a_pgraph.hpp` 的 `nv2aGpuVertexNdcY()` / `nv2aGpuScissorRect()`；`tools/verify_gpu_batch.py` 模拟 FBO 行顺序 + 呈现器 UV 采样，断言 nxdk `triangle.xbe` 风格 RGB 三角形与 `CAIRNX-3D-Demo.xbe` 风格纹理四边形左上仍是左上（若呈现器反转则会失败），静态检查 Java 着色器源码保留这些公式，并回放实际捕获的 `triangle.xbe` / `CAIRNX-3D-Demo.xbe` CGD1 帧。
 - **30 / 60 FPS 上限（真正解锁）**：第 18 阶段 A15 日志在 **30 FPS** 上限下为 **8.31 ms/帧**。`视频 / 画质设置` 新增 `帧率上限：30 FPS（默认）` / `60 FPS（更耗电、发热增加）`（SharedPreferences `video_fps_cap`，按游戏档案字段 `fps=`）；渲染循环每帧计算帧间隔（`1e9 / 上限` ns），Auto 跳帧预算也遵循同一上限。默认仍为 30 FPS，用户不切换时行为不变。
 - **GPU 3D 卸载第二阶段——单级纹理寄存器组合器**：`PgraphCombinerFastPath`（与第 16 阶段组合器缓存一同缓存）把组合器链分类为 `DiffusePassthrough`（原有）、`TextureReplace`（最终组合器 `D = T0`、`A = B = C = ZERO`，无阶段覆盖 T0）或 `TextureModulate`（最终 `A = T0, B = V0`，或一个通用阶段 `ab = T0 * V0 -> R0` + 最终 `D = R0`）。这些路径记录纹理快照并在 GPU 上以 `uTexMode` 1（顶点色 × 纹素）或 2（仅纹素）执行；CGD1 三角形**标志位 4** 表示 replace（v1 格式其余不变，旧帧继续 modulate）。多级链、C0/C1 因子、点积、mux、输出映射、replace 下覆盖 T0 的阶段，以及纹理阶段 0 为 NONE/关闭的组合器纹理绘制都保持 `None`，照旧回退到基准 CPU 光栅化器。`textureReplace` 是 `planGpuDrawBatches()` 中三角形批次状态的一部分，因此 modulate 与 replace 三角形不会合并。
-- **测试与逐位一致**：`cairn_tests` 通过 **6,306 项检查**（+109：第 19 阶段组合器分类、modulate/replace CPU 基准像素、CGD1 标志字节、回退用例、`textureReplace` 批次分割、方向辅助函数）。关闭捕获的 `triangle.xbe` 80M 帧缓冲 FNV `0xCD72D7837A8E2902`、RAM FNV `0x5DB455078989F8B9`、82 行日志 `0xCD92A07162DC2D04`（块缓存 ON/OFF 一致）、`hello.xbe` 20M `0xB31F5AC0E63223DB`、卸载模式帧缓冲 FNV `0xC29A7452CEC88383` 均不变。`tools/verify_gpu_batch.py` 通过全部合成用例、方向检查以及捕获的 `triangle.xbe`（646 条命令 → 13 个批次）与 `CAIRNX-3D-Demo.xbe`（7 条命令 → 3 个批次）帧。`tools/verify_ui_layout.py` 通过（0 重叠）；4 种语言均加入新的 FPS 字符串。
+- **测试与逐位一致**：`cairn_tests` 通过 **6,557 项检查**（+109：第 19 阶段组合器分类、modulate/replace CPU 基准像素、CGD1 标志字节、回退用例、`textureReplace` 批次分割、方向辅助函数）。关闭捕获的 `triangle.xbe` 80M 帧缓冲 FNV `0xCD72D7837A8E2902`、RAM FNV `0x5DB455078989F8B9`、82 行日志 `0xCD92A07162DC2D04`（块缓存 ON/OFF 一致）、`hello.xbe` 20M `0xB31F5AC0E63223DB`、卸载模式帧缓冲 FNV `0xC29A7452CEC88383` 均不变。`tools/verify_gpu_batch.py` 通过全部合成用例、方向检查以及捕获的 `triangle.xbe`（646 条命令 → 13 个批次）与 `CAIRNX-3D-Demo.xbe`（7 条命令 → 3 个批次）帧。`tools/verify_ui_layout.py` 通过（0 重叠）；4 种语言均加入新的 FPS 字符串。
 
 ### 第 18 阶段（上一阶段）
 
@@ -74,7 +78,7 @@ CAIRNX（原生核心与 CLI 仍叫 `cairn`）是一个面向**低配 Android �
 | 真实 nxdk `samples/hello`（`hello.xbe`） | CRT + guest 线程 + `XVideoSetMode` + `debugPrint` 渲染出 23 行 `Hello nxdk!`（截图 `downloads/CAIRNX-nxdk-hello-first-boot.png`） |
 | 自制演示 | `CAIRNX-Hello-Test`、`CAIRNX-ColorBar-Test`、`CAIRNX-NV2A-Demo`、`CAIRNX-VFS-Demo.xiso`、`CAIRNX-3D-Demo`、`CAIRNX-Audio-Demo`、`CAIRNX-Bench-Demo`、`CAIRNX-CRT-Demo`、`CAIRNX-SEH-TEB-Demo`、`CAIRNX-C-Homebrew-Demo`（发布页上的 10 个自制资产，全部为合成测试镜像） |
 | 第 18 阶段 GPU 3D 卸载（Galaxy A15） | 在真实 Mali-G57 MC2 上确认批处理生效：HUD `FPS 29.6 · 스텝 105990000 · 9.6M/s · 캐시 100%`；`[GPU3D] GLES3D 108 frames, 8.31 ms/frame, 9.0 drawCalls/frame, 416.5 cmds/frame (clear 44296 -> fullClear 454 + quadBatch 289 [43842 quads], tri 681 -> batch 227), 29.8 fps`。截图中整个 GPU 3D 画面**上下颠倒**（第 17 阶段遗留缺陷）→ 第 19 阶段修复（方向已在主机验证，待真机确认） |
-| CI | GitHub Actions 的 `desktop-core`（6,306 项检查）与 `android-apk` 在 `main` 上均通过 |
+| CI | GitHub Actions 的 `desktop-core`（6,557 项检查）与 `android-apk` 在 `main` 上均通过 |
 | APK 检查 | zip 完整性、`arm64-v8a` + `armeabi-v7a` 原生库中的全部 **26 个 JNI 符号**、4 种语言区域（EN/KO/ZH/JA）、13 个启动图标 |
 
 > 外部构建的 nxdk 二进制仅作为测试输入，**不会**在本仓库或发布页重新分发。
@@ -83,9 +87,9 @@ CAIRNX（原生核心与 CLI 仍叫 `cairn`）是一个面向**低配 Android �
 
 预编译的 debug APK 发布在 [Releases 页面](https://github.com/9070GRE/cairn-xbox/releases)。
 
-**当前 Dev 发布（滚动）：** [`dev` — CAIRNX Dev Builds (Rolling)，最新构建 v0.8.1-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.8.1-dev-debug.apk`（第 19 阶段 · 上下颠倒修复、30/60 FPS 上限、GPU 纹理组合器、批处理 GLES 3.0 GPU 3D 绘制列表、`-O2`、Early-Z 与 GPU 呈现器）。所有开发构建（v0.1.0-dev → v0.8.1-dev → …）都集中在这一个滚动 Dev 发布中；正式构建将另行集中到 Stable 渠道。
+**当前 Dev 发布（滚动）：** [`dev` — CAIRNX Dev Builds (Rolling)，最新构建 v0.9.0-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.9.0-dev-debug.apk`（第 20 阶段 · 完成帧同步（消除 60 FPS 闪烁）、Alpha 混合、CAIRNX-Input-Demo、30/60 FPS 上限、GPU 纹理组合器、批处理 GLES 3.0 GPU 3D 绘制列表、`-O2`）。所有开发构建（v0.1.0-dev → v0.8.1-dev → …）都集中在这一个滚动 Dev 发布中；正式构建将另行集中到 Stable 渠道。
 
-1. 在 Android 手机上打开发布页，下载 **`CAIRNX-v0.8.1-dev-debug.apk`**。
+1. 在 Android 手机上打开发布页，下载 **`CAIRNX-v0.9.0-dev-debug.apk`** 和新的 **`CAIRNX-Input-Demo.xbe`**。
 2. 在通知栏或文件管理器中点击下载好的文件开始安装。
 3. 如果 Android 阻止安装，请为所用的浏览器/文件管理器允许 **安装未知应用**，然后再次点击 APK。
 4. 从旧版 CAIRNX 升级？先尝试覆盖安装。开发构建使用可能在 CI 之间变化的临时 debug 密钥签名，如果 Android 提示 **“应用未安装”**，请卸载旧 CAIRNX 后重新安装。
@@ -94,7 +98,7 @@ CAIRNX（原生核心与 CLI 仍叫 `cairn`）是一个面向**低配 Android �
 > [!NOTE]
 > 发布版本是 debug 签名的开发 APK（不是 Play Store 构建；`minSdk` 26，`targetSdk` 37）。不包含任何 Xbox 固件、BIOS 或游戏文件——请通过应用内文件选择器提供你有权使用的 `.xbe` / `.xiso` 文件。
 
-## 目前已实现的功能（第 0–19 阶段）
+## 目前已实现的功能（第 0–20 阶段）
 
 - **游戏库与文件检查** — 类 PPSSPP 的深色游戏卡片、带持久 URI 权限的 SAF 文件选择器、`.xbe` / `.xiso` 元数据检查、最近文件、4 语言 UI。
 - **XBE 加载器与 32 位 x86 解释器** — 64 MiB guest RAM、内核 thunk 修补、ModR/M + SIB、ALU/标志、字符串指令、x87 FPU 子集、SSE（MOVSS/UPS/APS、ADD/SUB/MUL/DIV、SQRT/RSQ/RCP、MIN/MAX、UCOMISS、CVT*、SHUFPS、UNPCK*、LDMXCSR/STMXCSR、fence）、x86 基本块解码缓存（4,096 槽位、自修改代码安全、ON/OFF 开关）与 `PerfStats`。
@@ -109,7 +113,7 @@ CAIRNX（原生核心与 CLI 仍叫 `cairn`）是一个面向**低配 Android �
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/cairn_tests          # 6,306 项检查
+./build/cairn_tests          # 6,557 项检查
 ./build/cairn --inspect my.xbe
 ./build/cairn --run my.xbe --max-steps 20000000
 ```
@@ -128,7 +132,7 @@ Android debug APK 由 GitHub Actions（`desktop-core` + `android-apk`）构建�
 - 深度/模板只在主机表面，不写回 guest zeta 内存；GPU 状态和 guest 线程未纳入 CRNS 存档状态。
 - 没有 ARM64 JIT——`BasicBlockCache` 是解释器之上的预解码块缓存。GLES 3.0 加速呈现以及（第 17–19 阶段）在离屏 640×480 FBO 中执行 NV2A PGRAPH `CLEAR_SURFACE` 矩形、漫反射/旧版纹理 0 三角形以及单级纹理 modulate/replace 寄存器组合器；CPU 光栅化器仍是基准路径和回退（其他寄存器组合器链、线/点、超过 512 px 或不支持的纹理、客户机帧缓冲回读）。GPU 卸载接管一帧时 RAM 中的客户机帧缓冲不会更新，不写客户机 zeta 内存，没有硬件裁剪，GPU 状态不包含在 CRNS 存档中。
 - 音频只有 CAIRNX 自己的管线；未模拟真实 MCPX APU DSP、AC'97 编解码器和 DirectSound，也没有 FATX 硬盘栈。
-- 第 16–18 阶段的主机基准数字是 **x86-64 桌面上运行 `triangle.xbe` 的测量值**，不是手机测量值。第 18 阶段的批处理已在 Galaxy A15 上确认：HUD `FPS 29.6`、`每帧 9.0 次绘制调用`、30 FPS 上限下 `8.31 ms/帧`（只要 GPU 帧时间低于 16.7 ms，60 FPS 上限设置现在就能以两倍频率呈现）。第 19 阶段的上下颠倒修复、30/60 FPS 上限和单级纹理组合器 GPU 路径只经过主机验证（`cairn_tests` 6,306 项检查、合成与捕获帧的 `verify_gpu_batch.py` 方向检查）和 CI 编译，**Galaxy A15 真机确认仍待进行**（确认 `triangle.xbe` 与 `CAIRNX-3D-Demo.xbe` 方向正确，以及 `[GPU3D]` 日志中的绘制调用数符合预期）。
+- 第 16–18 阶段的主机基准数字是 **x86-64 桌面上运行 `triangle.xbe` 的测量值**，不是手机测量值。第 18 阶段的批处理已在 Galaxy A15 上确认：HUD `FPS 29.6`、`每帧 9.0 次绘制调用`、30 FPS 上限下 `8.31 ms/帧`（只要 GPU 帧时间低于 16.7 ms，60 FPS 上限设置现在就能以两倍频率呈现）。第 19 阶段的上下颠倒修复、30/60 FPS 上限和单级纹理组合器 GPU 路径只经过主机验证（`cairn_tests` 6,557 项检查、合成与捕获帧的 `verify_gpu_batch.py` 方向检查）和 CI 编译，**Galaxy A15 真机确认仍待进行**（确认 `triangle.xbe` 与 `CAIRNX-3D-Demo.xbe` 方向正确，以及 `[GPU3D]` 日志中的绘制调用数符合预期）。
 
 ## 法律声明
 

@@ -909,6 +909,20 @@ public final class PlayerActivity extends Activity {
                                         gpuPgraphFailed = true;
                                         presenter.disablePgraph();
                                     }
+                                } else if (drawBytes == 0) {
+                                    // Phase 20: no new COMPLETED guest frame since the last
+                                    // pull (the guest is mid-frame between scanout flips).
+                                    // Keep the last completed GPU frame on screen: re-present
+                                    // it through the presenter shader instead of drawing a
+                                    // mid-frame partial/black drawlist or falling back to
+                                    // the CPU framebuffer (which is not rasterised while
+                                    // the GPU offload owns the frame and would be black).
+                                    if (presenter.holdLastGpuFrame(videoFilter, widescreen)) {
+                                        gpuFramePresented = true;
+                                        presented = true;
+                                    }
+                                    // Still no completed GPU frame (boot / 2D-only title):
+                                    // the software-frame path below presents the source.
                                 } else if (drawBytes < 0) {
                                     final String reason = NativeBridge.gpuDrawPullReason(drawBytes);
                                     Log.w(TAG, "GPU drawlist fallback (" + reason
@@ -916,11 +930,17 @@ public final class PlayerActivity extends Activity {
                                     appendSessionLog("[GPU3D] GPU drawlist fallback (" + reason
                                             + "); using CPU rasteriser");
                                     if (NativeBridge.isGpuDrawPullTransient(drawBytes)) {
-                                        // Phase 19 hotfix: overflow (the pull spanned
-                                        // more than 4096 commands) or bufsize is a
-                                        // one-frame hiccup. The offload stays armed;
-                                        // this frame is presented from the CPU path
-                                        // below and the next pull resumes on the GPU.
+                                        // Phase 19 hotfix / Phase 20: overflow (the
+                                        // staging list exceeded 4096 commands) or bufsize
+                                        // is a one-frame hiccup. The offload stays armed
+                                        // and the native gate discards the dropped
+                                        // frame's tail at the next scanout flip; keep the
+                                        // last completed GPU frame on screen meanwhile
+                                        // (never a black/partial CPU frame).
+                                        if (presenter.holdLastGpuFrame(videoFilter, widescreen)) {
+                                            gpuFramePresented = true;
+                                            presented = true;
+                                        }
                                     } else {
                                         NativeBridge.nativeSetGpuDrawOffload(false);
                                         gpuOffloadArmed = false;
@@ -928,9 +948,9 @@ public final class PlayerActivity extends Activity {
                                         presenter.disablePgraph();
                                     }
                                 }
-                                // drawBytes == 0: no PGRAPH command captured this
-                                // frame (2D-only title / status screen) -> the
-                                // software-frame path below presents it.
+                                // drawBytes < 0: transient overflow/bufsize keeps the
+                                // GPU path armed and holds the last completed frame;
+                                // fatal reasons disable the offload (CPU fallback).
                             } catch (Throwable error) {
                                 Log.w(TAG, "GPU 3D drawlist path threw; falling back to CPU", error);
                                 appendSessionLog("[GPU3D] GPU 3D drawlist path threw; falling back to CPU");

@@ -7,19 +7,23 @@
 [![Original Xbox](https://img.shields.io/badge/platform-original%20Xbox-107C10?logo=xbox&logoColor=white)](#現在できること)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Languages: EN / KO / ZH / JA](https://img.shields.io/badge/languages-EN%20%7C%20KO%20%7C%20ZH%20%7C%20JA-orange)](#対応言語)
-[![Status: Phase 18](https://img.shields.io/badge/status-phase%2019-green)](#現在できること)
+[![Status: Phase 20](https://img.shields.io/badge/status-phase%2020-green)](#現在できること)
 
 CAIRNX（ネイティブコアと CLI は `cairn` の名前を維持）は、**低スペックな Android スマートフォン**向けに作られた**初代 Xbox（2001）**エミュレーターの実験的プロジェクトです。RAM が少なく CPU も控えめで専用エミュレーション機器を持たない端末を想定しています。PPSSPP 風のダーク UI、軽量なゲームライブラリ、シンプルな APK インストール、4 言語（English・한국어・简体中文・日本語）対応、アプリケーション ID は `org.cairn.xbox` です。
 
-> **現在の状態:** フェーズ 19 実装済み。フェーズ 14 は外部ビルドの **nxdk** `samples/triangle` 3D 突破（Galaxy A15 実機で確認）、フェーズ 15 は GPU IRQ/DPC の連続ログ抑制・ログ上限・ラスタライザーのホットパス高速化・NV2A レジスタコンバイナーの基礎を追加しました。フェーズ 16 はフェーズ 15 でスマホが遅くなった原因（Android debug APK のネイティブライブラリが最適化なしでビルドされていた → Android ターゲットに **`-O2`** を強制）を修正し、**本物の Early-Z**、**コンバイナー判定キャッシュ**、プレゼント／フィルターの高速パス、**OpenGL ES 3.0 GPU プレゼンター**を追加しました。フェーズ 17 は **GLES 3.0 GPU 3D ドローコールオフロード（第 1 段階）**で NV2A PGRAPH の `CLEAR_SURFACE` 矩形とディフューズ／テクスチャ 0 三角形をフレームのドローリストに記録し、GPU のオフスクリーン FBO へ描画、CPU ラスタライザーへ自動フォールバックします。フェーズ 18 は **フェーズ 17 のスマホでのフレームレート低下（Galaxy A15 で `FPS 3.5`）を修正します**：nxdk のデバッグ文字はゲストがフレームごとに約 190〜640 個の白い `CLEAR_SURFACE` 部分矩形で描くのですが、フェーズ 17 は矩形ごとに 1 回ずつシザー付き `glClear` を発行していました。今は GPU 3D レンダラーが同状態の隣接 CLEAR を**バッチ化**して 1 回のクワッド描画にし（全面 clear は 1 回の高速 `glClear` のまま）、同状態の隣接三角形も 1 回の描画にまとめ、ステップスレッドはレンダースレッドへセッションロックを譲ります。フェーズ 19 は、フェーズ 18 の Galaxy A15 スクリーンショットで見えた **GPU 3D FBO 画像の上下反転**を修正し（ゲスト行 0 が FBO 行 0 に載り、プレゼンターの v = 0 上端サンプリングと一致）、**30 / 60 FPS 上限**設定（ビデオ / 画質設定）と **1 ステージのテクスチャ modulate / replace レジスタコンバイナー**の GPU 3D オフロードを追加します。
+> **現在の状態:** フェーズ 20 実装済み。フェーズ 14 は外部ビルドの **nxdk** `samples/triangle` 3D 突破（Galaxy A15 実機で確認）、フェーズ 15 は GPU IRQ/DPC の連続ログ抑制・ログ上限・ラスタライザーのホットパス高速化・NV2A レジスタコンバイナーの基礎を追加しました。フェーズ 16 はフェーズ 15 でスマホが遅くなった原因（Android debug APK のネイティブライブラリが最適化なしでビルドされていた → Android ターゲットに **`-O2`** を強制）を修正し、**本物の Early-Z**、**コンバイナー判定キャッシュ**、プレゼント／フィルターの高速パス、**OpenGL ES 3.0 GPU プレゼンター**を追加しました。フェーズ 17 は **GLES 3.0 GPU 3D ドローコールオフロード（第 1 段階）**で NV2A PGRAPH の `CLEAR_SURFACE` 矩形とディフューズ／テクスチャ 0 三角形をフレームのドローリストに記録し、GPU のオフスクリーン FBO へ描画、CPU ラスタライザーへ自動フォールバックします。フェーズ 18 は **フェーズ 17 のスマホでのフレームレート低下（Galaxy A15 で `FPS 3.5`）を修正します**：nxdk のデバッグ文字はゲストがフレームごとに約 190〜640 個の白い `CLEAR_SURFACE` 部分矩形で描くのですが、フェーズ 17 は矩形ごとに 1 回ずつシザー付き `glClear` を発行していました。今は GPU 3D レンダラーが同状態の隣接 CLEAR を**バッチ化**して 1 回のクワッド描画にし（全面 clear は 1 回の高速 `glClear` のまま）、同状態の隣接三角形も 1 回の描画にまとめ、ステップスレッドはレンダースレッドへセッションロックを譲ります。フェーズ 19 は、フェーズ 18 の Galaxy A15 スクリーンショットで見えた **GPU 3D FBO 画像の上下反転**を修正し（ゲスト行 0 が FBO 行 0 に載り、プレゼンターの v = 0 上端サンプリングと一致）、**30 / 60 FPS 上限**設定（ビデオ / 画質設定）と **1 ステージのテクスチャ modulate / replace レジスタコンバイナー**の GPU 3D オフロードを追加します。
 
-## フェーズ 19 の新機能（フェーズ 18 の上に）
+## フェーズ 20 の新機能（フェーズ 19 の上に）
 
-- **フェーズ 19 ホットフィックス（`v0.8.1-dev`）— GPU フォールバックの原因を除去**：v0.8.0-dev 実機ログの `[GPU3D] GPU drawlist fallback; using CPU rasteriser`（その後 CPU 11.4 FPS）をホストで再現しました。1 回の描画リスト取得が nxdk `triangle.xbe` の 2 フレーム（1 フレーム約 410〜646 コマンド）にまたがると 2 × 646 = 1,292 コマンドが旧 `kNv2aGpuDrawMaxCommands = 1024` 上限を超え、`failGpuDrawList()` がセッション中ずっと GPU オフロードを無効にしていました。上限を **4096** に引き上げ（2 フレーム以上を収容）、Java の direct `ByteBuffer` は 256 KiB から必要な分だけ最大 3 MiB まで拡張（最悪 2,605,108 B）、`GlesPgraphRenderer` の VBO は 221 KiB（6,144 頂点 = 1,024 クワッド）のまま長い同一状態のバッチを連続ドローに分割します。単一のフォールバックログに理由（`overflow` / `bufsize` / `readback` / `combiner` / `texture` / `prim` / `off`）を明記し、一時的な `overflow`/`bufsize` はその 1 フレームだけ CPU で表示して GPU オフロードを維持します（致命的な GL/コンバイナーエラーは従来どおり CPU へフォールバック）。ホスト再現：旧コードは `bpr=200`（1 回 1M ステップ）でフレーム 61・61,000,000 ステップ時に `cmds=1024 overflow` で -1、修正後は同じ間隔と 5 種のジッター間隔（150M ステップ、1 回 5k〜600k ステップ）でフォールバック 0、GPU フレーム 290〜318、`CAIRNX-3D-Demo.xbe` は 856 B（7 コマンド + テクスチャ 1）で GPU 経路を確認。`cairn_tests` **6,306 チェック**（+114）合格。
+- **フェーズ 20（`v0.9.0-dev`）— 完成フレーム同期（60 FPS のちらつき解消）、アルファブレンド、入力デモ**：v0.8.1-dev の Galaxy A15 実行は GPU フォールバック 0 件でしたが、60 FPS で画面がちらつき時に真っ黒になりました（`FPS 57.9 · 스텝 189550000` のスクリーンショットが真っ黒）。原因：`nativeRenderGpuDrawList()` がゲストフレームではなく前回の取得以降にステッピングスレッドが記録した PGRAPH コマンドをそのまま返していました — 30 FPS の取得は nxdk フレーム 1 つ（約 403 コマンド）を丸ごと含むため常に完全でしたが、60 FPS の取得（≈ゲストフレーム周期）はフレーム途中に着地し、clear だけのリストは黒画面、clear+三角形のリストはデバッグ文字が欠け、文字だけのリストはもう一方の交互 FBO テクスチャ（2 回前の画面）の上に描かれていました。`Nv2aPgraph` はステージングリストを非公開にし、**フレーム境界**でのみ完成フレームへ昇格します：`PCRTC_START` スキャンアウトフリップ（`Nv2a2D` が待機中のプッシュバッファを先に実行してから `notifyFrameBoundary()` を呼ぶ — nxdk pbkit / D3D スワップ）、PGRAPH `FLIP_INCREMENT_WRITE`・`FLIP_STALL`、`CairnFramePresent`（`RuntimeSession::step`）、フリップが一度も見られない間の `NV097_WAIT_FOR_IDLE`（シングルバッファのホームブルー）、ゲスト停止（`CAIRNX-3D-Demo.xbe` のような一度だけ描いて終わるデモ）。`renderGpuDrawList()` は準備済みフレームだけをシリアライズし、新しいフレームがなければ 0（「保持」）を返します。オーバーフロー時は次の境界までステージングの末尾を捨てます。`GlesPresenter.holdLastGpuFrame()` がテクスチャを回転せずに最後の完成フレームを再表示するため、`PlayerActivity` は `drawBytes == 0`（および一時的な overflow/bufsize）で CPU フレームバッファに落ちず最後の完成画面を保ちます。ホスト検証：`nxdk-sample-triangle.xbe` 3 億ステップを 115k ステップ/取得（≈60 Hz）、57.5k（≈120 Hz）、40k、20k、5k ステップ/取得とジッター 4 種で実行 → 表示 1,475 フレームすべて完全、部分 0・黒 0；`CAIRNX-3D-Demo.xbe` も 856 B のまま。v1.0.0 へ向けたフェーズ 20 機能：NV097 アルファブレンド `SET_BLEND_ENABLE`（0x0304）・`SET_BLEND_FUNC_SFACTOR`（0x0344）・`DFACTOR`（0x0348）と GL 風 11 ファクターを CPU ラスタライザー 2 種と GLES 3.0 ドローリストレンダラーに実装（CGD1 フラグ bit 5 + 予約 u16 のファクターニブル、`glBlendFunc`、FBO アルファは不透明のまま、定数カラーファクターや頂点アルファでないコンバイナーアルファは `blend` -8 フォールバック）、そして自作の `CAIRNX-Input-Demo.xbe`（`tools/make_input_demo_xbe.py`）：`CairnXidRead`（ボタン・トリガー・両スティック）を読んで、アルファブレンドのボタン/トリガー表示灯 8 個と左右スティックの 3×3 マーカーをグラデーション上に GPU 経路で描き、毎フレーム `PCRTC_START` フリップで完成させる無限ループ。`cairn_tests` **6,557 チェック**（+251）合格。
+
+### フェーズ 19（以前）
+
+- **フェーズ 19 ホットフィックス（`v0.8.1-dev`）— GPU フォールバックの原因を除去**：v0.8.0-dev 実機ログの `[GPU3D] GPU drawlist fallback; using CPU rasteriser`（その後 CPU 11.4 FPS）をホストで再現しました。1 回の描画リスト取得が nxdk `triangle.xbe` の 2 フレーム（1 フレーム約 410〜646 コマンド）にまたがると 2 × 646 = 1,292 コマンドが旧 `kNv2aGpuDrawMaxCommands = 1024` 上限を超え、`failGpuDrawList()` がセッション中ずっと GPU オフロードを無効にしていました。上限を **4096** に引き上げ（2 フレーム以上を収容）、Java の direct `ByteBuffer` は 256 KiB から必要な分だけ最大 3 MiB まで拡張（最悪 2,605,108 B）、`GlesPgraphRenderer` の VBO は 221 KiB（6,144 頂点 = 1,024 クワッド）のまま長い同一状態のバッチを連続ドローに分割します。単一のフォールバックログに理由（`overflow` / `bufsize` / `readback` / `combiner` / `texture` / `prim` / `off`）を明記し、一時的な `overflow`/`bufsize` はその 1 フレームだけ CPU で表示して GPU オフロードを維持します（致命的な GL/コンバイナーエラーは従来どおり CPU へフォールバック）。ホスト再現：旧コードは `bpr=200`（1 回 1M ステップ）でフレーム 61・61,000,000 ステップ時に `cmds=1024 overflow` で -1、修正後は同じ間隔と 5 種のジッター間隔（150M ステップ、1 回 5k〜600k ステップ）でフォールバック 0、GPU フレーム 290〜318、`CAIRNX-3D-Demo.xbe` は 856 B（7 コマンド + テクスチャ 1）で GPU 経路を確認。`cairn_tests` **6,557 チェック**（+114）合格。
 - **上下反転を修正（原因確認済み）**：フェーズ 18 の Galaxy A15 スクリーンショットでは GPU 3D フレーム全体が上下逆でした。`GlesPgraphRenderer` の頂点シェーダーはゲストの `y = 0`（上）を NDC `+1`（= FBO 行 `HEIGHT-1`、テクスチャ `v = 1`）に写像していましたが、`GlesPresenter` は CPU アップロードフレーム（行 0 = ゲストの上）と同じく画面の上で `v = 0` をサンプリングします。シェーダーはゲスト y を NDC `y / HEIGHT * 2 - 1` に写像するように変わり、ゲスト行 `y` が FBO 行 `y`（= テクスチャ `v = y / HEIGHT`）に載ります。三角形のシザーもゲストのクリップ行をそのまま使います（`HEIGHT - clipY1` ではなく `glScissor(clipX0, clipY0, w, h)`）。カリングは無効のままなので巻き順の変化で消失する三角形はなく、テクスチャスナップショットは行 0 を先にアップロードするためゲスト `v = 0` は引き続きテクスチャ `v = 0` をサンプリングします。これで CPU フレームと GPU FBO フレームが同じ「左上原点」の配置を持ちます。契約は `nv2a_pgraph.hpp` の `nv2aGpuVertexNdcY()` / `nv2aGpuScissorRect()` にあり、`tools/verify_gpu_batch.py` が FBO 行順 + プレゼンターの UV サンプリングをモデル化して、nxdk `triangle.xbe` 風の RGB 三角形と `CAIRNX-3D-Demo.xbe` 風のテクスチャクワッドで左上が左上のまま残ること（反転プレゼンターなら失敗すること）を確認し、Java シェーダーソースが式を保っているかの静的検査と、実際にキャプチャした `triangle.xbe` / `CAIRNX-3D-Demo.xbe` の CGD1 フレーム再生も行います。
 - **30 / 60 FPS 上限（実質の解放）**：フェーズ 18 の A15 ログは **30 FPS** 上限で **8.31 ms/フレーム**でした。`ビデオ / 画質設定` に `FPS 上限: 30 FPS (既定)` / `60 FPS (バッテリー・発熱増)` が加わり（SharedPreferences `video_fps_cap`、ゲーム別プロファイル `fps=`）、レンダーループはフレームごとに間隔（`1e9 / 上限` ns）を計算し、Auto フレームスキップの基準も同じ上限に従います。既定は 30 FPS のままなので、ユーザーが切り替えるまで動作は変わりません。
 - **GPU 3D オフロード 第 2 段階 — 1 ステージのテクスチャレジスタコンバイナー**：`PgraphCombinerFastPath`（フェーズ 16 のコンバイナーキャッシュと一緒にキャッシュ）がコンバイナーチェーンを `DiffusePassthrough`（既存）、`TextureReplace`（最終コンバイナー `D = T0`、`A = B = C = ZERO`、T0 を上書きするステージなし）、`TextureModulate`（最終 `A = T0, B = V0`、または一般ステージ 1 個 `ab = T0 * V0 -> R0` + 最終 `D = R0`）に分類します。これらはテクスチャスナップショットを記録し、GPU では `uTexMode` 1（頂点色 × テクセル）または 2（テクセルのみ）で実行されます。CGD1 三角形の**フラグビット 4** が replace を表します（v1 形式の他は不変、古いフレームは modulate のまま）。多段チェーン、C0/C1 ファクター、ドット積、mux、出力マッピング、replace で T0 を上書きするステージ、テクスチャステージ 0 が NONE／無効なコンバイナーテクスチャ描画はすべて `None` のままで、従来どおり基準の CPU ラスタライザーへフォールバックします。`textureReplace` は `planGpuDrawBatches()` の三角形バッチ状態に含まれるため、modulate と replace の三角形が混ざって統合されることはありません。
-- **テスト・ビット一致**：`cairn_tests` は **6,306 チェック**合格（+109：フェーズ 19 のコンバイナー分類、modulate/replace の CPU 基準ピクセル、CGD1 フラグバイト、フォールバック事例、`textureReplace` によるバッチ分割、方向ヘルパー）。キャプチャ OFF の `triangle.xbe` 80M はフレームバッファー FNV `0xCD72D7837A8E2902`、RAM FNV `0x5DB455078989F8B9`、ログ 82 行 `0xCD92A07162DC2D04`（キャッシュ ON/OFF 同一）、`hello.xbe` 20M `0xB31F5AC0E63223DB`、オフロードモードのフレームバッファー FNV `0xC29A7452CEC88383` すべて不変です。`tools/verify_gpu_batch.py` は合成ケース、方向検査、キャプチャした `triangle.xbe`（646 コマンド → 13 バッチ）と `CAIRNX-3D-Demo.xbe`（7 コマンド → 3 バッチ）のフレームをすべて通ります。`tools/verify_ui_layout.py` 合格（重なり 0）、4 言語に新しい FPS 文字列を反映。
+- **テスト・ビット一致**：`cairn_tests` は **6,557 チェック**合格（+109：フェーズ 19 のコンバイナー分類、modulate/replace の CPU 基準ピクセル、CGD1 フラグバイト、フォールバック事例、`textureReplace` によるバッチ分割、方向ヘルパー）。キャプチャ OFF の `triangle.xbe` 80M はフレームバッファー FNV `0xCD72D7837A8E2902`、RAM FNV `0x5DB455078989F8B9`、ログ 82 行 `0xCD92A07162DC2D04`（キャッシュ ON/OFF 同一）、`hello.xbe` 20M `0xB31F5AC0E63223DB`、オフロードモードのフレームバッファー FNV `0xC29A7452CEC88383` すべて不変です。`tools/verify_gpu_batch.py` は合成ケース、方向検査、キャプチャした `triangle.xbe`（646 コマンド → 13 バッチ）と `CAIRNX-3D-Demo.xbe`（7 コマンド → 3 バッチ）のフレームをすべて通ります。`tools/verify_ui_layout.py` 合格（重なり 0）、4 言語に新しい FPS 文字列を反映。
 
 ### フェーズ 18（前回）
 
@@ -72,7 +76,7 @@ CAIRNX（ネイティブコアと CLI は `cairn` の名前を維持）は、**�
 | 実 nxdk `samples/hello`（`hello.xbe`） | CRT + ゲストスレッド + `XVideoSetMode` + `debugPrint` で `Hello nxdk!` を 23 行描画（スクリーンショット `downloads/CAIRNX-nxdk-hello-first-boot.png`） |
 | 自作デモ | `CAIRNX-Hello-Test`、`CAIRNX-ColorBar-Test`、`CAIRNX-NV2A-Demo`、`CAIRNX-VFS-Demo.xiso`、`CAIRNX-3D-Demo`、`CAIRNX-Audio-Demo`、`CAIRNX-Bench-Demo`、`CAIRNX-CRT-Demo`、`CAIRNX-SEH-TEB-Demo`、`CAIRNX-C-Homebrew-Demo`（リリースに載せた自作アセット 10 種、すべて合成テストイメージ） |
 | フェーズ 18 GPU 3D オフロード（Galaxy A15） | 実機 Mali-G57 MC2 でバッチ化を確認：HUD `FPS 29.6 · 스텝 105990000 · 9.6M/s · 캐시 100%`；`[GPU3D] GLES3D 108 frames, 8.31 ms/frame, 9.0 drawCalls/frame, 416.5 cmds/frame (clear 44296 -> fullClear 454 + quadBatch 289 [43842 quads], tri 681 -> batch 227), 29.8 fps`。スクリーンショットでは GPU 3D フレーム全体が**上下反転**（フェーズ 17 のバグ）→ フェーズ 19 で修正（方向はホストで検証済み、実機確認待ち） |
-| CI | GitHub Actions `desktop-core`（6,306 チェック）+ `android-apk` が `main` で成功 |
+| CI | GitHub Actions `desktop-core`（6,557 チェック）+ `android-apk` が `main` で成功 |
 | APK 検証 | zip 整合性、`arm64-v8a` + `armeabi-v7a` ネイティブライブラリの **JNI シンボル 26/26**、4 ロケール（EN/KO/ZH/JA）、ランチャーアイコン 13 種 |
 
 > 外部ビルドの nxdk バイナリはテスト入力としてのみ使い、本リポジトリやリリースには再配布しません。
@@ -81,9 +85,9 @@ CAIRNX（ネイティブコアと CLI は `cairn` の名前を維持）は、**�
 
 ビルド済みの debug APK は [Releases ページ](https://github.com/9070GRE/cairn-xbox/releases) にあります。
 
-**現在の Dev リリース（ローリング）：** [`dev` — CAIRNX Dev Builds (Rolling)、最新ビルド v0.8.1-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.8.1-dev-debug.apk`（Phase 19 · 上下反転修正、30/60 FPS 上限、GPU テクスチャコンバイナー、バッチ化 GLES 3.0 GPU 3D ドローリスト、`-O2`、Early-Z & GPU プレゼンター）。すべての開発ビルド（v0.1.0-dev → v0.8.1-dev → …）はこの 1 つのローリング Dev リリースにまとめられ、安定版は別の Stable チャンネルにまとめる予定です。
+**現在の Dev リリース（ローリング）：** [`dev` — CAIRNX Dev Builds (Rolling)、最新ビルド v0.9.0-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.9.0-dev-debug.apk`（Phase 20 · 完成フレーム同期（60 FPS のちらつき解消）、アルファブレンド、CAIRNX-Input-Demo、30/60 FPS 上限、GPU テクスチャコンバイナー、バッチ化 GLES 3.0 GPU 3D ドローリスト、`-O2`）。すべての開発ビルド（v0.1.0-dev → v0.8.1-dev → …）はこの 1 つのローリング Dev リリースにまとめられ、安定版は別の Stable チャンネルにまとめる予定です。
 
-1. Android スマホでリリースページを開き **`CAIRNX-v0.8.1-dev-debug.apk`** をダウンロードします。
+1. Android スマホでリリースページを開き **`CAIRNX-v0.9.0-dev-debug.apk`** と新しい **`CAIRNX-Input-Demo.xbe`** をダウンロードします。
 2. 通知シェードまたはファイルマネージャーからダウンロードしたファイルをタップしてインストールを開始します。
 3. Android がインストールを拒否したら、使ったブラウザー／ファイルマネージャーに **不明なアプリのインストール** を許可し、APK をもう一度タップします。
 4. 以前の CAIRNX が入っている場合は上書きインストールを先に試してください。開発ビルドは CI 間で変わり得る使い捨ての debug キーで署名されるため、Android が **「アプリがインストールされていません」** と表示したら旧 CAIRNX をアンインストールしてから入れ直します。
@@ -92,7 +96,7 @@ CAIRNX（ネイティブコアと CLI は `cairn` の名前を維持）は、**�
 > [!NOTE]
 > リリースビルドは Play Store 向けではない debug 署名の開発 APK です（`minSdk` 26、`targetSdk` 37）。Xbox ファームウェア・BIOS・ゲームファイルは含まれません——アプリ内のファイルピッカーで権利のある `.xbe` / `.xiso` ファイルを指定してください。
 
-## 現在できること（フェーズ 0〜19）
+## 現在できること（フェーズ 0〜20）
 
 - **ライブラリと検査** — PPSSPP 風のダークなゲームカード、永続 URI 権限を使う SAF ファイルピッカー、`.xbe` / `.xiso` メタデータ検査、最近のファイル、4 言語 UI。
 - **XBE ローダーと 32 ビット x86 インタープリター** — 64 MiB ゲスト RAM、カーネルサンクのパッチ、ModR/M + SIB、ALU/フラグ、文字列命令、x87 FPU サブセット、SSE（MOVSS/UPS/APS、ADD/SUB/MUL/DIV、SQRT/RSQ/RCP、MIN/MAX、UCOMISS、CVT*、SHUFPS、UNPCK*、LDMXCSR/STMXCSR、フェンス）、x86 基本ブロックデコードキャッシュ（4,096 スロット、自己書き換えコード対応、ON/OFF トグル）、`PerfStats`。
@@ -107,7 +111,7 @@ CAIRNX（ネイティブコアと CLI は `cairn` の名前を維持）は、**�
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/cairn_tests          # 6,306 チェック
+./build/cairn_tests          # 6,557 チェック
 ./build/cairn --inspect my.xbe
 ./build/cairn --run my.xbe --max-steps 20000000
 ```
@@ -126,7 +130,7 @@ Android debug APK は GitHub Actions（`desktop-core` + `android-apk`）でビ�
 - 深度／ステンシルはホストサーフェスのみでゲスト zeta メモリには書き込まず、GPU 状態とゲストスレッドは CRNS セーブステートに含まれません。
 - ARM64 JIT はありません——`BasicBlockCache` はインタープリター上の事前デコードブロックキャッシュです。GLES 3.0 はプレゼントと（フェーズ 17〜19）NV2A PGRAPH の `CLEAR_SURFACE` 矩形 + ディフューズ／旧来のテクスチャ 0 三角形 + 1 ステージのテクスチャ modulate/replace レジスタコンバイナーをオフスクリーン 640×480 FBO で実行し、CPU ラスタライザーは基準パス兼フォールバックのままです（それ以外のレジスタコンバイナーチェーン、線／点、512px 超・未対応テクスチャ、ゲストフレームバッファーの読み出し）。GPU オフロードがフレームを担当する間、RAM のゲストフレームバッファーは更新されず、ゲスト zeta メモリへの書き込み・ハードウェアクリッピングはなく、GPU 状態は CRNS セーブステートに含まれません。
 - オーディオは CAIRNX 独自のパイプラインだけで、実 MCPX APU DSP・AC'97・DirectSound はエミュレーションしていません。FATX ハードディスクスタックも未実装です。
-- フェーズ 16〜18 のホストベンチマーク数値は **x86-64 デスクトップで `triangle.xbe` を計測した値**で、スマホでの測定値ではありません。フェーズ 18 のバッチ化は Galaxy A15 で確認されました：HUD `FPS 29.6`、`9.0 drawCalls/フレーム`、30 FPS 上限で `8.31 ms/フレーム`（GPU フレームが 16.7 ms 未満に保たれれば、60 FPS 上限設定で 2 倍の頻度で表示できます）。フェーズ 19 の上下反転修正、30/60 FPS 上限、1 ステージのテクスチャコンバイナー GPU 経路はホスト（`cairn_tests` 6,306 チェック、合成・キャプチャフレームの `verify_gpu_batch.py` 方向検査）と CI コンパイルまでの検証なので、**Galaxy A15 実機での確認はまだ残っています**（`triangle.xbe` と `CAIRNX-3D-Demo.xbe` が正しい向きで表示されるか、`[GPU3D]` ログのドローコール数が想定どおりかを確認）。
+- フェーズ 16〜18 のホストベンチマーク数値は **x86-64 デスクトップで `triangle.xbe` を計測した値**で、スマホでの測定値ではありません。フェーズ 18 のバッチ化は Galaxy A15 で確認されました：HUD `FPS 29.6`、`9.0 drawCalls/フレーム`、30 FPS 上限で `8.31 ms/フレーム`（GPU フレームが 16.7 ms 未満に保たれれば、60 FPS 上限設定で 2 倍の頻度で表示できます）。フェーズ 19 の上下反転修正、30/60 FPS 上限、1 ステージのテクスチャコンバイナー GPU 経路はホスト（`cairn_tests` 6,557 チェック、合成・キャプチャフレームの `verify_gpu_batch.py` 方向検査）と CI コンパイルまでの検証なので、**Galaxy A15 実機での確認はまだ残っています**（`triangle.xbe` と `CAIRNX-3D-Demo.xbe` が正しい向きで表示されるか、`[GPU3D]` ログのドローコール数が想定どおりかを確認）。
 
 ## 法的表記
 

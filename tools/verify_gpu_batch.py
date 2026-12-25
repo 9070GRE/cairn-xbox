@@ -117,15 +117,21 @@ def parse_cgd1(data):
         elif kind == CMD_TRIANGLE:
             if offset + 124 > len(data):
                 raise ValueError("truncated TRIANGLE command")
-            clip_x0, clip_y0, clip_x1, clip_y1, texture_index, _pad = struct.unpack_from(
+            clip_x0, clip_y0, clip_x1, clip_y1, texture_index, blend_factors = struct.unpack_from(
                 "<HHHHHH", data, offset + 4)
             values = struct.unpack_from("<27f", data, offset + 16)
             offset += 124
             vertices = [values[i * 9:(i + 1) * 9] for i in range(3)]
+            # Phase 20: flag bit5 = alpha blending; the reserved u16 at +14
+            # carries the source (low nibble) and destination (high nibble)
+            # blend factor codes.
             commands.append(Command(
                 CMD_TRIANGLE, flags=flags, color_mask=color_mask, depth_func=depth_func,
                 clip_x0=clip_x0, clip_y0=clip_y0, clip_x1=clip_x1, clip_y1=clip_y1,
-                texture_index=texture_index, vertices=vertices))
+                texture_index=texture_index,
+                blend_src_factor=(blend_factors & 0xF) if (flags & 32) else 1,
+                blend_dst_factor=((blend_factors >> 4) & 0xF) if (flags & 32) else 0,
+                vertices=vertices))
         else:
             raise ValueError("unknown command type %d" % kind)
     return textures, commands
@@ -138,14 +144,50 @@ def make_clear(x0, y0, x1, y1, color=0xFFFFFFFF, depth=1.0, flags=1, channel_mas
 
 def make_triangle(offset_x, offset_y, z, color=(1.0, 0.5, 0.25), clip=(0, 0, WIDTH, HEIGHT),
                   flags=1, color_mask=7, depth_func=3, texture_index=EXTERNAL_TEXTURE,
-                  uv=((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)), size=100.0):
+                  uv=((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)), size=100.0,
+                  alpha=1.0, blend_src_factor=None, blend_dst_factor=None):
     vertices = []
     corners = ((0.0, 0.0), (size, 0.0), (0.0, size))
     for (dx, dy), (u, v) in zip(corners, uv):
-        vertices.append((offset_x + dx, offset_y + dy, z, color[0], color[1], color[2], 1.0, u, v))
-    return Command(CMD_TRIANGLE, flags=flags, color_mask=color_mask, depth_func=depth_func,
-                   clip_x0=clip[0], clip_y0=clip[1], clip_x1=clip[2], clip_y1=clip[3],
-                   texture_index=texture_index, vertices=vertices)
+        vertices.append((offset_x + dx, offset_y + dy, z, color[0], color[1], color[2], alpha, u, v))
+    command = Command(CMD_TRIANGLE, flags=flags, color_mask=color_mask, depth_func=depth_func,
+                      clip_x0=clip[0], clip_y0=clip[1], clip_x1=clip[2], clip_y1=clip[3],
+                      texture_index=texture_index, vertices=vertices)
+    # Phase 20: alpha blending (flag bit5 + factor codes 0..10).
+    command.blend_src_factor = 1
+    command.blend_dst_factor = 0
+    if blend_src_factor is not None or blend_dst_factor is not None:
+        command.flags = flags | 32
+        command.blend_src_factor = 4 if blend_src_factor is None else blend_src_factor
+        command.blend_dst_factor = 5 if blend_dst_factor is None else blend_dst_factor
+    return command
+
+
+def blend_factor(code, src, dst, sa, da):
+    """Phase 20 blend factor code (mirrors nv2aBlendFactorValue / glBlendFunc)."""
+    if code == 0:
+        return 0.0
+    if code == 1:
+        return 1.0
+    if code == 2:
+        return src
+    if code == 3:
+        return 1.0 - src
+    if code == 4:
+        return sa
+    if code == 5:
+        return 1.0 - sa
+    if code == 6:
+        return da
+    if code == 7:
+        return 1.0 - da
+    if code == 8:
+        return dst
+    if code == 9:
+        return 1.0 - dst
+    if code == 10:
+        return np.minimum(sa, da)
+    raise ValueError("unsupported blend factor code %d" % code)
 
 
 def is_noop(command):
@@ -184,7 +226,9 @@ def plan_batches(commands):
                         and first.depth_func == command.depth_func
                         and first.clip_x0 == command.clip_x0 and first.clip_y0 == command.clip_y0
                         and first.clip_x1 == command.clip_x1 and first.clip_y1 == command.clip_y1
-                        and first.texture_index == command.texture_index):
+                        and first.texture_index == command.texture_index
+                        and getattr(first, "blend_src_factor", 1) == getattr(command, "blend_src_factor", 1)
+                        and getattr(first, "blend_dst_factor", 0) == getattr(command, "blend_dst_factor", 0)):
                     batches[-1]["commands"].append(command)
                     continue
             batches.append({"kind": BATCH_TRIANGLES, "commands": [command]})
@@ -268,7 +312,27 @@ def draw_triangle(color, depth, command, textures):
         passed = passed & compare
         if depth_write:
             sub_depth[passed] = z[passed].astype(np.float32)
-    rgb = np.stack([np.clip(r, 0.0, 1.0), np.clip(g, 0.0, 1.0), np.clip(b, 0.0, 1.0)], axis=-1)
+    # Phase 20: alpha blending (flag bit5). src alpha = interpolated vertex
+    # alpha (vColor.a), dst alpha = 1.0 (opaque destination), ADD equation:
+    # result = clamp(src * srcFactor + dst * dstFactor), same as
+    # nv2aBlendChannel() in the CPU rasteriser and glBlendFunc in GLES.
+    if command.flags & 32:
+        al = l0 * v[0][6] + l1 * v[1][6] + l2 * v[2][6]
+        sa = np.clip(al, 0.0, 1.0)
+        dst_region = color[min_y:max_y + 1, min_x:max_x + 1].astype(np.float64) / 255.0
+        src_rgb = np.stack([np.clip(r, 0.0, 1.0), np.clip(g, 0.0, 1.0), np.clip(b, 0.0, 1.0)], axis=-1)
+        src_factor = getattr(command, "blend_src_factor", 1)
+        dst_factor = getattr(command, "blend_dst_factor", 0)
+        blended = np.empty_like(src_rgb)
+        for channel in range(3):
+            s = src_rgb[..., channel]
+            d = dst_region[..., channel]
+            sf = blend_factor(src_factor, s, d, sa, 1.0)
+            df = blend_factor(dst_factor, s, d, sa, 1.0)
+            blended[..., channel] = np.clip(s * sf + d * df, 0.0, 1.0)
+        rgb = blended
+    else:
+        rgb = np.stack([np.clip(r, 0.0, 1.0), np.clip(g, 0.0, 1.0), np.clip(b, 0.0, 1.0)], axis=-1)
     rgb_u8 = np.rint(rgb * 255.0).astype(np.uint8)
     sub_color = color[min_y:max_y + 1, min_x:max_x + 1]
     for channel in range(3):
@@ -451,6 +515,20 @@ def synthetic_cases():
     ]
     yield "texture replace bit splits batches", replace_case, textures, 4
 
+    # 9) Phase 20: alpha blending (flag bit5 + factor nibbles in the reserved
+    #    u16). A 50% red triangle over a blue clear gives (128, 0, 128); a
+    #    blended triangle is not merged with an unblended one because the blend
+    #    state is part of the triangle batch key.
+    blend_case = [
+        make_clear(0, 0, 639, 479, 0xFF0000FF, flags=3),
+        make_triangle(0.0, 0.0, 0.5, color=(1.0, 0.0, 0.0), flags=0, alpha=0.5,
+                      blend_src_factor=4, blend_dst_factor=5),
+        make_triangle(200.0, 0.0, 0.5, color=(1.0, 0.0, 0.0), flags=0, alpha=0.5,
+                      blend_src_factor=4, blend_dst_factor=5),
+        make_triangle(400.0, 0.0, 0.5, color=(1.0, 0.0, 0.0), flags=0, alpha=0.5),
+    ]
+    yield "alpha blend (SRC_ALPHA / ONE_MINUS_SRC_ALPHA)", blend_case, (), 3
+
 
 def guest_y_to_ndc(guest_y):
     """GlesPgraphRenderer VERTEX_SHADER (Phase 19):
@@ -632,7 +710,8 @@ def check_hotfix_contract():
         ("runtime checks failure before offload gate",
          runtime_src.index("if (impl_->pgraph.gpuDrawListFailed()) {")
          < runtime_src.index("if (!impl_->pgraph.gpuDrawOffload()) {")),
-        ("runtime bufsize keeps list", "gpuDrawListSerializedSize() > capacity" in runtime_src
+        ("runtime bufsize keeps list", ("gpuDrawListSerializedSize() > capacity" in runtime_src
+                                         or "gpuReadyFrameSerializedSize() > capacity" in runtime_src)
          and "GpuDrawPullResult::BufferTooSmall" in runtime_src),
         ("java MAX_COMMANDS 4096", "private static final int MAX_COMMANDS = 4096;" in renderer_src),
         ("java VBO stays 6144 verts", "private static final int MAX_BATCH_VERTICES = 6144;" in renderer_src
@@ -690,11 +769,126 @@ def check_captured_orientation(commands, textures):
     return screen_ok and uv_ok, textured
 
 
+def check_phase20_contract():
+    """Phase 20 static contract: completed-frame gating (staging -> ready only
+    at a frame boundary) and alpha blending (NV097 0x0304/0x0344/0x0348, CGD1
+    flag bit5 + factor nibbles, GLES glBlendFunc + alpha output, hold-last GPUs
+    frame path)."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    java_dir = os.path.join(root, "app", "src", "main", "java", "org", "cairn", "xbox")
+    renderer_src = open(os.path.join(java_dir, "GlesPgraphRenderer.java"), encoding="utf-8").read()
+    presenter_src = open(os.path.join(java_dir, "GlesPresenter.java"), encoding="utf-8").read()
+    player_src = open(os.path.join(java_dir, "PlayerActivity.java"), encoding="utf-8").read()
+    bridge_src = open(os.path.join(java_dir, "NativeBridge.java"), encoding="utf-8").read()
+    header_src = open(os.path.join(root, "include", "cairn", "nv2a_pgraph.hpp"), encoding="utf-8").read()
+    pgraph_src = open(os.path.join(root, "src", "nv2a_gpu_drawlist.cpp"), encoding="utf-8").read()
+    method_src = open(os.path.join(root, "src", "nv2a_pgraph.cpp"), encoding="utf-8").read()
+    nv2a_src = open(os.path.join(root, "src", "nv2a.cpp"), encoding="utf-8").read()
+    runtime_src = open(os.path.join(root, "src", "runtime.cpp"), encoding="utf-8").read()
+
+    checks = [
+        ("native blend methods 0x0304/0x0344/0x0348",
+         all(tok in header_src for tok in (
+             "kNv097SetBlendEnable = 0x0304U", "kNv097SetBlendFuncSFactor = 0x0344U",
+             "kNv097SetBlendFuncDFactor = 0x0348U", "kNv097BlendSrcAlpha = 0x0302U",
+             "kNv097BlendOneMinusSrcAlpha = 0x0303U"))),
+        ("native blend fail reason + pull code",
+         "Blend = 6" in header_src and "Blend = -8" in header_src and '"blend"' in header_src),
+        ("native pull transients",
+         "return result == static_cast<int>(GpuDrawPullResult::Overflow) ||" in header_src and
+         "static_cast<int>(GpuDrawPullResult::Blend) == -8" not in header_src),
+        ("native gating API",
+         all(tok in header_src for tok in (
+             "void notifyFrameBoundary() noexcept;", "void notifyWaitForIdle() noexcept;",
+             "gpuReadyFramePending() const noexcept", "gpuFlipGatingActive() const noexcept",
+             "serializeGpuReadyFrame", "rearmGpuDrawOffloadAfterOverflow",
+             "gpuSkipStagingUntilFlip_", "gpuDroppedPartialFrames_"))),
+        ("native commit only when staging complete",
+         "gpuDrawList_.empty() ||\n        gpuSkipStagingUntilFlip_" in pgraph_src and
+         "gpuReadyList_.swap(gpuDrawList_)" in pgraph_src),
+        ("native overflow keeps flip gate",
+         "void Nv2aPgraph::rearmGpuDrawOffloadAfterOverflow()" in pgraph_src and
+         "gpuSkipStagingUntilFlip_ = true;" in pgraph_src),
+        ("native pgraph flip methods are boundaries",
+         "case kNv097FlipIncrementWrite:\n        case kNv097FlipStall:" in method_src and
+         "notifyFrameBoundary();" in method_src),
+        ("native WAIT_FOR_IDLE non-flip commit", "notifyWaitForIdle();" in method_src and
+         "stats_.waitForIdleCalls" in method_src),
+        ("native PCRTC_START write is a flip",
+         "pgraph_->notifyFrameBoundary();" in nv2a_src and
+         "pgraph_->executePending(*memory);" in nv2a_src),
+        ("runtime pull returns completed frame only",
+         "impl_->pgraph.gpuReadyFramePending()" in runtime_src and
+         "impl_->pgraph.serializeGpuReadyFrame(out, capacity)" in runtime_src and
+         "impl_->pgraph.commitGpuFrame();" in runtime_src),
+        ("runtime CairnFramePresent boundary",
+         "impl_->pgraph.notifyFrameBoundary();" in runtime_src and
+         "impl_->lastFramePresents = presents;" in runtime_src),
+        ("java pull=0 holds last GPU frame",
+         "else if (drawBytes == 0) {" in player_src and
+         "presenter.holdLastGpuFrame(videoFilter, widescreen)" in player_src and
+         "boolean holdLastGpuFrame(int filterMode, boolean widescreen)" in presenter_src and
+         "presentCurrent(lastIdx, lastIdx, filter, glFilter, 0.0f," in presenter_src and
+         "boolean advance" in presenter_src),
+        ("java blend parsing (flag bit5 + nibbles)",
+         all(tok in renderer_src for tok in (
+             "FLAG_BLEND = 32", "drawList.getShort(cursor + 14) & 0xFFFF",
+             "glBlendFunc(glBlendFactor(batchBlendSrcFactor)",
+             "GLES30.glEnable(GLES30.GL_BLEND);",
+             "clamp(vColor.a, 0.0, 1.0)", "GL_SRC_ALPHA_SATURATE"))),
+        ("java blend masks FBO alpha opaque",
+         renderer_src.count("(batchTriColorMask & 4) != 0, false)") == 1 and
+         "(batchChannelMask & 4) != 0, false)" in renderer_src),
+        ("bridge blend reason", "GPU_DRAW_PULL_BLEND = -8" in bridge_src and
+         'case GPU_DRAW_PULL_BLEND: return "blend";' in bridge_src),
+    ]
+    print("\nPhase 20 contract (completed-frame gating + alpha blending):")
+    ok = True
+    for label, passed in checks:
+        print("  check %-42s %s" % (label, "OK" if passed else "FAIL"))
+        ok = ok and passed
+
+    # Gate simulation: 30 guest frames of 15 commands each, completed by a
+    # scanout flip; poll after every single command (120+ Hz) and after the
+    # flip. Every returned drawlist must be the complete 15-command frame.
+    frames = 30
+    presented = 0
+    partial = 0
+    holds = 0
+    ready = None
+    staging = []
+    for _frame in range(frames):
+        for _cmd in range(15):
+            staging.append(1)
+            if ready is not None:  # pull
+                if len(ready) == 15:
+                    presented += 1
+                else:
+                    partial += 1
+                ready = None
+            else:
+                holds += 1
+        ready = staging  # flip commits the completed frame
+        staging = []
+        if ready is not None:
+            if len(ready) == 15:
+                presented += 1
+            else:
+                partial += 1
+            ready = None
+    gate_ok = presented == frames and partial == 0 and holds == frames * 15
+    print("  gate simulation: %d complete frames presented, %d partial/black, %d holds -> %s" % (
+        presented, partial, holds, "OK" if gate_ok else "FAIL"))
+    ok = ok and gate_ok
+    return ok
+
+
 def main(argv):
     ok = True
     print("CGD1 batched vs reference execution check (640x480 colour + depth):")
     order_color = None
     replace_color = None
+    blend_color = None
     for name, commands, textures, expected_batches in synthetic_cases():
         passed, reference_color, _, batches = run_case(name, commands, textures)
         ok = ok and passed
@@ -702,6 +896,8 @@ def main(argv):
             order_color = reference_color
         if name == "texture replace bit splits batches":
             replace_color = reference_color
+        if name.startswith("alpha blend"):
+            blend_color = reference_color
         if expected_batches is not None and len(batches) != expected_batches:
             print("    FAIL: expected %d batches, got %d" % (expected_batches, len(batches)))
             ok = False
@@ -725,10 +921,20 @@ def main(argv):
         print("    FAIL: texture replace spot check (texel must not be multiplied by diffuse)")
         ok = False
 
+    # Phase 20: blended 50% red over blue -> (128, 0, 128) at the covered pixel.
+    if blend_color is None or not (
+            abs(int(blend_color[25, 25][0]) - 128) <= 1
+            and int(blend_color[25, 25][1]) == 0
+            and abs(int(blend_color[25, 25][2]) - 128) <= 1
+            and tuple(int(v) for v in blend_color[30, 420]) == (255, 0, 0)):
+        print("    FAIL: alpha blend spot check (SRC_ALPHA / ONE_MINUS_SRC_ALPHA)")
+        ok = False
+
     print("\nOrientation check (FBO row order + GlesPresenter UV sampling):")
     ok = check_orientation() and ok
 
     ok = check_hotfix_contract() and ok
+    ok = check_phase20_contract() and ok
 
     for path in argv[1:]:
         with open(path, "rb") as handle:

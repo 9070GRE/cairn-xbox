@@ -13183,7 +13183,10 @@ void testPhase19HotfixGpuDrawlistRecovery() {
         session.pgraph().processMethod(kNv097SetColorClearValue, 0x00123456U, session.memory());
         std::vector<std::byte> small(256U * 1024U);
 
-        // (a) Overflow -> -2, offload stays armed, list reset, next pull works.
+        // (a) Overflow -> -2, offload stays armed, staging dropped. Phase 20:
+        // the staging tail of the dropped frame is discarded at the next
+        // frame boundary (never presented), and the next completed frame is
+        // presented normally.
         for (std::uint32_t i = 0U; i < kNv2aGpuDrawMaxCommands; ++i) {
             session.pgraph().processMethod(kNv097SetClearRectHorizontal, 0U | (7U << 16),
                                            session.memory());
@@ -13204,11 +13207,25 @@ void testPhase19HotfixGpuDrawlistRecovery() {
         CHECK(!session.pgraph().gpuDrawListFailed());
         CHECK(session.pgraph().gpuDrawList().empty());
         CHECK(session.pgraph().gpuDrawFailReason() == GpuDrawFailReason::None);
+        // Tail of the dropped frame: nothing is presented (0 = hold).
         session.pgraph().clear(0x000000F0U);
+        CHECK(session.renderGpuDrawList(small.data(), small.size()) == 0);
+        // The next flip discards the dropped tail and switches to flip gating.
+        session.pgraph().notifyFrameBoundary();
+        CHECK(session.pgraph().gpuDroppedPartialFrames() == 1U);
+        CHECK(session.pgraph().gpuFlipGatingActive());
+        CHECK(session.pgraph().gpuDrawList().empty());
+        CHECK(!session.pgraph().gpuReadyFramePending());
+        CHECK(session.renderGpuDrawList(small.data(), small.size()) == 0);
+        // A flip-completed frame is pulled once, then the pull is empty again.
+        session.pgraph().clear(0x000000F0U);
+        CHECK(session.renderGpuDrawList(small.data(), small.size()) == 0);  // staging only
+        session.pgraph().notifyFrameBoundary();
         CHECK(session.renderGpuDrawList(small.data(), small.size()) == 40);  // header + clear
+        CHECK(session.renderGpuDrawList(small.data(), small.size()) == 0);
         CHECK(session.gpuDrawOffloadEnabled());
 
-        // (b) bufsize -> -3 keeps the frame list; a grown buffer retries it.
+        // (b) bufsize -> -3 keeps the completed frame; a grown buffer retries it.
         session.setGpuDrawOffload(true);
         PgraphVertex a;
         PgraphVertex b;
@@ -13220,17 +13237,22 @@ void testPhase19HotfixGpuDrawlistRecovery() {
             session.pgraph().drawTriangle(a, b, c);
         }
         CHECK(session.pgraph().gpuDrawList().size() == kNv2aGpuDrawMaxCommands);
+        CHECK(session.renderGpuDrawList(small.data(), small.size()) == 0);  // mid-frame: held
+        session.pgraph().notifyFrameBoundary();  // flip commits the completed frame
+        CHECK(session.pgraph().gpuReadyFramePending());
+        CHECK(session.pgraph().gpuDrawList().empty());
         CHECK(session.renderGpuDrawList(small.data(), small.size()) == -3);
         CHECK(std::string(nv2aGpuDrawPullReason(-3)) == "bufsize");
         CHECK(nv2aGpuDrawPullTransient(-3));
         CHECK(session.gpuDrawOffloadEnabled());
-        CHECK(session.pgraph().gpuDrawList().size() == kNv2aGpuDrawMaxCommands);
+        CHECK(session.pgraph().gpuReadyFramePending());  // ready frame kept for retry
         std::vector<std::byte> big(nv2aGpuDrawWorstCaseSerializedBytes());
         CHECK(big.size() < 3U * 1024U * 1024U);  // fits the Java max buffer
         const int written = session.renderGpuDrawList(big.data(), big.size());
         CHECK(written == static_cast<int>(20U + kNv2aGpuDrawMaxCommands * 124U));
         CHECK(session.gpuDrawOffloadEnabled());
         CHECK(session.pgraph().gpuDrawList().empty());
+        CHECK(!session.pgraph().gpuReadyFramePending());
         CHECK(session.renderGpuDrawList(big.data(), big.size()) == 0);
 
         // (c) Fatal combiner -> -5, distinct reason code, offload switched off.
@@ -13248,6 +13270,553 @@ void testPhase19HotfixGpuDrawlistRecovery() {
         // Pulling again after a fatal failure reports "off" (-1) without touching state.
         CHECK(session.renderGpuDrawList(big.data(), big.size()) == -1);
         CHECK(std::string(nv2aGpuDrawPullReason(-1)) == "off");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 20: completed-frame gating (double-buffered staging -> ready frame) and
+// alpha blending (SET_BLEND_ENABLE / FUNC_SFACTOR / FUNC_DFACTOR).
+// ---------------------------------------------------------------------------
+
+void testPhase20CompletedFrameGating() {
+    auto readU32At = [](const std::byte* p, int offset) {
+        return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[offset])) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[offset + 1])) << 8) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[offset + 2])) << 16) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[offset + 3])) << 24);
+    };
+    auto makeTriangle = [](PgraphVertex& a, PgraphVertex& b, PgraphVertex& c) {
+        a.x = 20.0F; a.y = 20.0F; a.z = 0.5F; a.r = 1.0F; a.a = 1.0F;
+        b.x = 120.0F; b.y = 20.0F; b.z = 0.5F; b.g = 1.0F; b.a = 1.0F;
+        c.x = 20.0F; c.y = 120.0F; c.z = 0.5F; c.b = 1.0F; c.a = 1.0F;
+    };
+
+    // --- 1) Staging is invisible until a frame boundary commits it -----------
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        CHECK(pg.gpuDrawOffload());
+        CHECK(!pg.gpuReadyFramePending());
+        CHECK(pg.gpuReadyFrameSerializedSize() == 0U);
+        std::byte out[256] = {};
+        CHECK(pg.serializeGpuReadyFrame(out, sizeof(out)) == 0U);
+        pg.processMethod(kNv097SetColorClearValue, 0x00112233U, memory);
+        pg.clear(0x000000F0U);  // one full-surface clear, staged only
+        CHECK(pg.gpuFrameCaptured());
+        CHECK(pg.gpuDrawList().size() == 1U);
+        CHECK(!pg.gpuReadyFramePending());
+        CHECK(pg.gpuReadyFrameSerializedSize() == 0U);
+        CHECK(pg.gpuCompletedFrames() == 0U);
+        // Scanout flip / PGRAPH flip: the staged frame becomes the ready frame.
+        pg.notifyFrameBoundary();
+        CHECK(pg.gpuFrameBoundaries() == 1U);
+        CHECK(pg.gpuFlipGatingActive());
+        CHECK(pg.gpuReadyFramePending());
+        CHECK(pg.gpuCompletedFrames() == 1U);
+        CHECK(pg.gpuDrawList().empty());
+        CHECK(!pg.gpuFrameCaptured());
+        CHECK(pg.gpuReadyFrameSerializedSize() == 40U);  // header 20 + clear 20
+        CHECK(pg.serializeGpuReadyFrame(out, sizeof(out)) == 40U);
+        CHECK(pg.serializeGpuReadyFrame(out, 8) == 0U);  // capacity too small
+        CHECK(readU32At(out, 0) == static_cast<std::uint32_t>(kNv2aGpuDrawMagic));
+        CHECK(readU32At(out, 4) == kNv2aGpuDrawVersion);
+        CHECK(readU32At(out, 8) == 1U);  // commandCount
+        CHECK(readU32At(out, 12) == 0U);  // textureCount
+        pg.clearGpuReadyFrame();
+        CHECK(!pg.gpuReadyFramePending());
+        CHECK(pg.serializeGpuReadyFrame(out, sizeof(out)) == 0U);
+        // Idle flip (nothing staged): no new completed frame, counts boundaries.
+        pg.notifyFrameBoundary();
+        CHECK(!pg.gpuReadyFramePending());
+        CHECK(pg.gpuCompletedFrames() == 1U);
+        CHECK(pg.gpuFrameBoundaries() == 2U);
+    }
+
+    // --- 2) The newest completed frame replaces an un-pulled older one -------
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        pg.processMethod(kNv097SetClearRectHorizontal, 0U | (7U << 16), memory);
+        pg.processMethod(kNv097SetClearRectVertical, 0U | (7U << 16), memory);
+        pg.clear(0x000000F0U);
+        pg.clear(0x000000F0U);
+        pg.notifyFrameBoundary();
+        CHECK(pg.gpuReadyFramePending());
+        CHECK(pg.gpuCompletedFrames() == 1U);
+        CHECK(pg.gpuReadyFrameSerializedSize() == 20U + 2U * 20U);
+        // Frame 2 (3 commands) commits over the un-pulled frame 1.
+        pg.clear(0x000000F0U);
+        pg.clear(0x000000F0U);
+        pg.clear(0x000000F0U);
+        pg.notifyFrameBoundary();
+        CHECK(pg.gpuCompletedFrames() == 2U);
+        CHECK(pg.gpuOverwrittenReadyFrames() == 1U);
+        CHECK(pg.gpuReadyFramePending());
+        CHECK(pg.gpuReadyFrameSerializedSize() == 20U + 3U * 20U);
+        pg.clearGpuReadyFrame();
+        CHECK(!pg.gpuReadyFramePending());
+    }
+
+    // --- 3) PGRAPH flip methods are frame boundaries -------------------------
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        pg.clear(0x000000F0U);
+        pg.processMethod(kNv097FlipIncrementWrite, 0U, memory);
+        CHECK(pg.gpuReadyFramePending());
+        CHECK(pg.gpuCompletedFrames() == 1U);
+        pg.clearGpuReadyFrame();
+        pg.clear(0x000000F0U);
+        pg.processMethod(kNv097FlipStall, 0U, memory);
+        CHECK(pg.gpuReadyFramePending());
+        CHECK(pg.gpuCompletedFrames() == 2U);
+        pg.clearGpuReadyFrame();
+        // SET_FLIP_READ/WRITE/MODULO only configure the flip: not boundaries.
+        pg.clear(0x000000F0U);
+        pg.processMethod(kNv097SetFlipWrite, 0x00800000U, memory);
+        pg.processMethod(kNv097SetFlipModulo, 0U, memory);
+        CHECK(!pg.gpuReadyFramePending());
+        CHECK(pg.gpuDrawList().size() == 1U);
+    }
+
+    // --- 4) WAIT_FOR_IDLE commits only for non-flipping guests ---------------
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        pg.clear(0x000000F0U);
+        pg.processMethod(kNv097WaitForIdle, 0U, memory);
+        CHECK(pg.stats().waitForIdleCalls == 1U);
+        CHECK(pg.gpuReadyFramePending());  // single-buffer demo frame end
+        CHECK(pg.gpuCompletedFrames() == 1U);
+        CHECK(!pg.gpuFlipGatingActive());
+        // Once flip gating is active, a mid-frame pb_wait must not commit.
+        pg.clearGpuReadyFrame();
+        pg.clear(0x000000F0U);
+        pg.processMethod(kNv097FlipIncrementWrite, 0U, memory);
+        CHECK(pg.gpuFlipGatingActive());
+        CHECK(pg.gpuReadyFramePending());
+        pg.clearGpuReadyFrame();
+        pg.clear(0x000000F0U);
+        pg.processMethod(kNv097WaitForIdle, 0U, memory);
+        CHECK(pg.stats().waitForIdleCalls == 2U);
+        CHECK(!pg.gpuReadyFramePending());  // staging only
+        CHECK(pg.gpuDrawList().size() == 1U);
+    }
+
+    // --- 5) Capture-only reference recording is not gated --------------------
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph cap(static_cast<std::size_t>(kGuestRamSize));
+        cap.setGpuDrawCapture(true);
+        cap.clear(0x000000F0U);
+        cap.clear(0x000000F0U);
+        CHECK(cap.gpuDrawList().size() == 2U);
+        cap.notifyFrameBoundary();
+        CHECK(!cap.gpuReadyFramePending());
+        CHECK(cap.gpuDrawList().size() == 2U);  // capture-only keeps staging
+        CHECK(cap.gpuCompletedFrames() == 0U);
+    }
+
+    // --- 6) A PCRTC_START write on the guest MMIO bus is a flip ----------------
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2a2D device(static_cast<std::size_t>(kGuestRamSize));
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        memory.attachNv2a(&device);
+        device.attachPgraph(&pg);
+        device.reset();
+        pg.reset();
+        pg.setGpuDrawOffload(true);
+        pg.clear(0x000000F0U);  // staged
+        CHECK(!pg.gpuReadyFramePending());
+        CHECK(putGuest32(memory, kNv2aRegPcrtcStart, 0x00800000U));
+        CHECK(device.pcrtcStart() == 0x00800000U);
+        CHECK(pg.gpuReadyFramePending());
+        CHECK(pg.gpuCompletedFrames() == 1U);
+        CHECK(pg.gpuFlipGatingActive());
+        // An out-of-range PCRTC_START write is rejected: not a boundary.
+        pg.clearGpuReadyFrame();
+        pg.clear(0x000000F0U);
+        const std::uint64_t boundaries = pg.gpuFrameBoundaries();
+        CHECK(putGuest32(memory, kNv2aRegPcrtcStart, 0x0FFFFFF0U));
+        CHECK(pg.gpuFrameBoundaries() == boundaries);
+        CHECK(!pg.gpuReadyFramePending());
+        CHECK(pg.gpuDrawList().size() == 1U);
+    }
+
+    // --- 7) Overflow recovery discards the dropped frame's tail ---------------
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        pg.processMethod(kNv097SetClearRectHorizontal, 0U | (7U << 16), memory);
+        pg.processMethod(kNv097SetClearRectVertical, 0U | (7U << 16), memory);
+        for (std::uint32_t i = 0U; i < kNv2aGpuDrawMaxCommands; ++i) {
+            pg.clear(0x000000F0U);
+        }
+        pg.clear(0x000000F0U);  // command 4097 -> overflow
+        CHECK(pg.gpuDrawListFailed());
+        CHECK(pg.gpuDrawFailReason() == GpuDrawFailReason::Overflow);
+        pg.rearmGpuDrawOffloadAfterOverflow();
+        CHECK(pg.gpuDrawOffload());
+        CHECK(!pg.gpuDrawListFailed());
+        CHECK(pg.gpuDrawList().empty());
+        pg.clear(0x000000F0U);  // tail of the dropped frame
+        pg.notifyFrameBoundary();  // discards it: no partial frame presented
+        CHECK(!pg.gpuReadyFramePending());
+        CHECK(pg.gpuDroppedPartialFrames() == 1U);
+        CHECK(pg.gpuFlipGatingActive());
+        CHECK(pg.gpuDrawList().empty());
+        CHECK(pg.gpuCompletedFrames() == 0U);
+        // The next frame commits normally.
+        pg.clear(0x000000F0U);
+        pg.clear(0x000000F0U);
+        pg.notifyFrameBoundary();
+        CHECK(pg.gpuReadyFramePending());
+        CHECK(pg.gpuCompletedFrames() == 1U);
+        CHECK(pg.gpuReadyFrameSerializedSize() == 20U + 2U * 20U);
+    }
+
+    // --- 8) 60 Hz / 120 Hz extreme polling: 0 partial presentations -----------
+    // One guest frame = 2 full clears + 1 RGB triangle + 12 debug-text clears
+    // (15 commands), completed by a PCRTC_START scanout flip alternating two
+    // surfaces — the same shape as nxdk triangle.xbe. We poll after every
+    // single command ("120+ Hz") and after the flip; every presented drawlist
+    // must be the complete 15-command frame.
+    {
+        GuestMemory memory(kGuestRamSize);
+        Nv2a2D device(static_cast<std::size_t>(kGuestRamSize));
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        memory.attachNv2a(&device);
+        device.attachPgraph(&pg);
+        device.reset();
+        pg.reset();
+        pg.setGpuDrawOffload(true);
+        pg.processMethod(kNv097SetSurfaceFormat, 0x00000128U, memory);
+        pg.processMethod(kNv097SetSurfacePitch, 0x00000A00U | (0x00000A00U << 16), memory);
+        pg.setColorDmaContext(0x000110D0U, 0x00204003U);
+        pg.processMethod(kNv097SetDepthTestEnable, 0U, memory);
+        pg.processMethod(kNv097SetColorMask, 0x01010101U, memory);
+        pg.processMethod(kNv097SetColorClearValue, 0x0010203FU, memory);
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        makeTriangle(a, b, c);
+        std::vector<std::byte> out(4096);
+        int presented = 0;
+        int partialFrames = 0;
+        int holds = 0;
+        std::uint32_t scanout = 0x00800000U;
+        auto pull = [&]() -> int {
+            if (!pg.gpuReadyFramePending()) {
+                return 0;
+            }
+            if (pg.gpuReadyFrameSerializedSize() > out.size()) {
+                return -3;
+            }
+            const std::size_t written = pg.serializeGpuReadyFrame(out.data(), out.size());
+            pg.clearGpuReadyFrame();
+            return static_cast<int>(written);
+        };
+        auto classify = [&](int bytes) {
+            // Returns true when the drawlist is the complete 15-command frame:
+            // 2 full colour clears, 1 triangle, 12 partial white clears.
+            if (bytes != 20 + 2 * 20 + 124 + 12 * 20) {
+                return false;
+            }
+            const std::uint32_t commands = readU32At(out.data(), 8);
+            if (commands != 15U) {
+                return false;
+            }
+            int fullClears = 0;
+            int triangles = 0;
+            int partialClears = 0;
+            std::size_t cursor = 20;
+            for (std::uint32_t i = 0; i < commands; ++i) {
+                const unsigned type = static_cast<unsigned>(std::to_integer<std::uint8_t>(out[cursor]));
+                if (type == 1U) {
+                    const unsigned x0 = static_cast<unsigned>(std::to_integer<std::uint8_t>(out[cursor + 4])) |
+                                        (static_cast<unsigned>(std::to_integer<std::uint8_t>(out[cursor + 5])) << 8);
+                    const unsigned y0 = static_cast<unsigned>(std::to_integer<std::uint8_t>(out[cursor + 6])) |
+                                        (static_cast<unsigned>(std::to_integer<std::uint8_t>(out[cursor + 7])) << 8);
+                    const unsigned x1 = static_cast<unsigned>(std::to_integer<std::uint8_t>(out[cursor + 8])) |
+                                        (static_cast<unsigned>(std::to_integer<std::uint8_t>(out[cursor + 9])) << 8);
+                    const unsigned y1 = static_cast<unsigned>(std::to_integer<std::uint8_t>(out[cursor + 10])) |
+                                        (static_cast<unsigned>(std::to_integer<std::uint8_t>(out[cursor + 11])) << 8);
+                    if (x0 == 0U && y0 == 0U && x1 >= 639U && y1 >= 479U) {
+                        ++fullClears;
+                    } else {
+                        ++partialClears;
+                    }
+                    cursor += 20;
+                } else if (type == 2U) {
+                    ++triangles;
+                    cursor += 124;
+                } else {
+                    return false;
+                }
+            }
+            return fullClears == 2 && triangles == 1 && partialClears == 12;
+        };
+        for (int frame = 0; frame < 30; ++frame) {
+            // 120+ Hz polling: pull after every single recorded command.
+            auto pollMidFrame = [&]() {
+                const int r = pull();
+                if (r > 0) {
+                    ++presented;
+                    if (!classify(r)) {
+                        ++partialFrames;
+                    }
+                } else if (r == 0) {
+                    ++holds;
+                }
+            };
+            pg.processMethod(kNv097SetClearRectHorizontal, 0U | (639U << 16), memory);
+            pg.processMethod(kNv097SetClearRectVertical, 0U | (479U << 16), memory);
+            pg.clear(0x000000F0U);
+            pollMidFrame();
+            pg.clear(0x000000F0U);
+            pollMidFrame();
+            pg.drawTriangle(a, b, c);
+            pollMidFrame();
+            pg.processMethod(kNv097SetClearRectHorizontal, 0U | (7U << 16), memory);
+            pg.processMethod(kNv097SetClearRectVertical, 0U | (7U << 16), memory);
+            for (int glyph = 0; glyph < 12; ++glyph) {
+                pg.clear(0x000000F0U);
+                pollMidFrame();
+            }
+            // Scanout flip completes the frame; the very next pull gets it.
+            CHECK(putGuest32(memory, kNv2aRegPcrtcStart, scanout));
+            scanout = (scanout == 0x00800000U) ? 0x00900000U : 0x00800000U;
+            const int r = pull();
+            if (r > 0) {
+                ++presented;
+                if (!classify(r)) {
+                    ++partialFrames;
+                }
+            }
+            // Holding: two more pulls without a flip return 0 (keep last frame).
+            CHECK(pull() == 0);
+            CHECK(pull() == 0);
+            ++holds;
+            ++holds;
+        }
+        CHECK(presented == 30);
+        CHECK(partialFrames == 0);
+        CHECK(holds == 30 * (15 + 2));
+        CHECK(pg.gpuCompletedFrames() == 30U);
+        CHECK(pg.gpuOverwrittenReadyFrames() == 0U);
+        CHECK(pg.gpuDroppedPartialFrames() == 0U);
+        CHECK(pg.gpuFlipGatingActive());
+    }
+
+    // --- 9) RuntimeSession: CairnFramePresent is an explicit boundary ---------
+    {
+        CodeBuilder code;
+        // CairnFramePresent(0x00800000, 4, 4)  [ordinal 401, thunk slot 0]
+        code.emit8(0x6A);
+        code.emit8(4);              // push 4 (height)
+        code.emit8(0x6A);
+        code.emit8(4);              // push 4 (width)
+        code.emit8(0x68);
+        code.emit32(0x00800000U);   // push pixels
+        code.emitBytes({0xFF, 0x15});
+        code.emit32(0x12000U);      // call [thunk 0] = ordinal 401
+        code.emitBytes({0x83, 0xC4, 0x0C});  // add esp, 12
+        // HalReturnToFirmware(0)  [ordinal 49, thunk slot 1]
+        code.emit8(0x6A);
+        code.emit8(0);
+        code.emitBytes({0xFF, 0x15});
+        code.emit32(0x12004U);
+        code.emit8(0xF4);
+        const std::vector<std::byte> xbeBytes = buildRunnableXbe(code.bytes, {401, 49}, {});
+        const MemoryReader reader(spanOf(xbeBytes));
+        Framebuffer fb(640, 480);
+        RuntimeSession session;
+        session.attachFramebuffer(&fb);
+        CHECK(session.start(reader, "present-gate.xbe"));
+        session.setGpuDrawOffload(true);
+        session.pgraph().processMethod(kNv097SetColorClearValue, 0x00123456U, session.memory());
+        session.pgraph().clear(0x000000F0U);  // staged before the guest presents
+        CHECK(!session.pgraph().gpuReadyFramePending());
+        while (session.step(1000)) {
+        }
+        CHECK(session.result().halted);
+        CHECK(session.pgraph().gpuCompletedFrames() == 1U);
+        CHECK(session.pgraph().gpuFlipGatingActive());
+        std::vector<std::byte> out(4096);
+        CHECK(session.renderGpuDrawList(out.data(), out.size()) == 40);
+        CHECK(session.renderGpuDrawList(out.data(), out.size()) == 0);
+        CHECK(session.gpuDrawOffloadEnabled());
+    }
+
+    // --- 10) Alpha blending: CPU reference + drawlist recording ---------------
+    {
+        GuestMemory memory(kGuestRamSize);
+        // (a) Legacy path: 50% red over a blue clear with SRC_ALPHA / ONE_MINUS_SRC_ALPHA.
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.processMethod(kNv097SetColorMask, kNv097ColorMaskAll, memory);
+        pg.processMethod(kNv097SetColorClearValue, 0x000000FFU, memory);  // opaque blue
+        pg.clear(0x000000F0U);
+        CHECK(pg.colorPixel(10U, 10U) == 0xFF0000FFU);
+        CHECK(!pg.blendEnabled());
+        pg.processMethod(kNv097SetBlendEnable, 1U, memory);
+        pg.processMethod(kNv097SetBlendFuncSFactor, kNv097BlendSrcAlpha, memory);
+        pg.processMethod(kNv097SetBlendFuncDFactor, kNv097BlendOneMinusSrcAlpha, memory);
+        CHECK(pg.blendEnabled());
+        CHECK(pg.blendSrcFactor() == PgraphBlendFactor::SrcAlpha);
+        CHECK(pg.blendDstFactor() == PgraphBlendFactor::OneMinusSrcAlpha);
+        CHECK(pg.blendSupported());
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        a.x = 0.0F; a.y = 0.0F; a.z = 0.5F; a.r = 1.0F; a.g = 0.0F; a.b = 0.0F; a.a = 0.5F;
+        b.x = 100.0F; b.y = 0.0F; b.z = 0.5F; b.r = 1.0F; b.g = 0.0F; b.b = 0.0F; b.a = 0.5F;
+        c.x = 0.0F; c.y = 100.0F; c.z = 0.5F; c.r = 1.0F; c.g = 0.0F; c.b = 0.0F; c.a = 0.5F;
+        pg.drawTriangle(a, b, c);
+        // src = (1,0,0)*0.5 + dst (0,0,1)*0.5 = (128, 0, 128)
+        const std::uint32_t blended = pg.colorPixel(10U, 10U);
+        CHECK((blended >> 24) == 0xFFU);  // stored alpha stays opaque
+        CHECK(((blended >> 16) & 0xFFU) >= 126U && ((blended >> 16) & 0xFFU) <= 129U);
+        CHECK(((blended >> 8) & 0xFFU) == 0U);
+        CHECK((blended & 0xFFU) >= 126U && (blended & 0xFFU) <= 129U);
+        CHECK(pg.stats().blendedPixels > 0U);
+        CHECK(pg.colorPixel(300U, 300U) == 0xFF0000FFU);  // outside the triangle: unchanged
+        // Disabled blending = opaque overwrite (exact old behaviour).
+        pg.processMethod(kNv097SetBlendEnable, 0U, memory);
+        pg.drawTriangle(a, b, c);
+        CHECK(pg.colorPixel(10U, 10U) == 0xFFFF0000U);
+        // Unsupported constant-colour factor: supported() is false, CPU leaves
+        // the fragment opaque; the GPU path fails with reason "blend" (-8).
+        pg.processMethod(kNv097SetBlendEnable, 1U, memory);
+        pg.processMethod(kNv097SetBlendFuncSFactor, 0x8003U, memory);  // CONSTANT_ALPHA
+        CHECK(!pg.blendSupported());
+        CHECK(pg.blendSrcFactor() == PgraphBlendFactor::Unsupported);
+        CHECK(std::string(nv2aGpuDrawFailReasonName(GpuDrawFailReason::Blend)) == "blend");
+        CHECK(nv2aGpuDrawPullResultFor(GpuDrawFailReason::Blend) == -8);
+        CHECK(std::string(nv2aGpuDrawPullReason(-8)) == "blend");
+        CHECK(!nv2aGpuDrawPullTransient(-8));
+    }
+    {
+        // (b) GPU drawlist recording carries the blend state in the CGD1
+        // triangle command (flag bit 5 + factor nibbles in the reserved u16).
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        pg.processMethod(kNv097SetBlendEnable, 1U, memory);
+        pg.processMethod(kNv097SetBlendFuncSFactor, kNv097BlendSrcAlpha, memory);
+        pg.processMethod(kNv097SetBlendFuncDFactor, kNv097BlendOneMinusSrcAlpha, memory);
+        CHECK(pg.gpuDrawOffload());
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        makeTriangle(a, b, c);
+        pg.drawTriangle(a, b, c, &memory);
+        CHECK(!pg.gpuDrawListFailed());
+        CHECK(pg.gpuDrawList().size() == 1U);
+        const PgraphDrawCommand& cmd = pg.gpuDrawList()[0];
+        CHECK(cmd.blendEnable == 1U);
+        CHECK(cmd.blendSrcFactor == PgraphBlendFactor::SrcAlpha);
+        CHECK(cmd.blendDstFactor == PgraphBlendFactor::OneMinusSrcAlpha);
+        std::vector<std::byte> buffer(pg.gpuDrawListSerializedSize());
+        CHECK(pg.serializeGpuDrawList(buffer.data(), buffer.size()) == buffer.size());
+        // Triangle command starts at offset 20: flags at +1, blend u16 at +14.
+        CHECK((static_cast<unsigned>(std::to_integer<std::uint8_t>(buffer[21])) & 32U) == 32U);
+        const unsigned factors = static_cast<unsigned>(std::to_integer<std::uint8_t>(buffer[34])) |
+                                 (static_cast<unsigned>(std::to_integer<std::uint8_t>(buffer[35])) << 8);
+        CHECK((factors & 0x0FU) == static_cast<unsigned>(PgraphBlendFactor::SrcAlpha));
+        CHECK(((factors >> 4) & 0x0FU) == static_cast<unsigned>(PgraphBlendFactor::OneMinusSrcAlpha));
+        // Blend state is part of the batch key: blending splits batches.
+        PgraphDrawCommand plain = cmd;
+        plain.blendEnable = 0U;
+        PgraphDrawCommand blended = cmd;
+        const std::vector<PgraphGpuBatch> batches = planGpuDrawBatches({plain, blended, blended});
+        CHECK(batches.size() == 2U);
+        CHECK(batches[0].kind == PgraphGpuBatchKind::Triangles);
+        CHECK(batches[0].blendEnable == 0U);
+        CHECK(batches[1].commandCount == 2U);
+        CHECK(batches[1].blendEnable == 1U);
+        CHECK(batches[1].blendSrcFactor == static_cast<std::uint8_t>(PgraphBlendFactor::SrcAlpha));
+        CHECK(batches[1].blendDstFactor ==
+              static_cast<std::uint8_t>(PgraphBlendFactor::OneMinusSrcAlpha));
+        // The helper math used by the CPU rasteriser (mirrored by glBlendFunc).
+        CHECK(nv2aBlendFactorToGl(PgraphBlendFactor::Zero) == 0U);
+        CHECK(nv2aBlendFactorToGl(PgraphBlendFactor::One) == 1U);
+        CHECK(nv2aBlendFactorToGl(PgraphBlendFactor::SrcAlpha) == 0x0302U);
+        CHECK(nv2aBlendFactorToGl(PgraphBlendFactor::OneMinusSrcAlpha) == 0x0303U);
+        CHECK(nv2aBlendFactorToGl(PgraphBlendFactor::SrcAlphaSaturate) == 0x0308U);
+        CHECK(nv2aBlendChannel(PgraphBlendFactor::SrcAlpha,
+                               PgraphBlendFactor::OneMinusSrcAlpha, 1.0F, 0.0F, 0.5F) == 0.5F);
+    }
+    {
+        // (c) GPU path falls back with reason "blend" for an unsupported
+        // factor, and for a combiner alpha that is not the vertex alpha.
+        GuestMemory memory(kGuestRamSize);
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        pg.processMethod(kNv097SetBlendEnable, 1U, memory);
+        pg.processMethod(kNv097SetBlendFuncSFactor, 0x8001U, memory);  // CONSTANT_COLOR
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        makeTriangle(a, b, c);
+        pg.drawTriangle(a, b, c, &memory);
+        CHECK(pg.gpuDrawListFailed());
+        CHECK(pg.gpuDrawFailReason() == GpuDrawFailReason::Blend);
+        CHECK(!pg.gpuDrawOffload());
+    }
+    {
+        // Register combiner alpha output != V0.a -> GPU blend fails with
+        // reason "blend" (the CPU reference blends with the real combiner
+        // alpha, so the GPU only takes over when alpha is the vertex alpha).
+        GuestMemory memory(kGuestRamSize);
+        PgraphVertex a;
+        PgraphVertex b;
+        PgraphVertex c;
+        makeTriangle(a, b, c);
+        auto setTextureReplace = [&memory](Nv2aPgraph& pg) {
+            // Final combiner D = T0 (A=B=C=ZERO), texture stage 0 enabled.
+            pg.processMethod(kNv097SetCombinerSpecularFogCw0, 0x00000008U, memory);
+            pg.processMethod(kNv097SetShaderStageProgram, 1U, memory);
+            pg.processMethod(kNv097SetTextureOffset, 0x00020000U, memory);
+            pg.processMethod(kNv097SetTextureFormat, (0x12U << 8) | (2U << 4), memory);
+            pg.processMethod(kNv097SetTextureFilter, 0U, memory);
+            pg.processMethod(kNv097SetTextureImageRect, (2U << 16) | 2U, memory);
+            pg.processMethod(kNv097SetTextureControl0, kNv097TextureControl0Enable, memory);
+        };
+        Nv2aPgraph pg(static_cast<std::size_t>(kGuestRamSize));
+        pg.setGpuDrawOffload(true);
+        setTextureReplace(pg);
+        pg.processMethod(kNv097SetCombinerSpecularFogCw1, 0x00000000U, memory);  // G = ZERO
+        pg.processMethod(kNv097SetBlendEnable, 1U, memory);
+        pg.processMethod(kNv097SetBlendFuncSFactor, kNv097BlendSrcAlpha, memory);
+        pg.processMethod(kNv097SetBlendFuncDFactor, kNv097BlendOneMinusSrcAlpha, memory);
+        CHECK(pg.registerCombinerEnabled());
+        CHECK(pg.registerCombinerFastPath() == PgraphCombinerFastPath::TextureReplace);
+        CHECK(!pg.registerCombinerAlphaIsVertexAlpha());
+        pg.drawTriangle(a, b, c, &memory);
+        CHECK(pg.gpuDrawListFailed());
+        CHECK(pg.gpuDrawFailReason() == GpuDrawFailReason::Blend);
+        CHECK(!pg.gpuDrawOffload());
+        // G = V0.a (0x14: register 4 = V0, alpha channel): GPU fast path ok.
+        Nv2aPgraph ok(static_cast<std::size_t>(kGuestRamSize));
+        ok.setGpuDrawOffload(true);
+        setTextureReplace(ok);
+        ok.processMethod(kNv097SetCombinerSpecularFogCw1, 0x00001400U, memory);
+        ok.processMethod(kNv097SetBlendEnable, 1U, memory);
+        ok.processMethod(kNv097SetBlendFuncSFactor, kNv097BlendSrcAlpha, memory);
+        ok.processMethod(kNv097SetBlendFuncDFactor, kNv097BlendOneMinusSrcAlpha, memory);
+        CHECK(ok.registerCombinerFastPath() == PgraphCombinerFastPath::TextureReplace);
+        CHECK(ok.registerCombinerAlphaIsVertexAlpha());
+        ok.drawTriangle(a, b, c, &memory);
+        CHECK(!ok.gpuDrawListFailed());
+        CHECK(ok.gpuDrawList().size() == 1U);
+        CHECK(ok.gpuDrawList()[0].blendEnable == 1U);
+        CHECK(ok.gpuDrawList()[0].textureReplace == 1U);
     }
 }
 
@@ -13326,6 +13895,7 @@ int main() {
     testPhase18GpuBatchPlan();
     testPhase19GpuCombinerOffloadAndOrientation();
     testPhase19HotfixGpuDrawlistRecovery();
+    testPhase20CompletedFrameGating();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

@@ -79,6 +79,22 @@ inline constexpr std::uint32_t kNv097SetFlipModulo = 0x0128U;
 inline constexpr std::uint32_t kNv097FlipIncrementWrite = 0x012CU;
 inline constexpr std::uint32_t kNv097FlipStall = 0x0130U;
 inline constexpr std::uint32_t kNv097SetCullFaceEnable = 0x0308U;
+// Phase 20: alpha blending (public NV2A NV097 method numbers and GL-style
+// factor values, cross-checked against xemu hw/xbox/nv2a/nv2a_regs.h).
+inline constexpr std::uint32_t kNv097SetBlendEnable = 0x0304U;
+inline constexpr std::uint32_t kNv097SetBlendFuncSFactor = 0x0344U;
+inline constexpr std::uint32_t kNv097SetBlendFuncDFactor = 0x0348U;
+inline constexpr std::uint32_t kNv097BlendZero = 0x0000U;              // GL_ZERO
+inline constexpr std::uint32_t kNv097BlendOne = 0x0001U;               // GL_ONE
+inline constexpr std::uint32_t kNv097BlendSrcColor = 0x0300U;          // GL_SRC_COLOR
+inline constexpr std::uint32_t kNv097BlendOneMinusSrcColor = 0x0301U;  // GL_ONE_MINUS_SRC_COLOR
+inline constexpr std::uint32_t kNv097BlendSrcAlpha = 0x0302U;          // GL_SRC_ALPHA
+inline constexpr std::uint32_t kNv097BlendOneMinusSrcAlpha = 0x0303U;  // GL_ONE_MINUS_SRC_ALPHA
+inline constexpr std::uint32_t kNv097BlendDstAlpha = 0x0304U;          // GL_DST_ALPHA (factor value)
+inline constexpr std::uint32_t kNv097BlendOneMinusDstAlpha = 0x0305U;  // GL_ONE_MINUS_DST_ALPHA
+inline constexpr std::uint32_t kNv097BlendDstColor = 0x0306U;          // GL_DST_COLOR
+inline constexpr std::uint32_t kNv097BlendOneMinusDstColor = 0x0307U;  // GL_ONE_MINUS_DST_COLOR
+inline constexpr std::uint32_t kNv097BlendSrcAlphaSaturate = 0x0308U;  // GL_SRC_ALPHA_SATURATE
 inline constexpr std::uint32_t kNv097SetStencilEnable = 0x032CU;
 inline constexpr std::uint32_t kNv097SetDepthRangeNear = 0x0394U;
 inline constexpr std::uint32_t kNv097SetDepthRangeFar = 0x0398U;
@@ -271,8 +287,8 @@ inline constexpr std::uint32_t kNv2aGpuDrawVersion = 1U;
 
 // Phase 19 hotfix — why a GPU drawlist frame failed. The single [GPU3D]
 // fallback log line prints the matching name (overflow / readback / combiner /
-// texture / prim). Overflow is transient (the offload stays armed); every other
-// reason is fatal for the session's GPU 3D path.
+// texture / prim / blend). Overflow is transient (the offload stays armed);
+// every other reason is fatal for the session's GPU 3D path.
 enum class GpuDrawFailReason : std::uint8_t {
     None = 0,
     Overflow = 1,   // > kNv2aGpuDrawMaxCommands recorded in one render pull
@@ -280,6 +296,7 @@ enum class GpuDrawFailReason : std::uint8_t {
     Combiner = 3,   // register-combiner program outside the GPU fast paths
     Texture = 4,    // texture stage / bind / snapshot not executable on the GPU
     Primitive = 5,  // line / point draw (only clears + triangles are offloaded)
+    Blend = 6,      // Phase 20: blend factor / combiner alpha not executable on the GPU
 };
 
 [[nodiscard]] constexpr const char* nv2aGpuDrawFailReasonName(GpuDrawFailReason reason) noexcept {
@@ -289,6 +306,7 @@ enum class GpuDrawFailReason : std::uint8_t {
         case GpuDrawFailReason::Combiner: return "combiner";
         case GpuDrawFailReason::Texture: return "texture";
         case GpuDrawFailReason::Primitive: return "prim";
+        case GpuDrawFailReason::Blend: return "blend";
         case GpuDrawFailReason::None: break;
     }
     return "none";
@@ -296,8 +314,11 @@ enum class GpuDrawFailReason : std::uint8_t {
 
 // Phase 19 hotfix — negative return codes of RuntimeSession::renderGpuDrawList()
 // and NativeBridge.nativeRenderGpuDrawList() (PlayerActivity mirrors them):
-//   > 0  serialised CGD1 bytes written, frame ready for the GPU renderer
-//   0    no PGRAPH command captured in this pull
+//   > 0  serialised CGD1 bytes written, a completed frame ready for the GPU
+//        renderer (Phase 20: only flip/present-complete frames are ever
+//        returned — never a mid-frame partial list)
+//   0    no new completed frame in this pull (Phase 20: keep presenting the
+//        last completed frame; before the first completed frame: CPU path)
 //   -2   overflow   (transient) list exceeded the command cap; the partial list
 //                   is dropped and the offload stays armed for the next pull
 //   -3   bufsize    (transient) caller buffer too small; the frame list is kept
@@ -306,6 +327,7 @@ enum class GpuDrawFailReason : std::uint8_t {
 //   -5   combiner   (fatal) unsupported register-combiner program
 //   -6   texture    (fatal) unsupported texture stage / snapshot
 //   -7   prim       (fatal) line / point primitive
+//   -8   blend      (fatal) unsupported blend factor / combiner alpha
 //   -1   off        (fatal) offload not armed / invalid arguments
 enum class GpuDrawPullResult : int {
     Unavailable = -1,
@@ -315,6 +337,7 @@ enum class GpuDrawPullResult : int {
     Combiner = -5,
     Texture = -6,
     Primitive = -7,
+    Blend = -8,
 };
 
 [[nodiscard]] constexpr const char* nv2aGpuDrawPullReason(int result) noexcept {
@@ -325,6 +348,7 @@ enum class GpuDrawPullResult : int {
         case static_cast<int>(GpuDrawPullResult::Combiner): return "combiner";
         case static_cast<int>(GpuDrawPullResult::Texture): return "texture";
         case static_cast<int>(GpuDrawPullResult::Primitive): return "prim";
+        case static_cast<int>(GpuDrawPullResult::Blend): return "blend";
         default: break;
     }
     return "off";
@@ -342,11 +366,99 @@ enum class GpuDrawPullResult : int {
         case GpuDrawFailReason::Combiner: return static_cast<int>(GpuDrawPullResult::Combiner);
         case GpuDrawFailReason::Texture: return static_cast<int>(GpuDrawPullResult::Texture);
         case GpuDrawFailReason::Primitive: return static_cast<int>(GpuDrawPullResult::Primitive);
+        case GpuDrawFailReason::Blend: return static_cast<int>(GpuDrawPullResult::Blend);
         case GpuDrawFailReason::None: break;
     }
     return static_cast<int>(GpuDrawPullResult::Unavailable);
 }
 
+// Phase 20 — blend factor codes carried in the CGD1 triangle command. The
+// four-bit code lives in the low nibble of the previously reserved u16 field
+// at triangle offset +14 (source factor) and the high nibble (destination
+// factor); triangle flag bit 5 marks a blended triangle. Code values 0..10
+// map 1:1 to the GL / GLES blend-factor enum values the NV2A copied:
+//   0 = ZERO (0x0000), 1 = ONE (0x0001), 2..10 = 0x0300..0x0308
+// (SRC_COLOR ... SRC_ALPHA_SATURATE). 15 = unsupported (constant-colour
+// factors are not modelled; the GPU path fails with "blend" and the CPU
+// rasteriser ignores blending for them).
+enum class PgraphBlendFactor : std::uint8_t {
+    Zero = 0,
+    One = 1,
+    SrcColor = 2,
+    OneMinusSrcColor = 3,
+    SrcAlpha = 4,
+    OneMinusSrcAlpha = 5,
+    DstAlpha = 6,
+    OneMinusDstAlpha = 7,
+    DstColor = 8,
+    OneMinusDstColor = 9,
+    SrcAlphaSaturate = 10,
+    Unsupported = 15,
+};
+
+[[nodiscard]] constexpr PgraphBlendFactor nv2aBlendFactorFromNv097(std::uint32_t value) noexcept {
+    switch (value) {
+        case kNv097BlendZero: return PgraphBlendFactor::Zero;
+        case kNv097BlendOne: return PgraphBlendFactor::One;
+        case kNv097BlendSrcColor: return PgraphBlendFactor::SrcColor;
+        case kNv097BlendOneMinusSrcColor: return PgraphBlendFactor::OneMinusSrcColor;
+        case kNv097BlendSrcAlpha: return PgraphBlendFactor::SrcAlpha;
+        case kNv097BlendOneMinusSrcAlpha: return PgraphBlendFactor::OneMinusSrcAlpha;
+        case kNv097BlendDstAlpha: return PgraphBlendFactor::DstAlpha;
+        case kNv097BlendOneMinusDstAlpha: return PgraphBlendFactor::OneMinusDstAlpha;
+        case kNv097BlendDstColor: return PgraphBlendFactor::DstColor;
+        case kNv097BlendOneMinusDstColor: return PgraphBlendFactor::OneMinusDstColor;
+        case kNv097BlendSrcAlphaSaturate: return PgraphBlendFactor::SrcAlphaSaturate;
+        default: break;
+    }
+    return PgraphBlendFactor::Unsupported;
+}
+
+// The GL / GLES enum value matching a factor code (codes 0..10).
+[[nodiscard]] constexpr std::uint32_t nv2aBlendFactorToGl(PgraphBlendFactor factor) noexcept {
+    const std::uint32_t code = static_cast<std::uint32_t>(factor);
+    if (code > static_cast<std::uint32_t>(PgraphBlendFactor::SrcAlphaSaturate)) {
+        return 0U;
+    }
+    return code <= 1U ? code : (0x0300U + (code - 2U));
+}
+
+// Phase 20 — evaluates one blend channel for a fragment. `src`, `dst` and
+// `out` are 0..1 floats (callers clamp the result to 0..1 and quantise to
+// 8 bits at the framebuffer write), `srcAlpha` is the fragment alpha (0..1);
+// the destination surface is always opaque (dstAlpha = 1). Shared by the CPU
+// rasteriser paths and mirrored by the GLES 3.0 renderer (glBlendFunc).
+[[nodiscard]] inline float nv2aBlendFactorValue(PgraphBlendFactor factor, float src, float dst,
+                                                float srcAlpha, float dstAlpha) noexcept {
+    switch (factor) {
+        case PgraphBlendFactor::Zero: return 0.0F;
+        case PgraphBlendFactor::One: return 1.0F;
+        case PgraphBlendFactor::SrcColor: return src;
+        case PgraphBlendFactor::OneMinusSrcColor: return 1.0F - src;
+        case PgraphBlendFactor::SrcAlpha: return srcAlpha;
+        case PgraphBlendFactor::OneMinusSrcAlpha: return 1.0F - srcAlpha;
+        case PgraphBlendFactor::DstAlpha: return dstAlpha;
+        case PgraphBlendFactor::OneMinusDstAlpha: return 1.0F - dstAlpha;
+        case PgraphBlendFactor::DstColor: return dst;
+        case PgraphBlendFactor::OneMinusDstColor: return 1.0F - dst;
+        case PgraphBlendFactor::SrcAlphaSaturate:
+            return srcAlpha < dstAlpha ? srcAlpha : dstAlpha;
+        case PgraphBlendFactor::Unsupported:
+        default: return 1.0F;
+    }
+}
+
+[[nodiscard]] inline float nv2aBlendChannel(PgraphBlendFactor srcFactor, PgraphBlendFactor dstFactor,
+                                            float src, float dst, float srcAlpha) noexcept {
+    const float result = src * nv2aBlendFactorValue(srcFactor, src, dst, srcAlpha, 1.0F) +
+                         dst * nv2aBlendFactorValue(dstFactor, src, dst, srcAlpha, 1.0F);
+    return result < 0.0F ? 0.0F : (result > 1.0F ? 1.0F : result);
+}
+
+[[nodiscard]] constexpr bool nv2aBlendFactorSupported(PgraphBlendFactor factor) noexcept {
+    return static_cast<std::uint8_t>(factor) <=
+           static_cast<std::uint8_t>(PgraphBlendFactor::SrcAlphaSaturate);
+}
 // Phase 19 — GPU 3D orientation contract. Guest (Xbox) pixels and texels are
 // top-left origin, y down, and the GPU renderer keeps that layout end to end:
 //   * vertex position: guest pixel y -> NDC y = y / height * 2 - 1, so guest
@@ -428,6 +540,14 @@ struct PgraphDrawCommand {
     // vertex colour (register-combiner texture replace). Only meaningful when
     // textureIndex != 0xFFFF.
     std::uint8_t textureReplace = 0;
+    // Phase 20: alpha blending (SET_BLEND_ENABLE / FUNC_SFACTOR / FUNC_DFACTOR).
+    // When blendEnable is true the fragment colour = clamp(src*srcFactor +
+    // dst*dstFactor) per channel (ADD), with the fragment alpha as the blend
+    // alpha and an opaque destination (dst alpha = 1). The destination is the
+    // pixel already in the target (the FBO / guest surface).
+    std::uint8_t blendEnable = 0;
+    PgraphBlendFactor blendSrcFactor = PgraphBlendFactor::One;
+    PgraphBlendFactor blendDstFactor = PgraphBlendFactor::Zero;
 };
 
 // Snapshot of texture slot 0 decoded to RGBA8888 bytes (R, G, B, A per texel)
@@ -495,6 +615,10 @@ struct PgraphGpuBatch {
     std::uint8_t colorMask = 7;
     std::uint8_t textureBilinear = 0;
     std::uint8_t textureReplace = 0;
+    // Phase 20: alpha blending state (part of the triangle batch key).
+    std::uint8_t blendEnable = 0;
+    std::uint8_t blendSrcFactor = 1;  // PgraphBlendFactor::One
+    std::uint8_t blendDstFactor = 0;  // PgraphBlendFactor::Zero
     std::uint16_t textureIndex = 0xFFFFU;
     std::uint16_t clipX0 = 0;
     std::uint16_t clipY0 = 0;
@@ -635,6 +759,9 @@ struct PgraphStats {
     std::uint64_t fireInterrupts = 0;
     std::uint64_t guestPixelsWritten = 0;
     std::uint64_t guestClears = 0;
+    // Phase 20: WAIT_FOR_IDLE method count and alpha-blended pixel count.
+    std::uint64_t waitForIdleCalls = 0;
+    std::uint64_t blendedPixels = 0;
 };
 
 // Phase-7 NV2A PGRAPH device. It accepts guest-RAM pushbuffer submissions
@@ -691,6 +818,23 @@ public:
     [[nodiscard]] bool depthTestEnabled() const noexcept { return depthTestEnable_; }
     [[nodiscard]] PgraphDepthFunc depthFunc() const noexcept { return depthFunc_; }
     [[nodiscard]] bool depthMask() const noexcept { return depthMask_; }
+    // Phase 20: alpha blending state (SET_BLEND_ENABLE / FUNC_SFACTOR / FUNC_DFACTOR).
+    [[nodiscard]] bool blendEnabled() const noexcept { return blendEnable_; }
+    [[nodiscard]] std::uint32_t blendSrcFactorNv097() const noexcept { return blendSrcFactor_; }
+    [[nodiscard]] std::uint32_t blendDstFactorNv097() const noexcept { return blendDstFactor_; }
+    [[nodiscard]] PgraphBlendFactor blendSrcFactor() const noexcept {
+        return nv2aBlendFactorFromNv097(blendSrcFactor_);
+    }
+    [[nodiscard]] PgraphBlendFactor blendDstFactor() const noexcept {
+        return nv2aBlendFactorFromNv097(blendDstFactor_);
+    }
+    // True when blending is disabled or both factors are modelled
+    // (constant-colour factors are not).
+    [[nodiscard]] bool blendSupported() const noexcept {
+        return !blendEnable_ ||
+               (nv2aBlendFactorSupported(blendSrcFactor()) &&
+                nv2aBlendFactorSupported(blendDstFactor()));
+    }
     [[nodiscard]] PgraphZetaFormat zetaFormat() const noexcept;
     [[nodiscard]] PgraphPrimitive primitive() const noexcept { return primitive_; }
 
@@ -791,6 +935,14 @@ public:
     // can verify that per-triangle use does not re-scan the registers).
     [[nodiscard]] std::uint64_t combinerCacheRebuilds() const noexcept {
         return combinerCacheRebuilds_;
+    }
+    // Phase 20: true when the programmed register combiner's alpha output is
+    // the vertex diffuse alpha (final combiner G = V0.a and no general stage
+    // overwrites V0's alpha). The GPU drawlist fastener uses vertex alpha for
+    // blending, so blending on the GPU is only exact when this holds.
+    [[nodiscard]] bool registerCombinerAlphaIsVertexAlpha() const noexcept {
+        refreshCombinerCache();
+        return combinerAlphaVertexCached_;
     }
 
     // Presents the current 3D surface into a host Framebuffer through
@@ -913,6 +1065,51 @@ public:
     [[nodiscard]] std::size_t gpuDrawListSerializedSize() const noexcept;
     std::size_t serializeGpuDrawList(std::byte* out, std::size_t capacity) const noexcept;
 
+    // --- Phase 20: completed-frame gating -----------------------------------
+    // While the GPU drawlist offload is armed, recorded commands accumulate
+    // in the staging list (gpuDrawList()/gpuDrawTextures(), as before). The
+    // render thread only ever receives a *completed* frame: a frame-boundary
+    // event promotes the staging list into the ready frame
+    // (gpuReadyFramePending()), and renderGpuDrawList() serialises that ready
+    // frame instead of the staging list. This is what removes the 60 Hz
+    // flicker / black frames: a pull that lands in the middle of a guest
+    // frame returns 0 ("keep presenting the last completed frame") instead of
+    // a partial drawlist (e.g. clear-only -> black, or text without the 3D
+    // scene).
+    //
+    // Frame-boundary events:
+    //   * scanout flip — any write to PCRTC_START while the offload is armed
+    //     (Nv2a2D calls notifyFrameBoundary(); nxdk pbkit / D3D swap cycles
+    //     the scanout surface this way — nxdk triangle.xbe flips 3 surfaces);
+    //   * PGRAPH flip methods (FLIP_INCREMENT_WRITE / FLIP_STALL);
+    //   * an explicit CairnFramePresent / guest halt (non-flipping demos);
+    //   * NV097_WAIT_FOR_IDLE while no flip has been seen yet (single-buffer
+    //     homebrew that draws a frame then idles without ever flipping).
+    // A boundary with nothing staged is an idle frame: no new ready frame is
+    // produced and the render thread keeps the previous frame on screen.
+    void notifyFrameBoundary() noexcept;
+    void notifyWaitForIdle() noexcept;
+    void commitGpuFrame() noexcept;
+    // Drops the staging list and clears the ready frame (fresh offload).
+    void resetGpuFrameGating() noexcept;
+    // Transient overflow recovery: drops the partial staging list, re-arms
+    // the offload and marks the staging tail of the dropped frame to be
+    // discarded at the next frame boundary (never presented as a frame).
+    void rearmGpuDrawOffloadAfterOverflow() noexcept;
+    [[nodiscard]] bool gpuReadyFramePending() const noexcept { return gpuFrameReady_; }
+    [[nodiscard]] bool gpuFlipGatingActive() const noexcept { return gpuFlipGating_; }
+    [[nodiscard]] std::uint64_t gpuCompletedFrames() const noexcept { return gpuCompletedFrames_; }
+    [[nodiscard]] std::uint64_t gpuFrameBoundaries() const noexcept { return gpuFrameBoundaries_; }
+    [[nodiscard]] std::uint64_t gpuOverwrittenReadyFrames() const noexcept {
+        return gpuOverwrittenReadyFrames_;
+    }
+    [[nodiscard]] std::uint64_t gpuDroppedPartialFrames() const noexcept {
+        return gpuDroppedPartialFrames_;
+    }
+    [[nodiscard]] std::size_t gpuReadyFrameSerializedSize() const noexcept;
+    std::size_t serializeGpuReadyFrame(std::byte* out, std::size_t capacity) const noexcept;
+    void clearGpuReadyFrame() noexcept;
+
     // Restores power-on defaults and clears the render target.
     void reset() noexcept;
 
@@ -956,6 +1153,8 @@ private:
     [[nodiscard]] std::uint16_t snapshotGpuTexture(const GuestMemory& memory) noexcept;
     void armGpuReadWatch() noexcept;
     void failGpuDrawList(GpuDrawFailReason reason = GpuDrawFailReason::None) noexcept;
+    // Phase 20: clears only the staging list (in-progress frame).
+    void resetGpuStaging() noexcept;
 
     void beginEnd(std::uint32_t op);
     void finishInlineVertex(const GuestMemory* memory);
@@ -990,6 +1189,8 @@ private:
     // combiner register write and by reset()).
     [[nodiscard]] bool computeRegisterCombinerEnabled() const noexcept;
     [[nodiscard]] PgraphCombinerFastPath computeRegisterCombinerFastPath() const noexcept;
+    // Phase 20: final combiner alpha output is the vertex diffuse alpha.
+    [[nodiscard]] bool computeRegisterCombinerAlphaIsVertexAlpha() const noexcept;
     void refreshCombinerCache() const noexcept;
     void invalidateCombinerCache() noexcept { combinerCacheValid_ = false; }
 
@@ -1018,6 +1219,10 @@ private:
     bool depthTestEnable_ = false;
     PgraphDepthFunc depthFunc_ = PgraphDepthFunc::Lequal;
     bool depthMask_ = true;
+    // Phase 20: alpha blending state (SET_BLEND_ENABLE / FUNC_SFACTOR / FUNC_DFACTOR).
+    bool blendEnable_ = false;
+    std::uint32_t blendSrcFactor_ = kNv097BlendOne;
+    std::uint32_t blendDstFactor_ = kNv097BlendZero;
 
     // Phase-15 register combiner registers (NV097 SET_COMBINER_*).
     std::array<std::uint32_t, kNv2aCombinerStageCount> combinerColorIcw_{};
@@ -1037,6 +1242,7 @@ private:
     mutable bool combinerEnabledCached_ = false;
     mutable PgraphCombinerFastPath combinerFastPathCached_ = PgraphCombinerFastPath::None;
     mutable std::uint64_t combinerCacheRebuilds_ = 0;
+    mutable bool combinerAlphaVertexCached_ = false;
 
     // Texture slot 0.
     std::uint32_t textureOffset_ = 0;
@@ -1119,6 +1325,19 @@ private:
     std::vector<PgraphGpuTexture> gpuDrawTextures_;
     std::uint32_t gpuDrawTextureBytes_ = 0;
     mutable std::atomic<bool> gpuReadbackFlag_{false};
+
+    // Phase 20: completed-frame gating. The staging list above is promoted to
+    // the ready frame only at a frame boundary; the render thread pulls the
+    // ready frame (never the staging list).
+    std::vector<PgraphDrawCommand> gpuReadyList_;
+    std::vector<PgraphGpuTexture> gpuReadyTextures_;
+    bool gpuFrameReady_ = false;
+    bool gpuFlipGating_ = false;          // a flip boundary has completed a frame
+    bool gpuSkipStagingUntilFlip_ = false;  // overflow recovery: drop staging tail
+    std::uint64_t gpuCompletedFrames_ = 0;
+    std::uint64_t gpuFrameBoundaries_ = 0;
+    std::uint64_t gpuOverwrittenReadyFrames_ = 0;
+    std::uint64_t gpuDroppedPartialFrames_ = 0;
 
     PgraphStats stats_;
 };

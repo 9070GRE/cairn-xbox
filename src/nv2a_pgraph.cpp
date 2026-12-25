@@ -454,6 +454,18 @@ void Nv2aPgraph::reset() noexcept {
     combinerCacheValid_ = false;
     combinerEnabledCached_ = false;
     combinerFastPathCached_ = PgraphCombinerFastPath::None;
+    combinerAlphaVertexCached_ = false;
+    // Phase 20: blending powers on disabled (ONE / ZERO = copy).
+    blendEnable_ = false;
+    blendSrcFactor_ = kNv097BlendOne;
+    blendDstFactor_ = kNv097BlendZero;
+    // Phase 20: completed-frame gating state.
+    gpuFlipGating_ = false;
+    gpuSkipStagingUntilFlip_ = false;
+    gpuCompletedFrames_ = 0;
+    gpuFrameBoundaries_ = 0;
+    gpuOverwrittenReadyFrames_ = 0;
+    gpuDroppedPartialFrames_ = 0;
 
     std::memset(inlineAttributes_, 0, sizeof(inlineAttributes_));
     inlineAttributes_[kNv2aVertexAttrPosition][0] = 0.0F;
@@ -762,7 +774,24 @@ void Nv2aPgraph::processMethod(std::uint32_t method,
             beginEnd(parameter);
             return;
         case kNv097SetObject:
+            return;
         case kNv097WaitForIdle:
+            // Phase 20: pbkit's pb_wait() / single-buffer homebrew draw a frame
+            // then idle. While no scanout flip has been seen yet this is the
+            // frame-end flush for non-flipping demos (flip-gated guests only
+            // commit at their flip so a mid-frame pb_wait can never present a
+            // partial frame).
+            ++stats_.waitForIdleCalls;
+            notifyWaitForIdle();
+            return;
+        case kNv097SetBlendEnable:
+            blendEnable_ = parameter != 0U;
+            return;
+        case kNv097SetBlendFuncSFactor:
+            blendSrcFactor_ = parameter;
+            return;
+        case kNv097SetBlendFuncDFactor:
+            blendDstFactor_ = parameter;
             return;
         case kNv097NoOperation:  // 0x0100 NO_OPERATION / FIRE_INTERRUPT
             if (parameter != 0U) {
@@ -780,9 +809,12 @@ void Nv2aPgraph::processMethod(std::uint32_t method,
         case kNv097SetFlipRead:
         case kNv097SetFlipWrite:
         case kNv097SetFlipModulo:
-        case kNv097FlipIncrementWrite:
             return;
+        case kNv097FlipIncrementWrite:
         case kNv097FlipStall:
+            // Phase 20: PGRAPH flip methods are frame-boundary events for the
+            // completed-frame gate (same role as a PCRTC_START scanout flip).
+            notifyFrameBoundary();
             return;
         case kNv097SetCullFaceEnable:
             cullFaceEnable_ = parameter != 0U;
@@ -1334,7 +1366,31 @@ void Nv2aPgraph::writeShadedPixel(int x, int y, std::uint32_t argb, float z) noe
         }
     }
     std::uint32_t& dst = color_[index];
-    const std::uint32_t color = 0xFF000000U | (argb & 0x00FFFFFFU);
+    std::uint32_t color = 0xFF000000U | (argb & 0x00FFFFFFU);
+    if (blendEnable_) {
+        // Phase 20: alpha blending for the un-inlined paths (lines, points,
+        // writeShadedPixel callers). Unsupported constant-colour factors
+        // leave the fragment unblended (opaque).
+        const PgraphBlendFactor blendSrc = blendSrcFactor();
+        const PgraphBlendFactor blendDst = blendDstFactor();
+        if (nv2aBlendFactorSupported(blendSrc) && nv2aBlendFactorSupported(blendDst)) {
+            const float sr = static_cast<float>((color >> 16) & 0xFFU) / 255.0F;
+            const float sg = static_cast<float>((color >> 8) & 0xFFU) / 255.0F;
+            const float sb = static_cast<float>(color & 0xFFU) / 255.0F;
+            const float sa = static_cast<float>((argb >> 24) & 0xFFU) / 255.0F;
+            const float dr = static_cast<float>((dst >> 16) & 0xFFU) / 255.0F;
+            const float dg = static_cast<float>((dst >> 8) & 0xFFU) / 255.0F;
+            const float db = static_cast<float>(dst & 0xFFU) / 255.0F;
+            color = 0xFF000000U |
+                    (static_cast<std::uint32_t>(floatToByte(
+                         nv2aBlendChannel(blendSrc, blendDst, sr, dr, sa))) << 16) |
+                    (static_cast<std::uint32_t>(floatToByte(
+                         nv2aBlendChannel(blendSrc, blendDst, sg, dg, sa))) << 8) |
+                    static_cast<std::uint32_t>(floatToByte(
+                         nv2aBlendChannel(blendSrc, blendDst, sb, db, sa)));
+            ++stats_.blendedPixels;
+        }
+    }
     if ((colorMask_ & kNv097ColorMaskRed) != 0U) {
         dst = (dst & ~0x00FF0000U) | (color & 0x00FF0000U);
     }
@@ -1445,7 +1501,12 @@ void Nv2aPgraph::drawTriangleLegacy(const PgraphVertex& a,
     std::uint32_t* const colorPixels = color_.data();
     float* const depthPixels = depth_.data();
     const bool sampleTex = textureEnabled_ && memory != nullptr;
+    // Phase 20: alpha blending state hoisted out of the pixel loop.
+    const bool blendOn = blendEnable_ && blendSupported();
+    const PgraphBlendFactor blendSrc = blendSrcFactor();
+    const PgraphBlendFactor blendDst = blendDstFactor();
     std::uint64_t shaded = 0;
+    std::uint64_t blendedPixels = 0;
     std::uint64_t guestWrites = 0;
     for (int y = minY; y <= maxY; ++y) {
         const double py = static_cast<double>(y) + 0.5;
@@ -1521,13 +1582,36 @@ void Nv2aPgraph::drawTriangleLegacy(const PgraphVertex& a,
                     bl *= byteToUnit(texel & 0xFFU);
                 }
             }
-            // Output is always opaque (0xFF alpha): the interpolated alpha
-            // (and texture alpha multiply) never reached the stored pixel.
-            const std::uint32_t color =
-                0xFF000000U |
-                (static_cast<std::uint32_t>(floatToByte(static_cast<float>(r))) << 16) |
-                (static_cast<std::uint32_t>(floatToByte(static_cast<float>(g))) << 8) |
-                static_cast<std::uint32_t>(floatToByte(static_cast<float>(bl)));
+            // Output is normally opaque (0xFF alpha). Phase 20: with alpha
+            // blending enabled, the fragment colour is blended with the
+            // destination pixel using the fragment alpha (interpolated
+            // diffuse alpha) and the programmed SET_BLEND factors; the
+            // stored alpha stays opaque.
+            std::uint32_t color;
+            if (blendOn) {
+                const double al = p0 * a.a + p1 * b.a + p2 * c.a;
+                const float sr = clamp01(static_cast<float>(r));
+                const float sg = clamp01(static_cast<float>(g));
+                const float sb = clamp01(static_cast<float>(bl));
+                const float sa = clamp01(static_cast<float>(al));
+                const std::uint32_t dstColor = colorRow[x];
+                const float dr = static_cast<float>((dstColor >> 16) & 0xFFU) / 255.0F;
+                const float dg = static_cast<float>((dstColor >> 8) & 0xFFU) / 255.0F;
+                const float db = static_cast<float>(dstColor & 0xFFU) / 255.0F;
+                color = 0xFF000000U |
+                        (static_cast<std::uint32_t>(floatToByte(
+                             nv2aBlendChannel(blendSrc, blendDst, sr, dr, sa))) << 16) |
+                        (static_cast<std::uint32_t>(floatToByte(
+                             nv2aBlendChannel(blendSrc, blendDst, sg, dg, sa))) << 8) |
+                        static_cast<std::uint32_t>(floatToByte(
+                             nv2aBlendChannel(blendSrc, blendDst, sb, db, sa)));
+                ++blendedPixels;
+            } else {
+                color = 0xFF000000U |
+                       (static_cast<std::uint32_t>(floatToByte(static_cast<float>(r))) << 16) |
+                       (static_cast<std::uint32_t>(floatToByte(static_cast<float>(g))) << 8) |
+                       static_cast<std::uint32_t>(floatToByte(static_cast<float>(bl)));
+            }
 
             if (fullColorMask) {
                 colorRow[x] = color;
@@ -1557,6 +1641,9 @@ void Nv2aPgraph::drawTriangleLegacy(const PgraphVertex& a,
     }
     if (shaded > 0U) {
         stats_.shadedPixels += shaded;
+    }
+    if (blendedPixels > 0U) {
+        stats_.blendedPixels += blendedPixels;
     }
     if (guestWrites > 0U && guestPixels != nullptr && activeMemory_ != nullptr) {
         guestSurfaceActive_ = true;

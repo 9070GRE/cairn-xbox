@@ -387,8 +387,32 @@ void Nv2aPgraph::refreshCombinerCache() const noexcept {
     combinerEnabledCached_ = computeRegisterCombinerEnabled();
     combinerFastPathCached_ =
         combinerEnabledCached_ ? computeRegisterCombinerFastPath() : PgraphCombinerFastPath::None;
+    combinerAlphaVertexCached_ = computeRegisterCombinerAlphaIsVertexAlpha();
     combinerCacheValid_ = true;
     ++combinerCacheRebuilds_;
+}
+
+// Phase 20: the GPU drawlist path blends with the vertex diffuse alpha, so
+// blending on the GPU is exact only when the programmed combiner's alpha
+// output is that same alpha: final combiner G = V0.a (identity mapping) and
+// no general stage writes V0's alpha.
+bool Nv2aPgraph::computeRegisterCombinerAlphaIsVertexAlpha() const noexcept {
+    constexpr std::uint32_t kRegV0 = 0x04U;
+    if (finalCombinerColor_ == 0U && finalCombinerAlpha_ == 0U) {
+        return false;  // no final combiner programmed
+    }
+    const RcInput g = rcParseInput((finalCombinerAlpha_ >> 8) & 0xFFU);
+    if (!(g.reg == kRegV0 && g.chan == 0x10U && g.mod == 0x00U)) {
+        return false;
+    }
+    const std::uint32_t stages = combinerControl_ & kNv097CombinerControlIterationMask;
+    for (std::uint32_t i = 0; i < stages && i < kNv2aCombinerStageCount; ++i) {
+        const RcOutput aocw = rcParseOutput(combinerAlphaOcw_[i]);
+        if (aocw.abDst == kRegV0 || aocw.cdDst == kRegV0 || aocw.sumDst == kRegV0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool Nv2aPgraph::registerCombinerEnabled() const noexcept {
@@ -667,9 +691,14 @@ void Nv2aPgraph::rasterizeCombinedTriangle(const PgraphVertex& a, const PgraphVe
     std::uint32_t* const colorPixels = color_.data();
     float* const depthPixels = depth_.data();
     const bool sampleTex = !passthroughDiffuse && textureEnabled_ && memory != nullptr;
+    // Phase 20: alpha blending state hoisted out of the pixel loop.
+    const bool blendOn = blendEnable_ && blendSupported();
+    const PgraphBlendFactor blendSrc = blendSrcFactor();
+    const PgraphBlendFactor blendDst = blendDstFactor();
     const GuestMemory* const textureMemory = memory;
     std::uint64_t shaded = 0;
     std::uint64_t guestWrites = 0;
+    std::uint64_t blendedPixels = 0;
     for (int y = minY; y <= maxY; ++y) {
         const double py = static_cast<double>(y) + 0.5;
         const std::size_t rowBase = static_cast<std::size_t>(y) * kNv2aPgraphWidth;
@@ -738,13 +767,20 @@ void Nv2aPgraph::rasterizeCombinedTriangle(const PgraphVertex& a, const PgraphVe
             const double g = p0 * a.g + p1 * b.g + p2 * c.g;
             const double bl = p0 * a.b + p1 * b.b + p2 * c.b;
 
-            // Output is always opaque (0xFF alpha), so the alpha byte is not
-            // converted here (the previous code converted it and masked it off).
+            // Output is normally opaque (0xFF alpha). Phase 20: the fragment
+            // alpha (diffuse alpha for the passthrough path, otherwise the
+            // register combiner's alpha output) drives alpha blending with
+            // the destination pixel; the stored alpha stays opaque.
+            float fragmentAlpha = 1.0F;
             std::uint32_t color = 0xFF000000U;
             if (passthroughDiffuse) {
                 color |= (static_cast<std::uint32_t>(floatToByte(static_cast<float>(r))) << 16) |
                          (static_cast<std::uint32_t>(floatToByte(static_cast<float>(g))) << 8) |
                          static_cast<std::uint32_t>(floatToByte(static_cast<float>(bl)));
+                if (blendOn) {
+                    fragmentAlpha = clamp01ForCombiner(
+                        static_cast<float>(p0 * a.a + p1 * b.a + p2 * c.a));
+                }
             } else {
                 // Phase-15 register combiner path: diffuse (v0) and texture 0
                 // (t0) are separate combiner inputs.
@@ -770,6 +806,26 @@ void Nv2aPgraph::rasterizeCombinedTriangle(const PgraphVertex& a, const PgraphVe
                 color |= (static_cast<std::uint32_t>(floatToByte(outRgba[0])) << 16) |
                          (static_cast<std::uint32_t>(floatToByte(outRgba[1])) << 8) |
                          static_cast<std::uint32_t>(floatToByte(outRgba[2]));
+                if (blendOn) {
+                    fragmentAlpha = clamp01ForCombiner(outRgba[3]);
+                }
+            }
+            if (blendOn) {
+                const std::uint32_t dstColor = colorRow[x];
+                const float sr = byteToUnit((color >> 16) & 0xFFU);
+                const float sg = byteToUnit((color >> 8) & 0xFFU);
+                const float sb = byteToUnit(color & 0xFFU);
+                const float dr = byteToUnit((dstColor >> 16) & 0xFFU);
+                const float dg = byteToUnit((dstColor >> 8) & 0xFFU);
+                const float db = byteToUnit(dstColor & 0xFFU);
+                color = 0xFF000000U |
+                        (static_cast<std::uint32_t>(floatToByte(
+                             nv2aBlendChannel(blendSrc, blendDst, sr, dr, fragmentAlpha))) << 16) |
+                        (static_cast<std::uint32_t>(floatToByte(
+                             nv2aBlendChannel(blendSrc, blendDst, sg, dg, fragmentAlpha))) << 8) |
+                        static_cast<std::uint32_t>(floatToByte(
+                             nv2aBlendChannel(blendSrc, blendDst, sb, db, fragmentAlpha)));
+                ++blendedPixels;
             }
 
             if (fullColorMask) {
@@ -802,6 +858,9 @@ void Nv2aPgraph::rasterizeCombinedTriangle(const PgraphVertex& a, const PgraphVe
     }
     if (shaded > 0U) {
         stats_.shadedPixels += shaded;
+    }
+    if (blendedPixels > 0U) {
+        stats_.blendedPixels += blendedPixels;
     }
     if (guestWrites > 0U && guestPixels != nullptr && activeMemory_ != nullptr) {
         guestSurfaceActive_ = true;

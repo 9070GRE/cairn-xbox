@@ -133,6 +133,10 @@ final class GlesPresenter {
     private boolean ready = false;
     private boolean attempted = false;
     private boolean hasPrevious = false;
+    // Phase 20: true once a completed GPU 3D frame has been presented. While
+    // true, a pull with no new completed frame re-presents that last frame
+    // (holdLastGpuFrame) instead of falling back to the CPU source frame.
+    private boolean hasGpuFrontFrame = false;
     private int currentTextureIndex = 0;
 
     /**
@@ -157,6 +161,7 @@ final class GlesPresenter {
             return false;
         }
         hasPrevious = false;
+        hasGpuFrontFrame = false;
         currentTextureIndex = 0;
         ready = true;
         return true;
@@ -427,7 +432,7 @@ final class GlesPresenter {
             }
 
             return presentCurrent(curIdx, prevIdx, filter, glFilter,
-                    (interpolate && hasPrevious) ? 0.5f : 0.0f, outW, outH, widescreen);
+                    (interpolate && hasPrevious) ? 0.5f : 0.0f, outW, outH, widescreen, true);
         } catch (Throwable error) {
             Log.w(TAG, "GLES presenter draw failed", error);
             return false;
@@ -485,8 +490,12 @@ final class GlesPresenter {
                         SRC_WIDTH, SRC_HEIGHT);
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
             }
-            return presentCurrent(curIdx, prevIdx, filter, glFilter,
-                    (interpolate && hasPrevious) ? 0.5f : 0.0f, outW, outH, widescreen);
+            final boolean presented = presentCurrent(curIdx, prevIdx, filter, glFilter,
+                    (interpolate && hasPrevious) ? 0.5f : 0.0f, outW, outH, widescreen, true);
+            if (presented) {
+                hasGpuFrontFrame = true;
+            }
+            return presented;
         } catch (Throwable error) {
             Log.w(TAG, "GLES presenter GPU frame failed", error);
             try {
@@ -497,9 +506,53 @@ final class GlesPresenter {
         }
     }
 
+    /**
+     * Phase 20: re-presents the last completed GPU frame without drawing a new
+     * one. Called when the native completed-frame gate has no new completed
+     * frame ready (the guest is mid-frame on its 60 Hz scanout cadence): the
+     * previous completed frame stays on screen instead of a black/partial
+     * mid-frame drawlist. The next drawGpuFrame() still renders into the other
+     * frame texture and mixes against this last frame. Returns false when no
+     * GPU frame has been presented yet (boot / 2D-only title) or the swap
+     * fails; the caller then uses the software-frame path.
+     */
+    boolean holdLastGpuFrame(int filterMode, boolean widescreen) {
+        if (!ready || !hasGpuFrontFrame || eglDisplay == null ||
+                eglDisplay == EGL14.EGL_NO_DISPLAY || eglSurface == null ||
+                eglSurface == EGL14.EGL_NO_SURFACE || eglContext == null ||
+                eglContext == EGL14.EGL_NO_CONTEXT) {
+            return false;
+        }
+        try {
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                return false;
+            }
+            final int outW = querySurfaceWidth();
+            final int outH = querySurfaceHeight();
+            if (outW <= 0 || outH <= 0) {
+                return false;
+            }
+            final int filter = Math.max(0, Math.min(2, filterMode));
+            final int glFilter = (filter == 0) ? GLES30.GL_NEAREST : GLES30.GL_LINEAR;
+            // presentCurrent() advances currentTextureIndex to the next render
+            // target, so the texture presented last is the other one.
+            final int lastIdx = 1 - currentTextureIndex;
+            // Same texture as current and previous with mixPrev = 0: the
+            // interpolation filter is a no-op and the image is exact. No
+            // rotation: the next completed frame still renders into the other
+            // texture and mixes against this last frame.
+            return presentCurrent(lastIdx, lastIdx, filter, glFilter, 0.0f,
+                    outW, outH, widescreen, false);
+        } catch (Throwable error) {
+            Log.w(TAG, "GLES presenter hold failed", error);
+            return false;
+        }
+    }
+
     /** Presents textures[curIdx] (with textures[prevIdx] when mixing) on the EGL surface. */
     private boolean presentCurrent(int curIdx, int prevIdx, int filter, int glFilter,
-                                   float mixPrev, int outW, int outH, boolean widescreen) {
+                                   float mixPrev, int outW, int outH, boolean widescreen,
+                                   boolean advance) {
         // Letter-boxed destination rectangle: 4:3 (native 640x480) or the
         // 16:9 widescreen stretch, centred on the surface.
         final float aspect = widescreen ? (16.0f / 9.0f) : (4.0f / 3.0f);
@@ -554,9 +607,11 @@ final class GlesPresenter {
                     Integer.toHexString(EGL14.eglGetError()));
             return false;
         }
-        // The frame just drawn becomes the previous frame for interpolation.
-        currentTextureIndex = prevIdx;
-        hasPrevious = true;
+        if (advance) {
+            // The frame just drawn becomes the previous frame for interpolation.
+            currentTextureIndex = prevIdx;
+            hasPrevious = true;
+        }
         return true;
     }
 
@@ -564,6 +619,7 @@ final class GlesPresenter {
     void release() {
         ready = false;
         hasPrevious = false;
+        hasGpuFrontFrame = false;
         try {
             if (eglDisplay != null && eglDisplay != EGL14.EGL_NO_DISPLAY) {
                 try {

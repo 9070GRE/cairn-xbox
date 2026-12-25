@@ -59,6 +59,15 @@ import java.util.Locale;
  * (legacy / register-combiner modulate), 2 = texture 0 replaces the vertex
  * colour (register-combiner replace). The mode arrives in triangle flag bit 4.
  *
+ * <p>Alpha blending (Phase 20): triangle flag bit 5 marks a blended triangle;
+ * the previously reserved u16 field at command offset +14 carries the blend
+ * factor codes (low nibble = source factor, high nibble = destination factor;
+ * 0 = ZERO, 1 = ONE, 2..10 = GL SRC_COLOR..SRC_ALPHA_SATURATE). The fragment
+ * alpha is the vertex diffuse alpha (vColor.a) and the destination alpha is
+ * kept opaque, matching the CPU reference rasteriser's nv2aBlendChannel().
+ * An unsupported factor code makes render() fail so PlayerActivity falls back
+ * to the CPU rasteriser (same as the native "blend" reason).
+ *
  * <p>This class is only used inside the EGL/GLES 3.0 context owned by
  * {@link GlesPresenter} on the {@code cairn-render} thread. Every failure
  * (FBO incomplete, GL error, malformed stream) returns false instead of
@@ -78,6 +87,9 @@ final class GlesPgraphRenderer {
 
     private static final int CMD_CLEAR = 1;
     private static final int CMD_TRIANGLE = 2;
+    // Phase 20: triangle flag bit 5 = alpha blending enabled.
+    private static final int FLAG_BLEND = 32;
+    private static final int BLEND_FACTOR_MAX = 10;  // PgraphBlendFactor::SrcAlphaSaturate
 
     private static final int VERTEX_FLOATS = 9;  // x, y, z, r, g, b, a, u, v
     private static final int VERTEX_BYTES = VERTEX_FLOATS * 4;
@@ -116,7 +128,9 @@ final class GlesPgraphRenderer {
             "}\n";
 
     // uTexMode: 0 = vertex colour only, 1 = vertex colour x texture 0,
-    // 2 = texture 0 replaces the vertex colour.
+    // 2 = texture 0 replaces the vertex colour. Phase 20: the fragment alpha
+    // is the vertex diffuse alpha (vColor.a) for alpha blending; the FBO's
+    // alpha channel is masked off so the destination alpha stays opaque.
     private static final String FRAGMENT_SHADER =
             "#version 300 es\n" +
             "precision highp float;\n" +
@@ -135,7 +149,7 @@ final class GlesPgraphRenderer {
             "      rgb *= t.rgb;\n" +
             "    }\n" +
             "  }\n" +
-            "  oColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);\n" +
+            "  oColor = vec4(clamp(rgb, 0.0, 1.0), clamp(vColor.a, 0.0, 1.0));\n" +
             "}\n";
 
     private int program = 0;
@@ -167,6 +181,9 @@ final class GlesPgraphRenderer {
     private int batchTriFlags = 0;
     private int batchTriColorMask = 0;
     private int batchTriDepthFunc = 0;
+    private int batchBlendEnable = 0;
+    private int batchBlendSrcFactor = 1;
+    private int batchBlendDstFactor = 0;
     private int batchClipX0 = 0;
     private int batchClipY0 = 0;
     private int batchClipX1 = 0;
@@ -380,12 +397,34 @@ final class GlesPgraphRenderer {
     }
 
     private boolean sameTriangleState(int flags, int colorMask, int depthFuncValue,
+                                      int blendEnable, int blendSrcFactor, int blendDstFactor,
                                       int clipX0, int clipY0, int clipX1, int clipY1,
                                       int textureIndex) {
         return batchTriFlags == flags && batchTriColorMask == colorMask &&
-                batchTriDepthFunc == depthFuncValue && batchClipX0 == clipX0 &&
+                batchTriDepthFunc == depthFuncValue && batchBlendEnable == blendEnable &&
+                batchBlendSrcFactor == blendSrcFactor && batchBlendDstFactor == blendDstFactor &&
+                batchClipX0 == clipX0 &&
                 batchClipY0 == clipY0 && batchClipX1 == clipX1 && batchClipY1 == clipY1 &&
                 batchTextureIndex == textureIndex;
+    }
+
+    // Phase 20: blend factor code (0..10) -> GLES blend factor enum. The NV2A
+    // copied the GL values, so codes 2..10 map to 0x0300..0x0308.
+    private static int glBlendFactor(int code) {
+        switch (code) {
+            case 0: return GLES30.GL_ZERO;
+            case 1: return GLES30.GL_ONE;
+            case 2: return GLES30.GL_SRC_COLOR;
+            case 3: return GLES30.GL_ONE_MINUS_SRC_COLOR;
+            case 4: return GLES30.GL_SRC_ALPHA;
+            case 5: return GLES30.GL_ONE_MINUS_SRC_ALPHA;
+            case 6: return GLES30.GL_DST_ALPHA;
+            case 7: return GLES30.GL_ONE_MINUS_DST_ALPHA;
+            case 8: return GLES30.GL_DST_COLOR;
+            case 9: return GLES30.GL_ONE_MINUS_DST_COLOR;
+            case 10: return GLES30.GL_SRC_ALPHA_SATURATE;
+            default: return GLES30.GL_ZERO;
+        }
     }
 
     private void flushBatch() {
@@ -404,11 +443,14 @@ final class GlesPgraphRenderer {
                 // scissored glClear it replaces, without touching scissor state
                 // and with a single vertex upload + draw call for the whole run.
                 GLES30.glDisable(GLES30.GL_SCISSOR_TEST);
+                GLES30.glDisable(GLES30.GL_BLEND);
                 final boolean clearColor = (batchClearFlags & 1) != 0;
                 final boolean clearDepth = (batchClearFlags & 2) != 0;
                 if (clearColor) {
+                    // Alpha stays masked off: the FBO alpha channel is opaque
+                    // (1.0) already, matching the CPU reference's 0xFF alpha.
                     GLES30.glColorMask((batchChannelMask & 1) != 0, (batchChannelMask & 2) != 0,
-                            (batchChannelMask & 4) != 0, true);
+                            (batchChannelMask & 4) != 0, false);
                 } else {
                     GLES30.glColorMask(false, false, false, false);
                 }
@@ -447,7 +489,16 @@ final class GlesPgraphRenderer {
                 }
                 GLES30.glDepthMask(depthWrite);
                 GLES30.glColorMask((batchTriColorMask & 1) != 0, (batchTriColorMask & 2) != 0,
-                        (batchTriColorMask & 4) != 0, true);
+                        (batchTriColorMask & 4) != 0, false);
+                if (batchBlendEnable != 0) {
+                    // Phase 20: src alpha = fragment vColor.a, dst alpha = 1.0
+                    // (opaque FBO alpha), ADD equation - same as nv2aBlendChannel.
+                    GLES30.glEnable(GLES30.GL_BLEND);
+                    GLES30.glBlendFunc(glBlendFactor(batchBlendSrcFactor),
+                            glBlendFactor(batchBlendDstFactor));
+                } else {
+                    GLES30.glDisable(GLES30.GL_BLEND);
+                }
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
                 if (hasTexture) {
                     GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, textures[batchTextureIndex]);
@@ -682,6 +733,7 @@ final class GlesPgraphRenderer {
                     final int clipX1 = drawList.getShort(cursor + 8) & 0xFFFF;
                     final int clipY1 = drawList.getShort(cursor + 10) & 0xFFFF;
                     final int textureIndex = drawList.getShort(cursor + 12) & 0xFFFF;
+                    final int blendFactors = drawList.getShort(cursor + 14) & 0xFFFF;
                     final int vertexBase = cursor + 16;
                     cursor += 124;
                     if (clipX1 <= clipX0 || clipY1 <= clipY0) {
@@ -691,17 +743,29 @@ final class GlesPgraphRenderer {
                     if ((flags & 8) != 0 && textureIndex >= textureCount) {
                         return false;
                     }
+                    // Phase 20: alpha blending (flag bit 5 + factor nibbles).
+                    final int blendEnable = (flags & FLAG_BLEND) != 0 ? 1 : 0;
+                    final int blendSrcFactor = blendEnable != 0 ? (blendFactors & 0xF) : 1;
+                    final int blendDstFactor = blendEnable != 0 ? ((blendFactors >> 4) & 0xF) : 0;
+                    if (blendSrcFactor > BLEND_FACTOR_MAX || blendDstFactor > BLEND_FACTOR_MAX) {
+                        Log.w(TAG, "GLES pgraph: unsupported blend factor code");
+                        return false;
+                    }
                     ++frameCommands;
                     ++frameTriangles;
                     final int batchTexture = hasTexture ? textureIndex : -1;
                     if (batchKind != BATCH_TRIANGLES ||
                             !sameTriangleState(flags, colorMask, depthFuncValue,
+                                    blendEnable, blendSrcFactor, blendDstFactor,
                                     clipX0, clipY0, clipX1, clipY1, batchTexture)) {
                         flushBatch();
                         beginBatch(BATCH_TRIANGLES);
                         batchTriFlags = flags;
                         batchTriColorMask = colorMask;
                         batchTriDepthFunc = depthFuncValue;
+                        batchBlendEnable = blendEnable;
+                        batchBlendSrcFactor = blendSrcFactor;
+                        batchBlendDstFactor = blendDstFactor;
                         batchClipX0 = clipX0;
                         batchClipY0 = clipY0;
                         batchClipX1 = clipX1;
@@ -730,6 +794,7 @@ final class GlesPgraphRenderer {
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0);
             GLES30.glDisable(GLES30.GL_SCISSOR_TEST);
             GLES30.glDisable(GLES30.GL_DEPTH_TEST);
+            GLES30.glDisable(GLES30.GL_BLEND);
             GLES30.glColorMask(true, true, true, true);
             GLES30.glDepthMask(true);
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);

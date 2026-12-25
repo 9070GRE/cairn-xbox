@@ -82,26 +82,33 @@ public final class NativeBridge {
     public static native void nativeSetGpuDrawOffload(boolean enabled);
 
     // Executes the queued PGRAPH pushbuffers into the frame drawlist (no CPU
-    // rasterisation while offload is enabled), serialises it into the direct
-    // ByteBuffer as the little-endian "CGD1" stream and resets the list.
-    // Returns bytes written (> 0), 0 when no PGRAPH command was captured this
-    // frame (present the software/2D source instead), or a negative
-    // GpuDrawPullResult code (mirrors include/cairn/nv2a_pgraph.hpp):
+    // rasterisation while offload is enabled), serialises the newest COMPLETED
+    // frame into the direct ByteBuffer as the little-endian "CGD1" stream and
+    // clears the ready frame. Phase 20 (completed-frame gating): only frames
+    // finished by a scanout flip (PCRTC_START), PGRAPH flip method, explicit
+    // CairnFramePresent or guest halt are ever returned — a pull that lands in
+    // the middle of a guest frame returns 0 so the caller keeps presenting the
+    // last completed frame (never a black/partial mid-frame drawlist).
+    // Returns bytes written (> 0), 0 when there is no new completed frame
+    // (keep the last completed GPU frame on screen; before the first completed
+    // frame show the software/2D source), or a negative GpuDrawPullResult code
+    // (mirrors include/cairn/nv2a_pgraph.hpp):
     //   -2 overflow (transient: partial list dropped, offload stays armed),
-    //   -3 bufsize  (transient: frame list kept; grow the buffer and retry),
-    //   -4 readback, -5 combiner, -6 texture, -7 prim (fatal: offload disabled),
-    //   -1 off      (offload not armed / invalid arguments).
+    //   -3 bufsize  (transient: ready frame kept; grow the buffer and retry),
+    //   -4 readback, -5 combiner, -6 texture, -7 prim, -8 blend (fatal:
+    //   offload disabled), -1 off (offload not armed / invalid arguments).
     public static native int nativeRenderGpuDrawList(java.nio.ByteBuffer outDrawList, int capacityBytes);
 
-    // Phase 19 hotfix: GPU drawlist pull result codes + their short log
-    // reason names (overflow / bufsize / readback / combiner / texture /
-    // prim / off). Must match GpuDrawPullResult in nv2a_pgraph.hpp.
+    // Phase 19 hotfix / Phase 20: GPU drawlist pull result codes + their short
+    // log reason names (overflow / bufsize / readback / combiner / texture /
+    // prim / blend / off). Must match GpuDrawPullResult in nv2a_pgraph.hpp.
     public static final int GPU_DRAW_PULL_OVERFLOW = -2;
     public static final int GPU_DRAW_PULL_BUFSIZE = -3;
     public static final int GPU_DRAW_PULL_READBACK = -4;
     public static final int GPU_DRAW_PULL_COMBINER = -5;
     public static final int GPU_DRAW_PULL_TEXTURE = -6;
     public static final int GPU_DRAW_PULL_PRIM = -7;
+    public static final int GPU_DRAW_PULL_BLEND = -8;
 
     public static String gpuDrawPullReason(int code) {
         switch (code) {
@@ -111,6 +118,7 @@ public final class NativeBridge {
             case GPU_DRAW_PULL_COMBINER: return "combiner";
             case GPU_DRAW_PULL_TEXTURE: return "texture";
             case GPU_DRAW_PULL_PRIM: return "prim";
+            case GPU_DRAW_PULL_BLEND: return "blend";
             default: return "off";
         }
     }
