@@ -138,6 +138,8 @@ RunResult runFromReader(const ByteReader& reader,
         cpu.eip = image.entryPoint;
         cpu.esp = image.initialEsp;
         cpu.eflags = 0x00000202U;  // reserved bit + IF; DF/CF/PF/ZF/SF/OF clear
+        cpu.stackLow = image.stackBottom;
+        cpu.stackHigh = image.stackTop;
 
         KernelHle hle(memory, cpu, image.heapBase, image.heapLimit, kMaxLogLines);
         hle.attachVfs(&vfs);
@@ -158,6 +160,11 @@ RunResult runFromReader(const ByteReader& reader,
                 progress->eax.store(cpu.eax);
             }
             if (cpu.eip == kHostExitAddress) {
+                // Phase 13: the entry thread may have returned while a created
+                // guest thread (nxdk runs main() on a new thread) still runs.
+                if (hle.handleThreadReturnAtSentinel()) {
+                    continue;
+                }
                 reason = ExitReason::ReturnedFromEntry;
                 break;
             }
@@ -517,6 +524,8 @@ bool RuntimeSession::startFromReader(const ByteReader& reader,
         impl_->cpu.eip = image.entryPoint;
         impl_->cpu.esp = image.initialEsp;
         impl_->cpu.eflags = 0x00000202U;
+        impl_->cpu.stackLow = image.stackBottom;
+        impl_->cpu.stackHigh = image.stackTop;
 
         impl_->hle = std::make_unique<KernelHle>(*impl_->memory, impl_->cpu, image.heapBase,
                                                  image.heapLimit, kSessionMaxLogLines);
@@ -704,6 +713,9 @@ bool RuntimeSession::step(std::uint32_t maxSteps) {
             break;
         }
         if (impl_->cpu.eip == kHostExitAddress) {
+            if (impl_->hle->handleThreadReturnAtSentinel()) {
+                continue;
+            }
             reason = ExitReason::ReturnedFromEntry;
             break;
         }

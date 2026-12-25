@@ -23,9 +23,33 @@ bool GuestMemory::contains(std::uint32_t address, std::size_t length) const noex
     return start <= ram_.size() && length <= ram_.size() - start;
 }
 
+namespace {
+
+// Maps the retail-Xbox Shadow RAM alias 0xF0000000.. onto main RAM. Returns
+// true and writes the RAM offset when address lies inside the alias window.
+inline bool shadowRamOffset(std::uint32_t address, std::size_t length, std::size_t ramSize,
+                            std::uint32_t& offset) noexcept {
+    if (address < GuestMemory::kShadowRamBase) {
+        return false;
+    }
+    const std::uint64_t delta = static_cast<std::uint64_t>(address) - GuestMemory::kShadowRamBase;
+    if (delta + length > ramSize || delta + length > GuestMemory::kShadowRamSize) {
+        return false;
+    }
+    offset = static_cast<std::uint32_t>(delta);
+    return true;
+}
+
+}  // namespace
+
 bool GuestMemory::read(std::uint32_t address, std::span<std::byte> destination) const noexcept {
     if (nv2a_ != nullptr && Nv2a2D::isMmioRange(address, destination.size())) {
         return nv2a_->mmioRead(address, destination);
+    }
+    std::uint32_t offset = 0;
+    if (shadowRamOffset(address, destination.size(), ram_.size(), offset)) {
+        std::copy_n(ram_.begin() + offset, destination.size(), destination.begin());
+        return true;
     }
     if (!contains(address, destination.size())) {
         return false;
@@ -38,14 +62,17 @@ bool GuestMemory::write(std::uint32_t address, std::span<const std::byte> source
     if (nv2a_ != nullptr && Nv2a2D::isMmioRange(address, source.size())) {
         return nv2a_->mmioWrite(address, source);
     }
-    if (!contains(address, source.size())) {
+    std::uint32_t offset = 0;
+    const bool viaShadow = shadowRamOffset(address, source.size(), ram_.size(), offset);
+    if (!viaShadow && !contains(address, source.size())) {
         return false;
     }
-    std::copy(source.begin(), source.end(), ram_.begin() + address);
+    const std::uint32_t ramAddress = viaShadow ? offset : address;
+    std::copy(source.begin(), source.end(), ram_.begin() + ramAddress);
     if (blockCache_ != nullptr) {
         // Phase-9 SMC safety: any store that overlaps a cached decoded block
         // drops that block before the next guest step can reuse it.
-        blockCache_->invalidateRange(address, static_cast<std::uint32_t>(source.size()));
+        blockCache_->invalidateRange(ramAddress, static_cast<std::uint32_t>(source.size()));
     }
     return true;
 }

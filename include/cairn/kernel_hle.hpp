@@ -86,7 +86,52 @@ inline constexpr std::uint32_t kOrdinalPsTerminateSystemThread = 258;       // V
 inline constexpr std::uint32_t kOrdinalRtlAnsiStringToUnicodeString = 260;  // NTSTATUS NTAPI RtlAnsiStringToUnicodeString(PUNICODE_STRING, PSTRING, BOOLEAN) @12
 inline constexpr std::uint32_t kOrdinalRtlAppendStringToString = 261;       // NTSTATUS NTAPI RtlAppendStringToString(PSTRING Destination, PSTRING Source) @8
 inline constexpr std::uint32_t kOrdinalRtlFreeAnsiString = 286;             // VOID NTAPI RtlFreeAnsiString(PSTRING) @4
-inline constexpr std::uint32_t kOrdinalRtlSnprintf = 361;                   // INT CDECL RtlSnprintf(CHAR*, SIZE_T, CONST CHAR*, ...)
+inline constexpr std::uint32_t kOrdinalRtlSnprintf = 361;
+
+// Phase-13 xboxkrnl exports (cross-checked against the nxdk xboxkrnl.exe.def
+// @N stdcall byte counts and the xboxkrnl.h prototypes).
+inline constexpr std::uint32_t kOrdinalNtCreateMutant = 192;               // NTSTATUS NTAPI NtCreateMutant(PHANDLE, POBJECT_ATTRIBUTES, BOOLEAN) @12
+inline constexpr std::uint32_t kOrdinalNtReleaseMutant = 221;              // NTSTATUS NTAPI NtReleaseMutant(HANDLE, PLONG) @8
+inline constexpr std::uint32_t kOrdinalNtCreateEvent = 189;                // NTSTATUS NTAPI NtCreateEvent(PHANDLE, POBJECT_ATTRIBUTES, EVENT_TYPE, BOOLEAN) @16
+inline constexpr std::uint32_t kOrdinalNtSetEvent = 225;                   // NTSTATUS NTAPI NtSetEvent(HANDLE, PLONG) @8
+inline constexpr std::uint32_t kOrdinalNtClearEvent = 186;                 // NTSTATUS NTAPI NtClearEvent(HANDLE) @4
+inline constexpr std::uint32_t kOrdinalNtPulseEvent = 205;                 // NTSTATUS NTAPI NtPulseEvent(HANDLE, PLONG) @8
+inline constexpr std::uint32_t kOrdinalNtYieldExecution = 238;             // NTSTATUS NTAPI NtYieldExecution(void) @0
+inline constexpr std::uint32_t kOrdinalNtWaitForSingleObject = 233;        // NTSTATUS NTAPI NtWaitForSingleObject(HANDLE, BOOLEAN, PLARGE_INTEGER) @12
+inline constexpr std::uint32_t kOrdinalNtWaitForSingleObjectEx = 234;      // NTSTATUS NTAPI NtWaitForSingleObjectEx(HANDLE, BOOLEAN, PLARGE_INTEGER) @16
+inline constexpr std::uint32_t kOrdinalNtWaitForMultipleObjectsEx = 235;   // NTSTATUS NTAPI NtWaitForMultipleObjectsEx(ULONG, PHANDLE, WAIT_TYPE, BOOLEAN, PLARGE_INTEGER) @20
+inline constexpr std::uint32_t kOrdinalRtlInitializeCriticalSection = 291;  // VOID NTAPI RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION) @4
+inline constexpr std::uint32_t kOrdinalRtlEnterCriticalSection = 277;       // VOID NTAPI RtlEnterCriticalSection(PRTL_CRITICAL_SECTION) @4
+inline constexpr std::uint32_t kOrdinalRtlLeaveCriticalSection = 294;       // VOID NTAPI RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION) @4
+inline constexpr std::uint32_t kOrdinalRtlTryEnterCriticalSection = 306;    // BOOLEAN NTAPI RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION) @4
+inline constexpr std::uint32_t kOrdinalRtlNtStatusToDosError = 301;        // ULONG NTAPI RtlNtStatusToDosError(NTSTATUS) @4
+inline constexpr std::uint32_t kOrdinalRtlRaiseException = 302;            // VOID NTAPI RtlRaiseException(PEXCEPTION_RECORD) @4
+inline constexpr std::uint32_t kOrdinalKeGetCurrentThread = 104;           // PRKTHREAD FASTCALL KeGetCurrentThread(void) (no stack args)
+inline constexpr std::uint32_t kOrdinalKeSetBasePriorityThread = 143;      // LONG NTAPI KeSetBasePriorityThread(PRKTHREAD, LONG) @8
+inline constexpr std::uint32_t kOrdinalInterlockedExchange = 54;           // LONG FASTCALL InterlockedExchange(PLONG, LONG) (ECX=ptr, EDX=value, 0 stack bytes)
+inline constexpr std::uint32_t kOrdinalExQueryNonVolatileSetting = 24;     // NTSTATUS NTAPI ExQueryNonVolatileSetting(ULONG, PULONG, PVOID, ULONG, PULONG) @20
+inline constexpr std::uint32_t kOrdinalHalGetInterruptVector = 44;        // VOID NTAPI HalGetInterruptVector(ULONG, PKIRQL, PUCHAR, PUCHAR) @8 (nxdk: 2 args)
+inline constexpr std::uint32_t kOrdinalIoCreateSymbolicLink = 67;         // NTSTATUS NTAPI IoCreateSymbolicLink(PANSI_STRING, PANSI_STRING) @8
+inline constexpr std::uint32_t kOrdinalIoDeleteSymbolicLink = 69;         // NTSTATUS NTAPI IoDeleteSymbolicLink(PANSI_STRING) @4
+inline constexpr std::uint32_t kOrdinalKeInsertQueueDpc = 119;            // BOOLEAN NTAPI KeInsertQueueDpc(PKDPC, PVOID, PVOID) @12
+inline constexpr std::uint32_t kOrdinalKeConnectInterrupt = 98;           // BOOLEAN NTAPI KeConnectInterrupt(PKINTERRUPT) @4
+inline constexpr std::uint32_t kOrdinalKeInitializeInterrupt = 109;       // VOID NTAPI KeInitializeInterrupt(PKINTERRUPT, ...) @28
+inline constexpr std::uint32_t kOrdinalAvGetSavedDataAddress = 1;         // PVOID NTAPI AvGetSavedDataAddress(void) @0
+inline constexpr std::uint32_t kOrdinalAvSetSavedDataAddress = 4;         // VOID NTAPI AvSetSavedDataAddress(PVOID) @4
+inline constexpr std::uint32_t kOrdinalAvSendTVEncoderOption = 2;         // VOID NTAPI AvSendTVEncoderOption(PVOID, ULONG, ULONG, ULONG*) @16
+inline constexpr std::uint32_t kOrdinalAvSetDisplayMode = 3;              // ULONG NTAPI AvSetDisplayMode(PVOID, ULONG, ULONG, ULONG, ULONG, ULONG) @24
+inline constexpr std::uint32_t kOrdinalMmPersistContiguousMemory = 178;   // VOID NTAPI MmPersistContiguousMemory(PVOID, ULONG, BOOLEAN) @12
+inline constexpr std::uint32_t kOrdinalNtCreateSemaphore = 193;           // NTSTATUS NTAPI NtCreateSemaphore(PHANDLE, POBJECT_ATTRIBUTES, LONG, LONG) @16
+inline constexpr std::uint32_t kOrdinalNtReleaseSemaphore = 222;          // NTSTATUS NTAPI NtReleaseSemaphore(HANDLE, ULONG, PLONG) @12
+inline constexpr std::uint32_t kOrdinalNtOpenDirectoryObject = 201;       // NTSTATUS NTAPI NtOpenDirectoryObject(PHANDLE, POBJECT_ATTRIBUTES) @8
+inline constexpr std::uint32_t kOrdinalNtOpenSymbolicLinkObject = 203;    // NTSTATUS NTAPI NtOpenSymbolicLinkObject(PHANDLE, POBJECT_ATTRIBUTES) @8
+inline constexpr std::uint32_t kOrdinalNtQueryDirectoryObject = 208;      // NTSTATUS NTAPI NtQueryDirectoryObject(HANDLE, PVOID, ULONG, BOOLEAN, BOOLEAN, PULONG, PULONG) @24 (7 args)
+inline constexpr std::uint32_t kOrdinalNtQueryFullAttributesFile = 210;   // NTSTATUS NTAPI NtQueryFullAttributesFile(POBJECT_ATTRIBUTES, PFILE_NETWORK_OPEN_INFORMATION) @8
+inline constexpr std::uint32_t kOrdinalNtQueryVolumeInformationFile = 218; // NTSTATUS NTAPI NtQueryVolumeInformationFile(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FS_INFORMATION_CLASS) @20
+inline constexpr std::uint32_t kOrdinalNtSetInformationFile = 226;        // NTSTATUS NTAPI NtSetInformationFile(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS) @20
+inline constexpr std::uint32_t kOrdinalXcSHAInit = 335;                    // VOID NTAPI XcSHAInit(PUCHAR) @4
+inline constexpr std::uint32_t kOrdinalXcSHAUpdate = 336;                  // VOID NTAPI XcSHAUpdate(PUCHAR, PUCHAR, ULONG) @12
+inline constexpr std::uint32_t kOrdinalXcSHAFinal = 337;                   // VOID NTAPI XcSHAFinal(PUCHAR, PUCHAR) @8                   // INT CDECL RtlSnprintf(CHAR*, SIZE_T, CONST CHAR*, ...)
 
 // Hardcoded stock-Xbox KeQueryPerformanceFrequency value (733.33 MHz Pentium
 // III time base, 0x2BB5C755). Games commonly compare against this literal.
@@ -107,6 +152,12 @@ inline constexpr std::uint32_t kOrdinalCairnFramePattern = 402;   // ULONG Cairn
 // DirectSound implementation (which is future work).
 inline constexpr std::uint32_t kOrdinalCairnAudioSubmit = 403;  // ULONG CairnAudioSubmit(const int16_t* pcm, ULONG frames, ULONG sampleRate)
 inline constexpr std::uint32_t kOrdinalCairnAudioTone = 404;    // ULONG CairnAudioTone(ULONG freqHz, ULONG durationMs)
+
+// CAIRNX phase-13 internal ordinal: the return sentinel placed on a created
+// guest thread's initial stack. When EIP reaches kernelTrampolineAddress(398),
+// dispatch() marks the current thread terminated and switches to the next
+// runnable thread. Not a real xboxkrnl export (unused ordinal range >= 398).
+inline constexpr std::uint32_t kOrdinalCairnThreadExit = 398;
 
 // Minimal single-threaded Xbox kernel HLE. The XBE loader patches kernel thunk
 // slots to per-ordinal trampoline addresses; the runtime calls dispatch() when
@@ -155,6 +206,12 @@ public:
     [[nodiscard]] const std::vector<std::string>& logs() const noexcept { return logs_; }
     [[nodiscard]] std::uint32_t droppedLogs() const noexcept { return droppedLogs_; }
     [[nodiscard]] std::uint64_t kernelCalls() const noexcept { return kernelCalls_; }
+    // Phase 13: called by the runtime when the current thread's EIP reaches
+    // the host exit sentinel (the boot/entry thread returned from its entry
+    // point). Terminates the current guest thread and switches to the next
+    // runnable guest thread; returns false when no guest thread can run and
+    // the session should end with ReturnedFromEntry.
+    [[nodiscard]] bool handleThreadReturnAtSentinel();
     [[nodiscard]] std::uint64_t tickCount() const noexcept { return tickCount_; }
     [[nodiscard]] std::size_t activeAllocations() const noexcept { return allocated_.size(); }
 
@@ -182,6 +239,14 @@ public:
     void attachVfs(VirtualFileSystem* vfs);
     [[nodiscard]] VirtualFileSystem* vfs() const noexcept { return vfs_; }
     [[nodiscard]] bool hasVfs() const noexcept { return vfs_ != nullptr; }
+    // Phase 13: NV2A video mode requested through AvSetDisplayMode (0 when
+    // the guest never configured a framebuffer). displayFbAddress() is the
+    // guest RAM offset of the linear framebuffer nxdk's debugPrint draws into.
+    [[nodiscard]] bool displayModeConfigured() const noexcept { return displayModeConfigured_; }
+    [[nodiscard]] std::uint32_t displayFbAddress() const noexcept { return displayFbAddress_; }
+    [[nodiscard]] std::uint32_t displayPitch() const noexcept { return displayPitch_; }
+    [[nodiscard]] std::uint32_t displayFormat() const noexcept { return displayFormat_; }
+    [[nodiscard]] std::uint32_t displayModeWord() const noexcept { return displayMode_; }
     [[nodiscard]] std::uint64_t performanceCounter() const noexcept { return lastPerformanceCounter_; }
     [[nodiscard]] std::uint64_t systemTime() const noexcept { return systemTime_; }
     [[nodiscard]] bool eventState(std::uint32_t eventAddress) const noexcept;
@@ -277,6 +342,51 @@ private:
     std::chrono::steady_clock::time_point perfEpoch_;
     std::uint64_t lastPerformanceCounter_ = 0;
     std::uint32_t currentIrql_ = 0;  // phase 11: IRQL level (0 = PASSIVE_LEVEL)
+    bool displayModeConfigured_ = false;
+    std::uint32_t displayMode_ = 0;
+    std::uint32_t displayFormat_ = 0;
+    std::uint32_t displayPitch_ = 0;
+    std::uint32_t displayFbAddress_ = 0;
+
+    // --- Phase 13: minimal cooperative guest threads ---
+    // nxdk's CRT starts main() on a thread created through
+    // PsCreateSystemThreadEx, then the entry thread waits on its handle.
+    // Each guest thread owns a saved CpuState plus guest KTHREAD/TEB/TLS/stack
+    // memory on the HLE heap. Threads run cooperatively: a kernel wait, sleep
+    // or yield may switch to another runnable thread inside dispatch().
+    struct ThreadState {
+        std::uint32_t handle = 0;       // guest handle (heap-stub object address)
+        std::uint32_t threadId = 0;     // value written to ThreadId out param
+        std::uint32_t kthread = 0;      // guest KTHREAD/ETHREAD object
+        std::uint32_t tlsArray = 0;     // guest TLS pointer array
+        std::uint32_t teb = 0;          // guest FS base (KPCR/TEB page)
+        std::uint32_t stackTop = 0;
+        std::uint32_t stackBottom = 0;
+        CpuState cpu{};
+        bool blocked = false;           // waiting on another thread's handle
+        std::uint32_t waitHandle = 0;   // thread handle the blocked thread waits on
+        bool terminated = false;
+        std::uint32_t exitStatus = 0;
+    };
+
+    void ensureThreadTable();
+    [[nodiscard]] std::size_t findThreadIndexByHandle(std::uint32_t handle) const noexcept;
+    [[nodiscard]] std::size_t findThreadIndexByKthread(std::uint32_t kthread) const noexcept;
+    void saveCurrentThread() noexcept;
+    void loadThread(std::size_t index) noexcept;
+    // Switches to the next runnable thread after the current one. Returns
+    // false when no other thread can run (the caller keeps running).
+    bool switchToRunnableThread(std::size_t skipIndex) noexcept;
+    void terminateCurrentThread(std::uint32_t exitStatus);
+    void wakeThreadsWaitingOn(std::uint32_t handle);
+    [[nodiscard]] bool anyRunnableThread() const noexcept;
+    [[nodiscard]] bool switchToThreadWaitingOn(std::uint32_t handle) noexcept;
+    [[nodiscard]] std::uint32_t currentKthread() const noexcept;
+
+    std::vector<ThreadState> threads_;
+    std::size_t currentThread_ = 0;
+    bool threadsInitialized_ = false;
+    std::uint32_t nextThreadId_ = kTebThreadId + 4U;
 };
 
 }  // namespace cairn

@@ -93,20 +93,22 @@ bool writeInitialTeb(GuestMemory& memory,
     if (!writeZeros(memory, kTebBase, kTebSize, error)) {
         return false;
     }
+    const std::uint32_t tlsArray = kTebBase + kTebTlsArrayOffset;
     const std::uint32_t tlsBlock = kTebBase + kTebTlsBlockOffset;
+    const std::uint32_t threadObject = kTebBase + kTebThreadObjectOffset;
     const std::uint32_t fields[][2] = {
-        {0x00U, 0xFFFFFFFFU},       // ExceptionList: end of SEH chain
-        {0x04U, stackTop},          // StackBase (high address)
-        {0x08U, stackBottom},       // StackLimit (low address)
-        {0x14U, 0U},                // ArbitraryUserPointer
-        {0x18U, kTebBase},          // NT_TIB.Self
-        {0x1CU, kTebBase},          // KPCR self pointer
-        {0x20U, kTebProcessId},     // ClientId.UniqueProcess
-        {0x24U, kTebThreadId},      // ClientId.UniqueThread
-        {0x28U, tlsBlock},          // TLS pointer (CAIRNX brief: FS:[0x28])
-        {0x2CU, tlsBlock},          // NT ThreadLocalStoragePointer mirror
-        {0x30U, 0U},                // PEB pointer (not modelled)
-        {0x34U, 0U},                // LastErrorValue
+        {0x00U, 0xFFFFFFFFU},                 // ExceptionList: end of SEH chain
+        {kFsOffsetTlsArray, tlsArray},        // Xbox FS_STRUCTURE: TLS pointer array
+        {0x08U, stackBottom},                 // legacy NT_TIB.StackLimit
+        {0x14U, 0U},                          // ArbitraryUserPointer
+        {0x18U, kTebBase},                    // legacy NT_TIB.Self
+        {0x1CU, kTebBase},                    // KPCR self pointer
+        {0x20U, kTebProcessId},               // process id
+        {kFsOffsetCurrentIrql, 0U},           // CurrentIrql
+        {kFsOffsetThreadObject, threadObject},// ThreadObject (main KTHREAD)
+        {0x2CU, tlsBlock},                    // legacy TLS pointer mirror
+        {0x30U, 0U},                          // PEB pointer (not modelled)
+        {0x34U, 0U},                          // LastErrorValue
     };
     for (const auto& field : fields) {
         if (!writeGuestU32(memory, kTebBase + field[0], field[1])) {
@@ -114,19 +116,47 @@ bool writeInitialTeb(GuestMemory& memory,
             return false;
         }
     }
+    // Main thread TLS array -> TLS block. TlsData header sits at TLS block - 4
+    // and holds a self-pointer to the block (nxdk WinapiThreadStartup layout;
+    // TlsData is always 12 mod 16 so the block start is 16-byte aligned).
+    if (!writeGuestU32(memory, tlsArray, tlsBlock) ||
+        !writeGuestU32(memory, tlsBlock - 4U, tlsBlock)) {
+        error = "failed to initialize main thread TLS array";
+        return false;
+    }
+    // Main thread KTHREAD (only the fields nxdk reads are populated).
+    const std::uint32_t threadFields[][2] = {
+        {kThreadOffsetStackBase, stackTop},
+        {kThreadOffsetStackLimit, stackBottom},
+        {kThreadOffsetKernelStack, stackTop},
+        {kThreadOffsetTlsData, tlsBlock - 4U},
+        {kThreadOffsetUniqueThread, kTebThreadId},
+    };
+    for (const auto& field : threadFields) {
+        if (!writeGuestU32(memory, threadObject + field[0], field[1])) {
+            error = "failed to initialize main KTHREAD field at " +
+                    hex32(threadObject + field[0]);
+            return false;
+        }
+    }
     return true;
 }
 
-// Phase 11: writes the initial value of a kernel DATA export at its
-// kernelDataAddress() slot. XboxHardwareInfo is a retail-console description
-// (Flags = 0, GPU revision 0xA1, MCPX revision 0xB1) so homebrew that reads
-// it sees a supported retail machine instead of a devkit or arcade flag.
-bool writeKernelDataExport(GuestMemory& memory, std::uint32_t ordinal, std::string& error) {
+// Phase 11/13: writes the initial value of a kernel DATA export at its
+// kernelDataAddress() slot. The guest loads the pointer from its kernel thunk
+// slot and dereferences it as the export's value.
+bool writeKernelDataExport(GuestMemory& memory,
+                           std::uint32_t ordinal,
+                           const std::string& displayName,
+                           std::string& error) {
+    const std::uint32_t address = kernelDataAddress(ordinal);
+    auto fail = [&](const std::string& what) {
+        error = "failed to write kernel data export " + std::to_string(ordinal) + " (" + what + ")";
+        return false;
+    };
     if (ordinal == kOrdinalXboxHardwareInfo) {
-        const std::uint32_t address = kernelDataAddress(ordinal);
-        if (!writeGuestU32(memory, address, 0U)) {  // Flags: 0 = retail, no devkit/arcade flags
-            error = "failed to write XboxHardwareInfo at " + hex32(address);
-            return false;
+        if (!writeGuestU32(memory, address, 0U)) {  // Flags: 0 = retail, no devkit flags
+            return fail("XboxHardwareInfo flags");
         }
         std::array<std::byte, 4> revision{};
         revision[0] = static_cast<std::byte>(0xA1);  // GpuRevision (NV2A A1)
@@ -134,13 +164,70 @@ bool writeKernelDataExport(GuestMemory& memory, std::uint32_t ordinal, std::stri
         revision[2] = std::byte{0};
         revision[3] = std::byte{0};
         if (!memory.write(address + 4U, std::span<const std::byte>(revision.data(), revision.size()))) {
-            error = "failed to write XboxHardwareInfo revisions at " + hex32(address + 4U);
-            return false;
+            return fail("XboxHardwareInfo revisions");
         }
         return true;
     }
-    error = "no kernel data initializer for ordinal " + std::to_string(ordinal);
-    return false;
+    if (ordinal == kOrdinalXeImageFileName) {
+        // ANSI_STRING XeImageFileName = { Length, MaximumLength, Buffer }.
+        std::string path = displayName.empty() ? std::string("default.xbe") : displayName;
+        std::string full = "D:\\" + path;
+        if (full.size() > 250U) {
+            full.resize(250U);
+        }
+        const std::uint32_t length = static_cast<std::uint32_t>(full.size());
+        if (!writeGuestU32(memory, address, (length & 0xFFFFU) | ((length + 1U) << 16)) ||
+            !writeGuestU32(memory, address + 4U, kXeImageFileNameStringAddress)) {
+            return fail("XeImageFileName descriptor");
+        }
+        std::array<std::byte, 256> buffer{};
+        for (std::size_t i = 0; i < full.size(); ++i) {
+            buffer[i] = static_cast<std::byte>(full[i]);
+        }
+        if (!memory.write(kXeImageFileNameStringAddress,
+                          std::span<const std::byte>(buffer.data(), buffer.size()))) {
+            return fail("XeImageFileName string");
+        }
+        return true;
+    }
+    if (ordinal == kOrdinalXboxKrnlVersion) {
+        // Retail 5838 layout: Major=1, Minor=0, Build=5838 (0x16CE) split into
+        // the upper 16 bits. Matches the stock kernel version nxdk expects.
+        if (!writeGuestU32(memory, address, 0x16CE0100U)) {
+            return fail("XboxKrnlVersion");
+        }
+        return true;
+    }
+    if (ordinal == kOrdinalKdDebuggerNotPresent) {
+        return writeGuestU32(memory, address, 1U) ? true : fail("KdDebuggerNotPresent");
+    }
+    if (ordinal == kOrdinalKdDebuggerEnabled) {
+        return writeGuestU32(memory, address, 0U) ? true : fail("KdDebuggerEnabled");
+    }
+    if (ordinal == kOrdinalKeSystemTime || ordinal == kOrdinalKeInterruptTime) {
+        // Deterministic 64-bit 100 ns time values (base 0x01DC000000000000).
+        if (!writeGuestU32(memory, address, 0x00000000U) || !writeGuestU32(memory, address + 4U, 0x01DC0000U)) {
+            return fail("KeSystemTime/KeInterruptTime");
+        }
+        return true;
+    }
+    if (ordinal == kOrdinalKeTickCountData || ordinal == kOrdinalKeTimeIncrement ||
+        ordinal == kOrdinalLaunchDataPage) {
+        return writeGuestU32(memory, address, 0U) ? true : fail("u32 data export");
+    }
+    if (ordinal == kOrdinalKiBugCheckData) {
+        return writeZeros(memory, address, 0x100U, error) ? true : fail("KiBugCheckData");
+    }
+    if (ordinal == kOrdinalMmGlobalData) {
+        return writeZeros(memory, address, 0x40U, error) ? true : fail("MmGlobalData");
+    }
+    // OBJECT_TYPE data exports (ExEventObjectType, PsThreadObjectType, ...):
+    // a small zeroed object type descriptor whose address the guest passes to
+    // ObReferenceObjectByHandle.
+    if (!writeZeros(memory, address, 16U, error)) {
+        return fail("object type");
+    }
+    return true;
 }
 
 bool copyRange(const ByteReader& reader,
@@ -350,7 +437,7 @@ bool loadXbeImage(const ByteReader& reader,
                 // Phase 11: data exports resolve to a readable guest RAM
                 // slot holding the export value (the guest reads/dereferences
                 // the thunk slot as a pointer, it never executes there).
-                if (!writeKernelDataExport(memory, ordinal, error)) {
+                if (!writeKernelDataExport(memory, ordinal, displayName, error)) {
                     return false;
                 }
                 const std::uint32_t dataAddress = kernelDataAddress(ordinal);

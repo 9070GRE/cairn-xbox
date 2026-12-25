@@ -95,6 +95,10 @@ struct CpuState {
     // (EDX:EAX) and advanced by a fixed stride per call so cache ON/OFF runs
     // stay bit-identical and save states replay exactly.
     std::uint64_t tsc = 0x0000000010000000ULL;
+    // Phase 13: per-thread guest stack bounds (low=limit, high=base). Zero means
+    // "use the interpreter's CpuLimits" (main-thread behavior before threads).
+    std::uint32_t stackLow = 0;
+    std::uint32_t stackHigh = 0;
 
     [[nodiscard]] std::uint32_t reg(std::uint32_t index) const noexcept;
     [[nodiscard]] std::uint32_t& reg(std::uint32_t index) noexcept;

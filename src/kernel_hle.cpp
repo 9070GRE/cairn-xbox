@@ -12,6 +12,7 @@
 
 #include "cairn/display.hpp"
 #include "cairn/input.hpp"
+#include "cairn/nv2a.hpp"
 
 namespace cairn {
 
@@ -315,6 +316,113 @@ bool KernelHle::moveGuestMemory(std::uint32_t destination,
     return true;
 }
 
+// --- Phase 13: SHA-1 for the XcSHAInit/XcSHAUpdate/XcSHAFinal kernel exports ---
+// nxdk's rand_s() hashes the 256-byte EEPROM block with these three exports.
+// The guest owns a 116-byte opaque context (xboxkrnl.h: "a pointer to a
+// 116-byte buffer ... storage for the internal state"). We store our own
+// layout inside that buffer:
+//   [0..19]   H0..H4, little-endian 32-bit words
+//   [20..27]  total message bytes, little-endian 64-bit
+//   [28..91]  64-byte partial block buffer
+//   [92..115] reserved (zero)
+// The layout is private to the HLE pair above, so the guest only ever passes
+// the pointer back to us; it never inspects it.
+constexpr std::uint32_t kShaContextSize = 116U;
+
+inline std::uint32_t rotl32(std::uint32_t value, unsigned count) noexcept {
+    return (value << count) | (value >> (32U - count));
+}
+
+void sha1Block(std::uint32_t h[5], const std::uint8_t block[64]) {
+    std::uint32_t w[80];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = (static_cast<std::uint32_t>(block[i * 4]) << 24) |
+               (static_cast<std::uint32_t>(block[i * 4 + 1]) << 16) |
+               (static_cast<std::uint32_t>(block[i * 4 + 2]) << 8) |
+               static_cast<std::uint32_t>(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 80; ++i) {
+        w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+    std::uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+    for (int i = 0; i < 80; ++i) {
+        std::uint32_t f = 0;
+        std::uint32_t k = 0;
+        if (i < 20) {
+            f = (b & c) | (~b & d);
+            k = 0x5A827999U;
+        } else if (i < 40) {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1U;
+        } else if (i < 60) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDCU;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6U;
+        }
+        const std::uint32_t temp = rotl32(a, 5) + f + e + k + w[i];
+        e = d;
+        d = c;
+        c = rotl32(b, 30);
+        b = a;
+        a = temp;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+}
+
+void sha1Process(GuestMemory& memory, std::uint32_t address, std::uint8_t digest[20]) {
+    std::array<std::uint8_t, kShaContextSize> raw{};
+    if (!memory.read(address, std::span<std::byte>(reinterpret_cast<std::byte*>(raw.data()), raw.size()))) {
+        for (int i = 0; i < 20; ++i) {
+            digest[i] = 0;
+        }
+        return;
+    }
+    std::uint32_t h[5];
+    for (int i = 0; i < 5; ++i) {
+        h[i] = static_cast<std::uint32_t>(raw[i * 4]) |
+               (static_cast<std::uint32_t>(raw[i * 4 + 1]) << 8) |
+               (static_cast<std::uint32_t>(raw[i * 4 + 2]) << 16) |
+               (static_cast<std::uint32_t>(raw[i * 4 + 3]) << 24);
+    }
+    std::uint64_t originalTotal = 0;
+    for (int i = 0; i < 8; ++i) {
+        originalTotal |= static_cast<std::uint64_t>(raw[20 + i]) << (8 * i);
+    }
+    // SHA-1 padding: 0x80, zeros to 56 mod 64, then the 64-bit big-endian bit length.
+    std::uint32_t used = static_cast<std::uint32_t>(originalTotal & 63ULL);
+    raw[28 + used] = 0x80;
+    ++used;
+    if (used > 56U) {
+        while (used < 64U) {
+            raw[28 + used] = 0;
+            ++used;
+        }
+        sha1Block(h, raw.data() + 28);
+        used = 0;
+    }
+    while (used < 56U) {
+        raw[28 + used] = 0;
+        ++used;
+    }
+    const std::uint64_t bitLength = originalTotal * 8ULL;
+    for (int i = 0; i < 8; ++i) {
+        raw[28 + 56 + i] = static_cast<std::uint8_t>((bitLength >> (56 - 8 * i)) & 0xFFU);
+    }
+    sha1Block(h, raw.data() + 28);
+    for (int i = 0; i < 5; ++i) {
+        digest[i * 4] = static_cast<std::uint8_t>((h[i] >> 24) & 0xFFU);
+        digest[i * 4 + 1] = static_cast<std::uint8_t>((h[i] >> 16) & 0xFFU);
+        digest[i * 4 + 2] = static_cast<std::uint8_t>((h[i] >> 8) & 0xFFU);
+        digest[i * 4 + 3] = static_cast<std::uint8_t>(h[i] & 0xFFU);
+    }
+}
+
 bool KernelHle::isTrampolineAddress(std::uint32_t address, std::uint32_t& ordinal) noexcept {
     if (address < kTrampolineBase) {
         return false;
@@ -386,6 +494,48 @@ bool KernelHle::isImplementedOrdinal(std::uint32_t ordinal) noexcept {
         case kOrdinalRtlAppendStringToString:
         case kOrdinalRtlFreeAnsiString:
         case kOrdinalRtlSnprintf:
+        case kOrdinalNtCreateMutant:
+        case kOrdinalNtReleaseMutant:
+        case kOrdinalNtCreateEvent:
+        case kOrdinalNtSetEvent:
+        case kOrdinalNtClearEvent:
+        case kOrdinalNtPulseEvent:
+        case kOrdinalNtYieldExecution:
+        case kOrdinalNtWaitForSingleObject:
+        case kOrdinalNtWaitForSingleObjectEx:
+        case kOrdinalNtWaitForMultipleObjectsEx:
+        case kOrdinalRtlInitializeCriticalSection:
+        case kOrdinalRtlEnterCriticalSection:
+        case kOrdinalRtlLeaveCriticalSection:
+        case kOrdinalRtlTryEnterCriticalSection:
+        case kOrdinalRtlNtStatusToDosError:
+        case kOrdinalRtlRaiseException:
+        case kOrdinalKeGetCurrentThread:
+        case kOrdinalKeSetBasePriorityThread:
+        case kOrdinalInterlockedExchange:
+        case kOrdinalExQueryNonVolatileSetting:
+        case kOrdinalHalGetInterruptVector:
+        case kOrdinalIoCreateSymbolicLink:
+        case kOrdinalIoDeleteSymbolicLink:
+        case kOrdinalKeInsertQueueDpc:
+        case kOrdinalKeConnectInterrupt:
+        case kOrdinalKeInitializeInterrupt:
+        case kOrdinalAvGetSavedDataAddress:
+        case kOrdinalAvSetSavedDataAddress:
+        case kOrdinalAvSendTVEncoderOption:
+        case kOrdinalAvSetDisplayMode:
+        case kOrdinalMmPersistContiguousMemory:
+        case kOrdinalNtCreateSemaphore:
+        case kOrdinalNtReleaseSemaphore:
+        case kOrdinalNtOpenDirectoryObject:
+        case kOrdinalNtOpenSymbolicLinkObject:
+        case kOrdinalNtQueryDirectoryObject:
+        case kOrdinalNtQueryFullAttributesFile:
+        case kOrdinalNtQueryVolumeInformationFile:
+        case kOrdinalNtSetInformationFile:
+        case kOrdinalXcSHAInit:
+        case kOrdinalXcSHAUpdate:
+        case kOrdinalXcSHAFinal:
         case kOrdinalXboxHardwareInfo:  // data export (patched by the loader)
         case kOrdinalCairnXidRead:
         case kOrdinalCairnFramePresent:
@@ -1165,10 +1315,189 @@ std::uint32_t KernelHle::queryInformationFileCore(std::uint32_t handle,
     return finish(overflowStatus, data, className);
 }
 
+// --- Phase 13: cooperative guest thread helpers ---
+
+void KernelHle::ensureThreadTable() {
+    if (threadsInitialized_) {
+        return;
+    }
+    threadsInitialized_ = true;
+    ThreadState main;
+    main.handle = 0;
+    main.threadId = kTebThreadId;
+    main.kthread = kTebBase + kTebThreadObjectOffset;
+    main.tlsArray = kTebBase + kTebTlsArrayOffset;
+    main.teb = kTebBase;
+    main.stackTop = kStackTop;
+    main.stackBottom = kStackBottom;
+    main.cpu = cpu_;
+    if (main.cpu.stackHigh <= main.cpu.stackLow) {
+        main.cpu.stackLow = kStackBottom;
+        main.cpu.stackHigh = kStackTop;
+    }
+    threads_.push_back(main);
+    currentThread_ = 0;
+    nextThreadId_ = kTebThreadId + 4U;
+
+    // The XBE loader already populated the main KPCR/TEB and KTHREAD; when
+    // KernelHle is driven directly without it (unit tests), lay the same
+    // fields down once so KeGetCurrentThread()/FS:[4] stay coherent.
+    std::uint32_t threadObjectField = 0;
+    if (!readU32(kTebBase + kFsOffsetThreadObject, threadObjectField) ||
+        threadObjectField != main.kthread) {
+        (void)writeU32(kTebBase + kFsOffsetTlsArray, main.tlsArray);
+        (void)writeU32(kTebBase + kFsOffsetCurrentIrql, 0U);
+        (void)writeU32(kTebBase + kFsOffsetThreadObject, main.kthread);
+        (void)writeU32(kTebBase + kTebTlsArrayOffset, kTebBase + kTebTlsBlockOffset);
+        (void)writeU32(kTebBase + kTebTlsBlockOffset - 4U, kTebBase + kTebTlsBlockOffset);
+        (void)writeU32(main.kthread + kThreadOffsetStackBase, main.stackTop);
+        (void)writeU32(main.kthread + kThreadOffsetStackLimit, main.stackBottom);
+        (void)writeU32(main.kthread + kThreadOffsetKernelStack, main.stackTop);
+        (void)writeU32(main.kthread + kThreadOffsetTlsData, kTebBase + kTebTlsBlockOffset - 4U);
+        (void)writeU32(main.kthread + kThreadOffsetUniqueThread, main.threadId);
+    }
+}
+
+std::size_t KernelHle::findThreadIndexByHandle(std::uint32_t handle) const noexcept {
+    if (handle == 0U) {
+        return static_cast<std::size_t>(-1);
+    }
+    if (handle == 0xFFFFFFFEU) {  // GetCurrentThread() pseudo handle
+        return currentThread_;
+    }
+    for (std::size_t i = 0; i < threads_.size(); ++i) {
+        if (threads_[i].handle == handle) {
+            return i;
+        }
+    }
+    return static_cast<std::size_t>(-1);
+}
+
+std::size_t KernelHle::findThreadIndexByKthread(std::uint32_t kthread) const noexcept {
+    for (std::size_t i = 0; i < threads_.size(); ++i) {
+        if (threads_[i].kthread == kthread) {
+            return i;
+        }
+    }
+    return static_cast<std::size_t>(-1);
+}
+
+void KernelHle::saveCurrentThread() noexcept {
+    if (currentThread_ < threads_.size()) {
+        threads_[currentThread_].cpu = cpu_;
+    }
+}
+
+void KernelHle::loadThread(std::size_t index) noexcept {
+    if (index < threads_.size()) {
+        currentThread_ = index;
+        cpu_ = threads_[index].cpu;
+        cpu_.fsBase = threads_[index].teb;
+    }
+}
+
+bool KernelHle::switchToRunnableThread(std::size_t skipIndex) noexcept {
+    const std::size_t count = threads_.size();
+    if (count == 0) {
+        return false;
+    }
+    for (std::size_t offset = 1; offset < count; ++offset) {
+        const std::size_t idx = (currentThread_ + offset) % count;
+        if (idx == skipIndex) {
+            continue;
+        }
+        if (!threads_[idx].terminated && !threads_[idx].blocked) {
+            saveCurrentThread();
+            loadThread(idx);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool KernelHle::anyRunnableThread() const noexcept {
+    for (const ThreadState& thread : threads_) {
+        if (!thread.terminated && !thread.blocked) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool KernelHle::switchToThreadWaitingOn(std::uint32_t handle) noexcept {
+    for (std::size_t i = 0; i < threads_.size(); ++i) {
+        if (i != currentThread_ && threads_[i].handle == handle && threads_[i].blocked) {
+            return false;
+        }
+    }
+    const std::size_t idx = findThreadIndexByHandle(handle);
+    if (idx == static_cast<std::size_t>(-1) || idx == currentThread_) {
+        return false;
+    }
+    return true;
+}
+
+bool KernelHle::handleThreadReturnAtSentinel() {
+    ensureThreadTable();
+    terminateCurrentThread(cpu_.eax);
+    if (switchToRunnableThread(static_cast<std::size_t>(-1))) {
+        return true;
+    }
+    // No other runnable thread: if every remaining thread is blocked, the
+    // program has effectively halted (deadlock); report as not runnable.
+    return false;
+}
+
+std::uint32_t KernelHle::currentKthread() const noexcept {
+    if (currentThread_ < threads_.size()) {
+        return threads_[currentThread_].kthread;
+    }
+    return kTebBase + kTebThreadObjectOffset;
+}
+
+void KernelHle::terminateCurrentThread(std::uint32_t exitStatus) {
+    if (threads_.empty() || currentThread_ >= threads_.size()) {
+        return;
+    }
+    ThreadState& me = threads_[currentThread_];
+    me.terminated = true;
+    me.blocked = false;
+    me.waitHandle = 0;
+    me.exitStatus = exitStatus;
+    me.cpu = cpu_;
+    (void)writeU8(me.kthread + kThreadOffsetHasTerminated, 1U);
+    (void)writeU32(me.kthread + kThreadOffsetUniqueThread, me.threadId);
+    (void)writeU32(me.kthread + 0x118U, exitStatus);  // ETHREAD.ExitStatus (0x108 + 0x10)
+    // Threads waiting on this thread's handle are released with STATUS_SUCCESS
+    // (their saved EAX was already set when the wait call was dispatched).
+    for (ThreadState& thread : threads_) {
+        if (!thread.terminated && thread.blocked && thread.waitHandle == me.handle) {
+            thread.blocked = false;
+            thread.waitHandle = 0;
+        }
+    }
+    addLog("[HLE] guest thread terminated (tid=" + std::to_string(me.threadId) + ", status=" +
+           hex32(exitStatus) + ")");
+}
+
 KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
     DispatchResult result;
     ++kernelCalls_;
     ++tickCount_;
+    ensureThreadTable();
+
+    if (ordinal == kOrdinalCairnThreadExit) {
+        // A created guest thread returned from its startup routine: mark it
+        // terminated and resume the next runnable thread (usually the waiter).
+        const std::uint32_t status = cpu_.eax;
+        terminateCurrentThread(status);
+        if (switchToRunnableThread(static_cast<std::size_t>(-1))) {
+            return result;
+        }
+        result.exit = ExitReason::Halted;
+        result.error.clear();
+        return result;
+    }
 
     const std::uint32_t esp = cpu_.esp;
     std::uint32_t returnAddress = 0;
@@ -1539,6 +1868,11 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                    ") -> STATUS_SUCCESS (non-blocking stub, advanced " +
                    std::to_string(delta100ns / 10000ULL) + " ms)");
             finishStdCall(esp, returnAddress, 12, kStatusSuccess);
+            // Phase 13: cooperatively yield to another runnable guest thread
+            // (Sleep() in nxdk goes through KeDelayExecutionThread).
+            if (switchToRunnableThread(static_cast<std::size_t>(-1))) {
+                return result;
+            }
             return result;
         }
         case kOrdinalKeQueryPerformanceCounter: {
@@ -1736,6 +2070,29 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 finishStdCall(esp, returnAddress, 32, status);
                 return result;
             };
+            if (handle == 1U || handle == 2U) {
+                // Phase 13: nxdk's console stdout (1) / stderr (2). printf-based
+                // homebrew writes here; surface the text as HLE output lines.
+                if (length == 0) {
+                    const std::uint32_t status = complete(kStatusSuccess, 0);
+                    return finishWrite(status, 0);
+                }
+                std::string text;
+                text.reserve(length);
+                for (std::uint32_t i = 0; i < length; ++i) {
+                    std::uint8_t ch = 0;
+                    if (!readU8(buffer + i, ch)) {
+                        const std::uint32_t status = complete(kStatusAccessViolation, 0);
+                        return finishWrite(status, 0);
+                    }
+                    if (ch != 0) {
+                        text.push_back(static_cast<char>(ch));
+                    }
+                }
+                addDbgPrintOutput(text);
+                const std::uint32_t status = complete(kStatusSuccess, length);
+                return finishWrite(status, length);
+            }
             if (vfs_ == nullptr || !vfs_->isOpen(handle)) {
                 const std::uint32_t status = complete(kStatusInvalidHandle, 0);
                 return finishWrite(status, 0);
@@ -1809,6 +2166,10 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             }
             std::uint32_t status = kStatusInvalidHandle;
             if (vfs_ != nullptr && vfs_->close(handle) == VfsStatus::Ok) {
+                status = kStatusSuccess;
+            } else if (freeHeap(handle)) {
+                // Phase 13: kernel object handles (mutant/semaphore/event stubs)
+                // are small heap-allocated objects, so NtClose releases them.
                 status = kStatusSuccess;
             }
             addLog("[FILE] NtClose(" + hex32(handle) + ") -> " + ntStatusText(status));
@@ -2271,6 +2632,28 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 return result;
             }
             (void)objectType;
+            // Phase 13: thread handles resolve to their guest KTHREAD/ETHREAD
+            // object (nxdk GetExitCodeThread / GetThreadId dereference it).
+            const std::size_t threadIndex = findThreadIndexByHandle(handle);
+            if (threadIndex != static_cast<std::size_t>(-1)) {
+                if (returnedObject == 0) {
+                    // Optional-ish out pointer given as NULL: report an access
+                    // violation instead of faulting the whole emulator.
+                    addLog("[HLE] ObReferenceObjectByHandle(" + hex32(handle) +
+                           ") -> STATUS_ACCESS_VIOLATION (NULL out pointer)");
+                    finishStdCall(esp, returnAddress, 12, kStatusAccessViolation);
+                    return result;
+                }
+                if (!writeU32(returnedObject, threads_[threadIndex].kthread)) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "ObReferenceObjectByHandle: output pointer out of bounds";
+                    return result;
+                }
+                addLog("[HLE] ObReferenceObjectByHandle(" + hex32(handle) + ") -> thread " +
+                       hex32(threads_[threadIndex].kthread));
+                finishStdCall(esp, returnAddress, 12, kStatusSuccess);
+                return result;
+            }
             addLog("[HLE] ObReferenceObjectByHandle(" + hex32(handle) +
                    ") -> STATUS_NOT_SUPPORTED (no object manager)");
             finishStdCall(esp, returnAddress, 12, kStatusNotSupported);
@@ -2302,30 +2685,98 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 return result;
             }
             (void)extensionSize;
-            (void)stackSize;
-            (void)tlsSize;
             (void)createSuspended;
             (void)debuggerThread;
-            (void)systemRoutine;
-            if (threadHandlePtr == 0) {
-                addLog("[HLE] PsCreateSystemThreadEx(ThreadHandle=NULL) -> STATUS_INVALID_PARAMETER");
+            if (threadHandlePtr == 0 || startRoutine == 0) {
+                addLog("[HLE] PsCreateSystemThreadEx(invalid args) -> STATUS_INVALID_PARAMETER");
                 finishStdCall(esp, returnAddress, 40, kStatusInvalidParameter);
                 return result;
             }
-            // Safe non-blocking stub: hand back a pseudo handle and thread id
-            // but do not schedule a guest thread yet (single-threaded HLE).
-            constexpr std::uint32_t kStubThreadHandle = 0xFFFFF001U;
-            const std::uint32_t stubThreadId = kTebThreadId + 1U;
-            if (!writeU32(threadHandlePtr, kStubThreadHandle) ||
-                (threadIdPtr != 0 && !writeU32(threadIdPtr, stubThreadId))) {
+            // Phase 13: cooperative guest thread. Allocate the guest stack,
+            // KTHREAD/ETHREAD object, TlsData block, TLS pointer array, its own
+            // KPCR/TEB page and a stub handle object on the HLE heap.
+            std::uint32_t effectiveStack = stackSize != 0 ? stackSize : 0x10000U;
+            effectiveStack = std::max<std::uint32_t>(effectiveStack, 0x2000U);
+            effectiveStack = std::min<std::uint32_t>(effectiveStack, 0x100000U);
+            effectiveStack = (effectiveStack + 0xFFFU) & ~0xFFFU;
+            const std::uint32_t stackBottom =
+                allocateHeap(effectiveStack, 16U, heapBase_, heapLimit_);
+            const std::uint32_t kthread =
+                allocateHeap(kThreadObjectSize, 16U, heapBase_, heapLimit_);
+            const std::uint32_t tlsAlloc =
+                allocateHeap(tlsSize + 0x30U, 16U, heapBase_, heapLimit_);
+            const std::uint32_t tlsArray = allocateHeap(0x10U, 16U, heapBase_, heapLimit_);
+            const std::uint32_t teb = allocateHeap(kTebSize, kTebSize, heapBase_, heapLimit_);
+            const std::uint32_t handle =
+                allocateHeap(8U, kDefaultPoolAlignment, heapBase_, heapLimit_);
+            if (stackBottom == 0 || kthread == 0 || tlsAlloc == 0 || tlsArray == 0 ||
+                teb == 0 || handle == 0) {
+                addLog("[HLE] PsCreateSystemThreadEx: out of HLE heap");
+                finishStdCall(esp, returnAddress, 40, kStatusNoMemory);
+                return result;
+            }
+            const std::uint32_t stackTop = (stackBottom + effectiveStack) & ~0xFU;
+            const std::uint32_t tlsData = tlsAlloc + 12U;   // 12 mod 16 (xbox ABI)
+            const std::uint32_t tlsBlock = tlsAlloc + 16U;  // 16-byte aligned data
+            const std::uint32_t threadId = nextThreadId_;
+            nextThreadId_ += 4U;
+            (void)writeU32(tlsData, tlsBlock);  // TlsData[0] = self (nxdk layout)
+            (void)writeU32(tlsArray, tlsBlock);
+            (void)writeU32(teb + 0x00U, 0xFFFFFFFFU);
+            (void)writeU32(teb + kFsOffsetTlsArray, tlsArray);
+            (void)writeU32(teb + 0x18U, teb);
+            (void)writeU32(teb + 0x1CU, teb);
+            (void)writeU32(teb + 0x20U, kTebProcessId);
+            (void)writeU32(teb + kFsOffsetCurrentIrql, 0U);
+            (void)writeU32(teb + kFsOffsetThreadObject, kthread);
+            (void)writeU32(teb + 0x2CU, tlsBlock);
+            (void)writeU32(kthread + kThreadOffsetStackBase, stackTop);
+            (void)writeU32(kthread + kThreadOffsetStackLimit, stackBottom);
+            (void)writeU32(kthread + kThreadOffsetKernelStack, stackTop);
+            (void)writeU32(kthread + kThreadOffsetTlsData, tlsData);
+            (void)writeU32(kthread + kThreadOffsetUniqueThread, threadId);
+            std::uint32_t initialEsp = (stackTop - 0x10U) & ~0xFU;
+            if (!writeU32(initialEsp, kernelTrampolineAddress(kOrdinalCairnThreadExit))) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "PsCreateSystemThreadEx: thread stack write failed";
+                return result;
+            }
+            std::uint32_t entryPoint = startRoutine;
+            if (systemRoutine != 0) {
+                (void)writeU32(initialEsp + 4U, startRoutine);
+                (void)writeU32(initialEsp + 8U, startContext);
+                entryPoint = systemRoutine;
+            } else {
+                (void)writeU32(initialEsp + 4U, startContext);
+            }
+            ThreadState thread;
+            thread.handle = handle;
+            thread.threadId = threadId;
+            thread.kthread = kthread;
+            thread.tlsArray = tlsArray;
+            thread.teb = teb;
+            thread.stackTop = stackTop;
+            thread.stackBottom = stackBottom;
+            thread.cpu = CpuState{};
+            thread.cpu.eip = entryPoint;
+            thread.cpu.esp = initialEsp;
+            thread.cpu.eflags = 0x00000202U;
+            thread.cpu.fsBase = teb;
+            thread.cpu.fs = 0x0038U;
+            thread.cpu.stackLow = stackBottom;
+            thread.cpu.stackHigh = stackTop;
+            threads_.push_back(thread);
+            if (!writeU32(threadHandlePtr, handle) ||
+                (threadIdPtr != 0 && !writeU32(threadIdPtr, threadId))) {
                 result.exit = ExitReason::MemoryFault;
                 result.error = "PsCreateSystemThreadEx: output pointer out of bounds at " +
                                hex32(threadHandlePtr);
                 return result;
             }
             addLog("[HLE] PsCreateSystemThreadEx(start=" + hex32(startRoutine) + ", ctx=" +
-                   hex32(startContext) + ") -> handle=" + hex32(kStubThreadHandle) +
-                   " tid=" + std::to_string(stubThreadId) + " (stub: thread not scheduled)");
+                   hex32(startContext) + ", sys=" + hex32(systemRoutine) + ") -> handle=" +
+                   hex32(handle) + " tid=" + std::to_string(threadId) +
+                   " stack=" + hex32(stackBottom) + ".." + hex32(stackTop));
             finishStdCall(esp, returnAddress, 40, kStatusSuccess);
             return result;
         }
@@ -2335,7 +2786,11 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
                 return result;
             }
             addLog("[HLE] PsTerminateSystemThread(status=" + hex32(status) +
-                   ") -> halted (single-thread HLE)");
+                   ") -> thread terminated");
+            terminateCurrentThread(status);
+            if (switchToRunnableThread(static_cast<std::size_t>(-1))) {
+                return result;
+            }
             result.exit = ExitReason::Halted;
             result.error.clear();
             return result;
@@ -2764,6 +3219,642 @@ KernelHle::DispatchResult KernelHle::dispatch(std::uint32_t ordinal) {
             addLog("[AUDIO] CairnAudioTone(freq=" + std::to_string(freq) + " Hz, ms=" +
                    std::to_string(duration) + ") -> " + std::to_string(written) + " frames");
             finishStdCall(esp, returnAddress, 8, static_cast<std::uint32_t>(written));
+            return result;
+        }
+        case kOrdinalNtCreateMutant: {
+            std::uint32_t handlePtr = 0;
+            std::uint32_t objectAttributes = 0;
+            std::uint32_t initialOwner = 0;
+            if (!readArg(0, handlePtr) || !readArg(1, objectAttributes) || !readArg(2, initialOwner)) {
+                return result;
+            }
+            if (handlePtr == 0) {
+                finishStdCall(esp, returnAddress, 12, kStatusAccessViolation);
+                return result;
+            }
+            const std::uint32_t handle = allocateHeap(8U, kDefaultPoolAlignment, heapBase_, heapLimit_);
+            if (handle == 0 || !writeU32(handlePtr, handle)) {
+                finishStdCall(esp, returnAddress, 12, handle == 0 ? kStatusNoMemory : kStatusAccessViolation);
+                return result;
+            }
+            addLog("[HLE] NtCreateMutant(owner=" + std::to_string(initialOwner) + ") -> handle " + hex32(handle));
+            finishStdCall(esp, returnAddress, 12, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalXcSHAInit: {
+            std::uint32_t context = 0;
+            if (!readArg(0, context)) {
+                return result;
+            }
+            std::array<std::uint8_t, kShaContextSize> raw{};
+            const std::uint32_t initial[5] = {0x67452301U, 0xEFCDAB89U, 0x98BADCFEU, 0x10325476U, 0xC3D2E1F0U};
+            for (int i = 0; i < 5; ++i) {
+                raw[i * 4] = static_cast<std::uint8_t>(initial[i] & 0xFFU);
+                raw[i * 4 + 1] = static_cast<std::uint8_t>((initial[i] >> 8) & 0xFFU);
+                raw[i * 4 + 2] = static_cast<std::uint8_t>((initial[i] >> 16) & 0xFFU);
+                raw[i * 4 + 3] = static_cast<std::uint8_t>((initial[i] >> 24) & 0xFFU);
+            }
+            if (!memory_.write(context, std::span<const std::byte>(reinterpret_cast<const std::byte*>(raw.data()), raw.size()))) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "XcSHAInit: context out of bounds at " + hex32(context);
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 4, 0);
+            return result;
+        }
+        case kOrdinalXcSHAUpdate: {
+            std::uint32_t context = 0, input = 0, length = 0;
+            if (!readArg(0, context) || !readArg(1, input) || !readArg(2, length)) {
+                return result;
+            }
+            std::array<std::uint8_t, kShaContextSize> raw{};
+            if (!memory_.read(context, std::span<std::byte>(reinterpret_cast<std::byte*>(raw.data()), raw.size()))) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "XcSHAUpdate: context out of bounds at " + hex32(context);
+                return result;
+            }
+            std::uint32_t h[5];
+            for (int i = 0; i < 5; ++i) {
+                h[i] = static_cast<std::uint32_t>(raw[i * 4]) |
+                       (static_cast<std::uint32_t>(raw[i * 4 + 1]) << 8) |
+                       (static_cast<std::uint32_t>(raw[i * 4 + 2]) << 16) |
+                       (static_cast<std::uint32_t>(raw[i * 4 + 3]) << 24);
+            }
+            std::uint64_t total = 0;
+            for (int i = 0; i < 8; ++i) {
+                total |= static_cast<std::uint64_t>(raw[20 + i]) << (8 * i);
+            }
+            std::uint32_t used = static_cast<std::uint32_t>(total % 64ULL);
+            for (std::uint32_t i = 0; i < length; ++i) {
+                std::uint8_t byte = 0;
+                if (!memory_.read(input + i, std::span<std::byte>(reinterpret_cast<std::byte*>(&byte), 1))) {
+                    result.exit = ExitReason::MemoryFault;
+                    result.error = "XcSHAUpdate: input out of bounds at " + hex32(input + i);
+                    return result;
+                }
+                raw[28 + used] = byte;
+                ++used;
+                ++total;
+                if (used == 64U) {
+                    sha1Block(h, raw.data() + 28);
+                    used = 0;
+                }
+            }
+            for (int i = 0; i < 5; ++i) {
+                raw[i * 4] = static_cast<std::uint8_t>(h[i] & 0xFFU);
+                raw[i * 4 + 1] = static_cast<std::uint8_t>((h[i] >> 8) & 0xFFU);
+                raw[i * 4 + 2] = static_cast<std::uint8_t>((h[i] >> 16) & 0xFFU);
+                raw[i * 4 + 3] = static_cast<std::uint8_t>((h[i] >> 24) & 0xFFU);
+            }
+            for (int i = 0; i < 8; ++i) {
+                raw[20 + i] = static_cast<std::uint8_t>((total >> (8 * i)) & 0xFFU);
+            }
+            if (!memory_.write(context, std::span<const std::byte>(reinterpret_cast<const std::byte*>(raw.data()), raw.size()))) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "XcSHAUpdate: context write out of bounds";
+                return result;
+            }
+            addLog("[HLE] XcSHAUpdate(len=" + std::to_string(length) + ")");
+            finishStdCall(esp, returnAddress, 12, 0);
+            return result;
+        }
+        case kOrdinalXcSHAFinal: {
+            std::uint32_t context = 0, digestPtr = 0;
+            if (!readArg(0, context) || !readArg(1, digestPtr)) {
+                return result;
+            }
+            std::uint8_t digest[20] = {};
+            sha1Process(memory_, context, digest);
+            if (!memory_.write(digestPtr, std::span<const std::byte>(reinterpret_cast<const std::byte*>(digest), sizeof(digest)))) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "XcSHAFinal: digest out of bounds at " + hex32(digestPtr);
+                return result;
+            }
+            addLog("[HLE] XcSHAFinal -> " + hex32(static_cast<std::uint32_t>(digest[0]) | (digest[1] << 8) | (digest[2] << 16) | (static_cast<std::uint32_t>(digest[3]) << 24)));
+            finishStdCall(esp, returnAddress, 8, 0);
+            return result;
+        }
+        case kOrdinalExQueryNonVolatileSetting: {
+            std::uint32_t index = 0, typePtr = 0, valuePtr = 0, valueLength = 0, resultLengthPtr = 0;
+            if (!readArg(0, index) || !readArg(1, typePtr) || !readArg(2, valuePtr) ||
+                !readArg(3, valueLength) || !readArg(4, resultLengthPtr)) {
+                return result;
+            }
+            if (index != 0xFFFFU) {
+                addLog("[HLE] ExQueryNonVolatileSetting(" + hex32(index) + ") -> STATUS_OBJECT_NAME_NOT_FOUND");
+                finishStdCall(esp, returnAddress, 20, kStatusObjectNameNotFound);
+                return result;
+            }
+            // 0xFFFF asks for the raw 256-byte EEPROM block. nxdk's rand_s()
+            // hashes it as entropy, so return a deterministic all-zero block.
+            const std::uint32_t written = std::min<std::uint32_t>(valueLength, 256U);
+            if (!writeZeros(valuePtr, written) ||
+                (typePtr != 0 && !writeU32(typePtr, 3U)) ||  // REG_BINARY
+                !writeU32(resultLengthPtr, written)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "ExQueryNonVolatileSetting: output out of bounds";
+                return result;
+            }
+            addLog("[HLE] ExQueryNonVolatileSetting(0xFFFF) -> " + std::to_string(written) + " bytes (stub EEPROM)");
+            finishStdCall(esp, returnAddress, 20, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalKeGetCurrentThread: {
+            const std::uint32_t kthread = currentKthread();
+            addLog("[HLE] KeGetCurrentThread() -> " + hex32(kthread));
+            finishStdCall(esp, returnAddress, 0, kthread);
+            return result;
+        }
+        case kOrdinalInterlockedExchange: {
+            // FASTCALL: ECX = PLONG Target, EDX = LONG Value, no stack args.
+            const std::uint32_t target = cpu_.ecx;
+            const std::uint32_t value = cpu_.edx;
+            std::uint32_t previous = 0;
+            if (target == 0 || !readU32(target, previous) || !writeU32(target, value)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "InterlockedExchange: target out of bounds at " + hex32(target);
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 0, previous);
+            return result;
+        }
+        case kOrdinalRtlInitializeCriticalSection: {
+            std::uint32_t section = 0;
+            if (!readArg(0, section)) {
+                return result;
+            }
+            // Xbox RTL_CRITICAL_SECTION is 24 bytes (DISPATCHER_HEADER + counts).
+            // Single-CPU cooperative threads never preempt inside the section,
+            // so zero-initializing it is a faithful non-contended lock.
+            if (section != 0) {
+                (void)writeZeros(section, 24U);
+            }
+            addLog("[HLE] RtlInitializeCriticalSection(" + hex32(section) + ")");
+            finishStdCall(esp, returnAddress, 4, 0);
+            return result;
+        }
+        case kOrdinalRtlEnterCriticalSection: {
+            std::uint32_t section = 0;
+            if (!readArg(0, section)) {
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 4, 0);
+            return result;
+        }
+        case kOrdinalRtlLeaveCriticalSection: {
+            std::uint32_t section = 0;
+            if (!readArg(0, section)) {
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 4, 0);
+            return result;
+        }
+        case kOrdinalRtlTryEnterCriticalSection: {
+            std::uint32_t section = 0;
+            if (!readArg(0, section)) {
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 4, 1);
+            return result;
+        }
+        case kOrdinalRtlNtStatusToDosError: {
+            std::uint32_t status = 0;
+            if (!readArg(0, status)) {
+                return result;
+            }
+            std::uint32_t dosError = 317U;  // ERROR_MR_MID_NOT_FOUND
+            switch (status) {
+                case kStatusSuccess: dosError = 0U; break;
+                case kStatusObjectNameNotFound: dosError = 2U; break;
+                case kStatusAccessViolation:
+                case kStatusAccessDenied: dosError = 5U; break;
+                case kStatusInvalidHandle: dosError = 6U; break;
+                case kStatusNoMemory: dosError = 8U; break;
+                case kStatusInvalidParameter: dosError = 87U; break;
+                case kStatusObjectNameCollision: dosError = 183U; break;
+                case kStatusNotSupported: dosError = 50U; break;
+                default: break;
+            }
+            finishStdCall(esp, returnAddress, 4, dosError);
+            return result;
+        }
+        case kOrdinalRtlRaiseException: {
+            std::uint32_t record = 0;
+            if (!readArg(0, record)) {
+                return result;
+            }
+            addLog("[HLE] RtlRaiseException(" + hex32(record) +
+                   ") -> SEH dispatch not implemented");
+            result.exit = ExitReason::UnimplementedKernelCall;
+            result.error = "RtlRaiseException: SEH exception dispatch is not implemented";
+            return result;
+        }
+        case kOrdinalNtCreateEvent: {
+            std::uint32_t handlePtr = 0, objectAttributes = 0, eventType = 0, initialState = 0;
+            if (!readArg(0, handlePtr) || !readArg(1, objectAttributes) ||
+                !readArg(2, eventType) || !readArg(3, initialState)) {
+                return result;
+            }
+            (void)objectAttributes;
+            const std::uint32_t handle = allocateHeap(16U, kDefaultPoolAlignment, heapBase_, heapLimit_);
+            if (handle == 0 || handlePtr == 0 || !writeU32(handlePtr, handle)) {
+                finishStdCall(esp, returnAddress, 16,
+                              handle == 0 ? kStatusNoMemory : kStatusAccessViolation);
+                return result;
+            }
+            (void)writeU8(handle, static_cast<std::uint8_t>(eventType & 0xFFU));
+            (void)writeU32(handle + 4U, initialState != 0 ? 1U : 0U);
+            events_[handle] = (initialState != 0);
+            addLog("[HLE] NtCreateEvent(type=" + std::to_string(eventType) + ", state=" +
+                   std::to_string(initialState) + ") -> handle " + hex32(handle));
+            finishStdCall(esp, returnAddress, 16, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalNtSetEvent: {
+            std::uint32_t handle = 0, prevStatePtr = 0;
+            if (!readArg(0, handle) || !readArg(1, prevStatePtr)) {
+                return result;
+            }
+            const bool previous = eventState(handle);
+            events_[handle] = true;
+            if (prevStatePtr != 0) {
+                (void)writeU32(prevStatePtr, previous ? 1U : 0U);
+            }
+            addLog("[HLE] NtSetEvent(" + hex32(handle) + ") -> " + (previous ? "1" : "0"));
+            finishStdCall(esp, returnAddress, 8, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalNtClearEvent: {
+            std::uint32_t handle = 0;
+            if (!readArg(0, handle)) {
+                return result;
+            }
+            events_[handle] = false;
+            addLog("[HLE] NtClearEvent(" + hex32(handle) + ")");
+            finishStdCall(esp, returnAddress, 4, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalNtPulseEvent: {
+            std::uint32_t handle = 0, prevStatePtr = 0;
+            if (!readArg(0, handle) || !readArg(1, prevStatePtr)) {
+                return result;
+            }
+            const bool previous = eventState(handle);
+            events_[handle] = false;
+            if (prevStatePtr != 0) {
+                (void)writeU32(prevStatePtr, previous ? 1U : 0U);
+            }
+            addLog("[HLE] NtPulseEvent(" + hex32(handle) + ") -> " + (previous ? "1" : "0"));
+            finishStdCall(esp, returnAddress, 8, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalNtReleaseMutant: {
+            std::uint32_t handle = 0, prevCountPtr = 0;
+            if (!readArg(0, handle) || !readArg(1, prevCountPtr)) {
+                return result;
+            }
+            if (prevCountPtr != 0) {
+                (void)writeU32(prevCountPtr, 0U);
+            }
+            addLog("[HLE] NtReleaseMutant(" + hex32(handle) + ")");
+            finishStdCall(esp, returnAddress, 8, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalNtCreateSemaphore: {
+            std::uint32_t handlePtr = 0, objectAttributes = 0, initialCount = 0, limit = 0;
+            if (!readArg(0, handlePtr) || !readArg(1, objectAttributes) ||
+                !readArg(2, initialCount) || !readArg(3, limit)) {
+                return result;
+            }
+            (void)objectAttributes;
+            const std::uint32_t handle = allocateHeap(16U, kDefaultPoolAlignment, heapBase_, heapLimit_);
+            if (handle == 0 || handlePtr == 0 || !writeU32(handlePtr, handle)) {
+                finishStdCall(esp, returnAddress, 16,
+                              handle == 0 ? kStatusNoMemory : kStatusAccessViolation);
+                return result;
+            }
+            (void)writeU32(handle, initialCount);
+            (void)writeU32(handle + 4U, limit);
+            addLog("[HLE] NtCreateSemaphore(count=" + std::to_string(initialCount) + ", limit=" +
+                   std::to_string(limit) + ") -> handle " + hex32(handle));
+            finishStdCall(esp, returnAddress, 16, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalNtReleaseSemaphore: {
+            std::uint32_t handle = 0, releaseCount = 0, prevCountPtr = 0;
+            if (!readArg(0, handle) || !readArg(1, releaseCount) || !readArg(2, prevCountPtr)) {
+                return result;
+            }
+            if (prevCountPtr != 0) {
+                (void)writeU32(prevCountPtr, 0U);
+            }
+            finishStdCall(esp, returnAddress, 12, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalNtWaitForSingleObject: {
+            std::uint32_t handle = 0, alertable = 0, timeoutPtr = 0;
+            if (!readArg(0, handle) || !readArg(1, alertable) || !readArg(2, timeoutPtr)) {
+                return result;
+            }
+            (void)alertable;
+            (void)timeoutPtr;
+            const std::size_t target = findThreadIndexByHandle(handle);
+            if (target == static_cast<std::size_t>(-1)) {
+                // Files, events and unknown stub handles are already signaled
+                // in this synchronous HLE.
+                addLog("[HLE] NtWaitForSingleObject(" + hex32(handle) + ") -> success (non-thread)");
+                finishStdCall(esp, returnAddress, 12, kStatusSuccess);
+                return result;
+            }
+            if (target == currentThread_ || threads_[target].terminated) {
+                addLog("[HLE] NtWaitForSingleObject(" + hex32(handle) + ") -> success (immediate)");
+                finishStdCall(esp, returnAddress, 12, kStatusSuccess);
+                if (target == currentThread_ && switchToRunnableThread(static_cast<std::size_t>(-1))) {
+                    return result;
+                }
+                return result;
+            }
+            // Block the current thread until the target terminates, then run
+            // the target thread immediately (cooperative hand-off).
+            addLog("[HLE] NtWaitForSingleObject(" + hex32(handle) + ") -> block thread " +
+                   std::to_string(threads_[currentThread_].threadId) + ", switch to " +
+                   std::to_string(threads_[target].threadId));
+            finishStdCall(esp, returnAddress, 12, kStatusSuccess);
+            threads_[currentThread_].cpu = cpu_;
+            threads_[currentThread_].blocked = true;
+            threads_[currentThread_].waitHandle = handle;
+            if (!threads_[target].blocked) {
+                currentThread_ = target;
+                cpu_ = threads_[target].cpu;
+                return result;
+            }
+            if (switchToRunnableThread(target)) {
+                return result;
+            }
+            result.exit = ExitReason::Halted;
+            result.error = "all guest threads are blocked";
+            return result;
+        }
+        case kOrdinalNtYieldExecution: {
+            // Yield to the next runnable thread when one exists.
+            finishStdCall(esp, returnAddress, 0, 0);
+            (void)switchToRunnableThread(static_cast<std::size_t>(-1));
+            return result;
+        }
+        case kOrdinalKeSetBasePriorityThread: {
+            std::uint32_t thread = 0, priority = 0;
+            if (!readArg(0, thread) || !readArg(1, priority)) {
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 8, 0);
+            return result;
+        }
+        case kOrdinalNtWaitForSingleObjectEx: {
+            std::uint32_t handle = 0, alertable = 0, timeoutPtr = 0, extra = 0;
+            if (!readArg(0, handle) || !readArg(1, alertable) || !readArg(2, timeoutPtr) ||
+                !readArg(3, extra)) {
+                return result;
+            }
+            (void)alertable;
+            (void)timeoutPtr;
+            (void)extra;
+            addLog("[HLE] NtWaitForSingleObjectEx(" + hex32(handle) + ") -> success (stub)");
+            finishStdCall(esp, returnAddress, 16, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalNtWaitForMultipleObjectsEx: {
+            std::uint32_t count = 0, handles = 0, waitType = 0, alertable = 0, timeoutPtr = 0;
+            if (!readArg(0, count) || !readArg(1, handles) || !readArg(2, waitType) ||
+                !readArg(3, alertable) || !readArg(4, timeoutPtr)) {
+                return result;
+            }
+            addLog("[HLE] NtWaitForMultipleObjectsEx(count=" + std::to_string(count) +
+                   ") -> success (stub)");
+            finishStdCall(esp, returnAddress, 20, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalNtOpenSymbolicLinkObject: {
+            std::uint32_t handlePtr = 0, objectAttributes = 0;
+            if (!readArg(0, handlePtr) || !readArg(1, objectAttributes)) {
+                return result;
+            }
+            // Xbox OBJECT_ATTRIBUTES: +0 RootDirectory, +4 ObjectName (PANSI_STRING), +8 Attributes.
+            std::uint32_t nameDescriptor = 0;
+            if (objectAttributes == 0 || !readU32(objectAttributes + 4U, nameDescriptor) ||
+                nameDescriptor == 0) {
+                finishStdCall(esp, returnAddress, 8, kStatusInvalidParameter);
+                return result;
+            }
+            std::uint16_t nameLength = 0;
+            std::uint32_t nameBuffer = 0;
+            if (!readU16(nameDescriptor, nameLength) || !readU32(nameDescriptor + 4U, nameBuffer)) {
+                result.exit = ExitReason::MemoryFault;
+                result.error = "NtOpenSymbolicLinkObject: name descriptor out of bounds";
+                return result;
+            }
+            std::string name;
+            for (std::uint32_t i = 0; i < nameLength && i < 64U; ++i) {
+                std::uint8_t ch = 0;
+                if (!readU8(nameBuffer + i, ch)) {
+                    break;
+                }
+                name.push_back(static_cast<char>(ch));
+            }
+            // "\??\X:" drive symbolic links. Report the drives CAIRNX exposes:
+            // T:/U: (memory VFS), D: only when a .xiso is mounted, and the
+            // standard Xbox C:/E:/X:/Y:/Z: letters so libc path probing works.
+            bool exists = false;
+            const char drive = name.size() >= 4U ? name[4] : '\0';
+            if (name.rfind("\\??\\", 0) == 0 && name.size() >= 5U) {
+                switch (drive) {
+                    case 'D': exists = (vfs_ != nullptr && vfs_->discMounted()); break;
+                    case 'T':
+                    case 'U':
+                    case 'C':
+                    case 'E':
+                    case 'X':
+                    case 'Y':
+                    case 'Z': exists = true; break;
+                    default: break;
+                }
+            }
+            if (!exists) {
+                addLog("[HLE] NtOpenSymbolicLinkObject(" + name + ") -> STATUS_OBJECT_NAME_NOT_FOUND");
+                finishStdCall(esp, returnAddress, 8, kStatusObjectNameNotFound);
+                return result;
+            }
+            const std::uint32_t handle = allocateHeap(8U, kDefaultPoolAlignment, heapBase_, heapLimit_);
+            if (handle == 0 || handlePtr == 0 || !writeU32(handlePtr, handle)) {
+                finishStdCall(esp, returnAddress, 8,
+                              handle == 0 ? kStatusNoMemory : kStatusAccessViolation);
+                return result;
+            }
+            addLog("[HLE] NtOpenSymbolicLinkObject(" + name + ") -> handle " + hex32(handle));
+            finishStdCall(esp, returnAddress, 8, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalIoCreateSymbolicLink: {
+            std::uint32_t link = 0, target = 0;
+            if (!readArg(0, link) || !readArg(1, target)) {
+                return result;
+            }
+            addLog("[HLE] IoCreateSymbolicLink -> STATUS_SUCCESS (stub)");
+            finishStdCall(esp, returnAddress, 8, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalIoDeleteSymbolicLink: {
+            std::uint32_t link = 0;
+            if (!readArg(0, link)) {
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 4, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalNtOpenDirectoryObject: {
+            std::uint32_t handlePtr = 0, objectAttributes = 0;
+            if (!readArg(0, handlePtr) || !readArg(1, objectAttributes)) {
+                return result;
+            }
+            const std::uint32_t handle = allocateHeap(8U, kDefaultPoolAlignment, heapBase_, heapLimit_);
+            if (handle == 0 || handlePtr == 0 || !writeU32(handlePtr, handle)) {
+                finishStdCall(esp, returnAddress, 8,
+                              handle == 0 ? kStatusNoMemory : kStatusAccessViolation);
+                return result;
+            }
+            addLog("[HLE] NtOpenDirectoryObject -> handle " + hex32(handle));
+            finishStdCall(esp, returnAddress, 8, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalNtQueryDirectoryObject: {
+            // 7 args (24 bytes on Xbox; see xboxkrnl.h): empty directory listing.
+            addLog("[HLE] NtQueryDirectoryObject -> STATUS_NO_MORE_ENTRIES");
+            finishStdCall(esp, returnAddress, 24, 0x8000001AU);
+            return result;
+        }
+        case kOrdinalKeInitializeInterrupt: {
+            std::uint32_t interrupt = 0;
+            if (!readArg(0, interrupt)) {
+                return result;
+            }
+            addLog("[HLE] KeInitializeInterrupt(" + hex32(interrupt) + ") -> no-op");
+            finishStdCall(esp, returnAddress, 28, 0);
+            return result;
+        }
+        case kOrdinalKeConnectInterrupt: {
+            std::uint32_t interrupt = 0;
+            if (!readArg(0, interrupt)) {
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 4, 0);
+            return result;
+        }
+        case kOrdinalKeInsertQueueDpc: {
+            std::uint32_t dpc = 0, arg1 = 0, arg2 = 0;
+            if (!readArg(0, dpc) || !readArg(1, arg1) || !readArg(2, arg2)) {
+                return result;
+            }
+            addLog("[HLE] KeInsertQueueDpc(" + hex32(dpc) + ") -> FALSE (DPCs not dispatched)");
+            finishStdCall(esp, returnAddress, 12, 0);
+            return result;
+        }
+        case kOrdinalHalGetInterruptVector: {
+            std::uint32_t busInterrupt = 0, irqlOut = 0;
+            if (!readArg(0, busInterrupt) || !readArg(1, irqlOut)) {
+                return result;
+            }
+            // nxdk prototype: VOID HalGetInterruptVector(ULONG BusInterruptLevel, PKIRQL Irql)
+            if (irqlOut != 0) {
+                (void)writeU8(irqlOut, static_cast<std::uint8_t>(busInterrupt & 0xFFU));
+            }
+            finishStdCall(esp, returnAddress, 8, 0);
+            return result;
+        }
+        case kOrdinalAvGetSavedDataAddress: {
+            finishStdCall(esp, returnAddress, 0, 0);
+            return result;
+        }
+        case kOrdinalAvSetSavedDataAddress: {
+            std::uint32_t address = 0;
+            if (!readArg(0, address)) {
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 4, 0);
+            return result;
+        }
+        case kOrdinalAvSetDisplayMode: {
+            std::uint32_t videoBase = 0, step = 0, mode = 0, format = 0, pitch = 0, fbAddress = 0;
+            if (!readArg(0, videoBase) || !readArg(1, step) || !readArg(2, mode) ||
+                !readArg(3, format) || !readArg(4, pitch) || !readArg(5, fbAddress)) {
+                return result;
+            }
+            (void)videoBase;
+            // Phase 13: accept the first step and report completion (Step=0) so
+            // nxdk's XVideoInit() terminates its do/while loop. The mode is
+            // recorded so the runtime/harness can read the guest framebuffer.
+            if (step == 0U) {
+                displayMode_ = mode;
+                displayFormat_ = format;
+                displayPitch_ = pitch;
+                displayFbAddress_ = fbAddress;
+                displayModeConfigured_ = true;
+                // Program the NV2A CRTC scanout register through the emulated
+                // bus so RuntimeSession::syncFramebuffer() presents the guest
+                // framebuffer (nxdk debugPrint output) on the host screen.
+                (void)writeU32(kNv2aRegPcrtcStart, fbAddress & 0x7FFFFFFFU);
+            }
+            addLog("[HLE] AvSetDisplayMode(step=" + std::to_string(step) + ", mode=" + hex32(mode) +
+                   ", format=" + hex32(format) + ", pitch=" + std::to_string(pitch) + ", fb=" +
+                   hex32(fbAddress) + ") -> 0");
+            finishStdCall(esp, returnAddress, 24, 0);
+            return result;
+        }
+        case kOrdinalAvSendTVEncoderOption: {
+            std::uint32_t base = 0, option = 0, value = 0, resultPtr = 0;
+            if (!readArg(0, base) || !readArg(1, option) || !readArg(2, value) ||
+                !readArg(3, resultPtr)) {
+                return result;
+            }
+            (void)base;
+            if (option == 6U && resultPtr != 0) {
+                // VIDEO_ENC_GET_SETTINGS: report AV_PACK_STANDARD (1),
+                // VIDEO_REGION_NTSCM (0x100) and VIDEO_60Hz (0x00400000), so
+                // nxdk's XVideoListModes picks the 640x480 60 Hz NTSC mode.
+                (void)writeU32(resultPtr, 0x00400101U);
+            }
+            addLog("[HLE] AvSendTVEncoderOption(option=" + std::to_string(option) + ", value=" +
+                   std::to_string(value) + ") -> 0");
+            finishStdCall(esp, returnAddress, 16, 0);
+            return result;
+        }
+        case kOrdinalMmPersistContiguousMemory: {
+            std::uint32_t address = 0, length = 0, persist = 0;
+            if (!readArg(0, address) || !readArg(1, length) || !readArg(2, persist)) {
+                return result;
+            }
+            finishStdCall(esp, returnAddress, 12, 0);
+            return result;
+        }
+        case kOrdinalNtQueryFullAttributesFile: {
+            addLog("[HLE] NtQueryFullAttributesFile -> STATUS_OBJECT_NAME_NOT_FOUND (stub)");
+            finishStdCall(esp, returnAddress, 8, kStatusObjectNameNotFound);
+            return result;
+        }
+        case kOrdinalNtQueryVolumeInformationFile: {
+            std::uint32_t handle = 0, ioStatusBlock = 0, info = 0, length = 0, infoClass = 0;
+            if (!readArg(0, handle) || !readArg(1, ioStatusBlock) || !readArg(2, info) ||
+                !readArg(3, length) || !readArg(4, infoClass)) {
+                return result;
+            }
+            addLog("[HLE] NtQueryVolumeInformationFile(handle=" + hex32(handle) + ") -> stub");
+            if (ioStatusBlock != 0) {
+                (void)writeIoStatusBlock(ioStatusBlock, kStatusSuccess, 0);
+            }
+            finishStdCall(esp, returnAddress, 20, kStatusSuccess);
+            return result;
+        }
+        case kOrdinalNtSetInformationFile: {
+            addLog("[HLE] NtSetInformationFile -> STATUS_NOT_SUPPORTED");
+            finishStdCall(esp, returnAddress, 20, kStatusNotSupported);
             return result;
         }
         default:

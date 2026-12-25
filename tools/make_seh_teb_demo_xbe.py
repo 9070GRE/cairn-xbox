@@ -5,7 +5,8 @@ This is the phase-12 compatibility binary. Its guest x86 code exercises the
 features nxdk/LLVM-style Xbox binaries touch right at CRT startup:
 
   * FS:[0x00] SEH chain head read/write (moffs 0x64 A1 / 0x64 A3)
-  * FS:[0x18] self pointer and FS:[0x28] TLS pointer (TEB page at 0x03E20000)
+  * FS:[0x18] self pointer and FS:[0x04] TLS pointer array (Xbox FS_STRUCTURE;
+ * phase 13 corrected this from the phase-12 Windows NT_TIB FS:[0x28] layout)
   * FS:[reg] addressing (0x64 8B 01)
   * CPUID (Pentium III Coppermine style vendor/signature/feature flags)
   * RDTSC (deterministic monotonic EDX:EAX counter)
@@ -162,8 +163,12 @@ def simulate_expected():
         "xor0": 0,
         "mxcsr": 0x00001F80,
         "th_status": 0,
-        "th_handle": 0xFFFFF001,
-        "th_id": 0x105,
+        # Phase 13: real cooperative thread object. Heap base 0x20000:
+        # stack 0x20000..0x24000, KTHREAD 0x24000, TLS block 0x24180, TLS
+        # pointer array 0x241B0, TEB at 0x25000 (4 KiB aligned). The 8-byte
+        # handle object reuses the alignment gap at 0x241C0.
+        "th_handle": 0x000241C0,
+        "th_id": 0x108,
         "uni_len": 12,
         "uni_u0": 0x43,
         "uni_u5": 0x58,
@@ -171,7 +176,7 @@ def simulate_expected():
         "app_last": 0x584E,       # "NX"
         "free": 0,
         "set": 0,
-        "ob": 0xC00000BB,         # STATUS_NOT_SUPPORTED
+        "ob": 0xC0000005,         # STATUS_ACCESS_VIOLATION (thread handle, NULL out ptr)
         "snap": "CAIRNX 5A",
     }
 
@@ -259,11 +264,15 @@ def build_demo_code():
     a.mov_m32_r32(S_SEH, 0)
     a.fs_load_modrm32(0x18, 0)              # mov eax, fs:[0x18] (self)
     a.mov_m32_r32(S_SELF, 0)
-    a.fs_load_modrm32(0x28, 1)              # mov ecx, fs:[0x28] (TLS pointer)
+    # Phase 13 (Xbox FS_STRUCTURE): fs:[0x04] is the TLS pointer array
+    # (TlsDataTop); [fs:[0x04]] is this thread's TLS block (03E20100).
+    a.fs_load_modrm32(0x04, 1)              # mov ecx, fs:[0x04] (TLS pointer array)
+    a.emit([0x8B, 0x09])                    # mov ecx, [ecx]  (TLS block pointer)
     a.mov_m32_r32(S_TLS, 1)
     a.mov_r32_imm(2, 0x5A)
     a.emit([0x89, 0x11])                    # mov [ecx], edx  (write TLS block)
-    a.fs_load_modrm32(0x28, 2)              # mov edx, fs:[0x28]
+    a.fs_load_modrm32(0x04, 2)              # mov edx, fs:[0x04]
+    a.emit([0x8B, 0x12])                    # mov edx, [edx]
     a.emit([0x8B, 0x02])                    # mov eax, [edx]
     a.mov_m32_r32(S_TLSX, 0)
     # Write then read the SEH chain head through FS:[0].

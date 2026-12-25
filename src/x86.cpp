@@ -420,20 +420,25 @@ void X86Interpreter::writeRegField(const ModRm& m, int width, std::uint32_t valu
 }
 
 bool X86Interpreter::checkStack(std::uint32_t address, std::uint32_t length, const char* what) {
-    if (!limits_.hasStackBounds) {
+    // Phase 13: a guest thread may carry its own stack bounds (created threads
+    // run on HLE-heap stacks); otherwise the interpreter-wide CpuLimits apply.
+    const bool perThread = state_.stackHigh > state_.stackLow;
+    if (!perThread && !limits_.hasStackBounds) {
         return true;
     }
+    const std::uint32_t low = perThread ? state_.stackLow : limits_.stackLow;
+    const std::uint32_t high = perThread ? state_.stackHigh : limits_.stackHigh;
     const std::uint64_t end = static_cast<std::uint64_t>(address) + static_cast<std::uint64_t>(length);
-    if (address < limits_.stackLow) {
+    if (address < low) {
         fail(ExitReason::StackOverflow,
              std::string(what) + ": stack overflow (address 0x" + hex32(address) +
-                 " below stack bottom 0x" + hex32(limits_.stackLow) + ", ESP 0x" + hex32(state_.esp) + ")");
+                 " below stack bottom 0x" + hex32(low) + ", ESP 0x" + hex32(state_.esp) + ")");
         return false;
     }
-    if (end > static_cast<std::uint64_t>(limits_.stackHigh)) {
+    if (end > static_cast<std::uint64_t>(high)) {
         fail(ExitReason::StackOverflow,
              std::string(what) + ": stack out of bounds (address 0x" + hex32(address) +
-                 " above stack top 0x" + hex32(limits_.stackHigh) + ", ESP 0x" + hex32(state_.esp) + ")");
+                 " above stack top 0x" + hex32(high) + ", ESP 0x" + hex32(state_.esp) + ")");
         return false;
     }
     return true;
@@ -774,6 +779,8 @@ bool X86Interpreter::decodeInstruction(std::uint32_t startEip, DecodedInsn& out)
             case 0xAB:
             case 0xB3:
             case 0xBB:  // BT / BTS / BTR / BTC r/m, r
+            case 0xB0:
+            case 0xB1:  // CMPXCHG r/m8, r8 / r/m, r
             case 0xA5:
             case 0xAD:  // SHLD / SHRD r/m, r, CL
                 if (!markModRm()) {
@@ -2101,6 +2108,31 @@ ExitReason X86Interpreter::executeDecoded(const DecodedInsn& insn,
                 const std::uint32_t bitIndex = readRegField(m, opWidth);
                 const std::uint8_t kind = (second == 0xABU) ? 1U : (second == 0xB3U) ? 2U : (second == 0xBBU) ? 3U : 0U;
                 (void)bitOp(m, bitIndex, kind);
+                return finish();
+            }
+            case 0xB0:
+            case 0xB1: {  // Phase 13: CMPXCHG r/m, r (atomic compare-exchange)
+                const ModRm m = makeModRm(insn);
+                const int width = (second == 0xB0U) ? kWidthByte : opWidth;
+                std::uint32_t dest = 0;
+                if (!readRm(m, width, dest)) {
+                    return finish();
+                }
+                dest &= maskForWidth(width);
+                const std::uint32_t source = readRegField(m, width) & maskForWidth(width);
+                const std::uint32_t accum = (width == kWidthByte)
+                                                ? (state_.eax & 0xFFU)
+                                                : (width == kWidthWord ? (state_.eax & 0xFFFFU) : state_.eax);
+                (void)applyAlu(AluOp::Cmp, accum, dest, width);
+                if (accum == dest) {
+                    writeRm(m, width, source);
+                } else if (width == kWidthByte) {
+                    state_.setReg8(0, static_cast<std::uint8_t>(dest));
+                } else if (width == kWidthWord) {
+                    state_.setReg16(0, static_cast<std::uint16_t>(dest));
+                } else {
+                    state_.eax = dest;
+                }
                 return finish();
             }
             case 0xBA: {  // BT/BTS/BTR/BTC r/m, imm8

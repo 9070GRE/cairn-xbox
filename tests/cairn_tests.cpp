@@ -9703,27 +9703,71 @@ void testPhase12KernelOrdinals() {
     CHECK(cpu.eax == 0U);
     CHECK(cpu.esp == kFrameBase + 20U);
 
-    // PsCreateSystemThreadEx: stub handle + thread id, 40 stack bytes.
-    setArgs({0x3700U, 0U, 0x4000U, 0U, 0x3704U, 0x00401234U, 0x1234U, 1U, 0U, 0U});
-    result = hle.dispatch(kOrdinalPsCreateSystemThreadEx);
-    CHECK(result.exit == ExitReason::None);
-    CHECK(cpu.eax == 0U);
-    CHECK(cpu.esp == kFrameBase + 44U);
-    CHECK(guestRead32(memory, 0x3700U) == 0xFFFFF001U);
-    CHECK(guestRead32(memory, 0x3704U) == kTebThreadId + 1U);
-    // OPTIONAL ThreadId pointer may be NULL.
-    putGuest32(memory, 0x3700U, 0U);
-    setArgs({0x3700U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U});
-    result = hle.dispatch(kOrdinalPsCreateSystemThreadEx);
-    CHECK(result.exit == ExitReason::None);
-    CHECK(cpu.eax == 0U);
-    CHECK(guestRead32(memory, 0x3700U) == 0xFFFFF001U);
-    // NULL ThreadHandle out -> STATUS_INVALID_PARAMETER.
-    setArgs({0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U});
-    result = hle.dispatch(kOrdinalPsCreateSystemThreadEx);
-    CHECK(result.exit == ExitReason::None);
-    CHECK(cpu.eax == 0xC000000DU);
-    CHECK(cpu.esp == kFrameBase + 44U);
+    // Phase 13: PsCreateSystemThreadEx creates a real cooperative guest
+    // thread (heap stack/KTHREAD/TLS array/TEB + stub handle). Use a fresh
+    // HLE so the shared instance above stays single-threaded.
+    {
+        GuestMemory tmemory;
+        CpuState tcpu;
+        KernelHle thle(tmemory, tcpu, 0x20000U, kTrampolineBase, 256);
+        auto setThreadArgs = [&tcpu, &tmemory](std::initializer_list<std::uint32_t> args) {
+            tcpu.esp = kFrameBase;
+            putGuest32(tmemory, tcpu.esp, 0x00001000U);
+            std::size_t index = 0;
+            for (std::uint32_t value : args) {
+                putGuest32(tmemory, tcpu.esp + 4U + static_cast<std::uint32_t>(index) * 4U, value);
+                ++index;
+            }
+        };
+        // 10 stdcall args: handle out, ext size, stack size, tls size, tid out,
+        // start routine, context, suspended, debugger, system routine.
+        setThreadArgs({0x3700U, 0U, 0x4000U, 0U, 0x3704U, 0x00401234U, 0x1234U, 1U, 0U, 0U});
+        auto tres = thle.dispatch(kOrdinalPsCreateSystemThreadEx);
+        CHECK(tres.exit == ExitReason::None);
+        CHECK(tcpu.eax == 0U);
+        CHECK(tcpu.esp == kFrameBase + 44U);
+        const std::uint32_t firstHandle = guestRead32(tmemory, 0x3700U);
+        CHECK(firstHandle >= 0x20000U && firstHandle < kTrampolineBase);
+        CHECK(guestRead32(tmemory, 0x3704U) == kTebThreadId + 4U);
+        // The created thread owns its own TLS pointer array -> TLS block chain.
+        CHECK(guestRead32(tmemory, firstHandle) == 0U);  // stub handle object
+        // ThreadId pointer may be NULL; a second thread gets a distinct handle.
+        putGuest32(tmemory, 0x3710U, 0U);
+        setThreadArgs({0x3710U, 0U, 0U, 0U, 0U, 0x00405678U, 0U, 0U, 0U, 0U});
+        tres = thle.dispatch(kOrdinalPsCreateSystemThreadEx);
+        CHECK(tres.exit == ExitReason::None);
+        CHECK(tcpu.eax == 0U);
+        const std::uint32_t secondHandle = guestRead32(tmemory, 0x3710U);
+        CHECK(secondHandle != 0U && secondHandle != firstHandle);
+        // NULL ThreadHandle out -> STATUS_INVALID_PARAMETER.
+        setThreadArgs({0U, 0U, 0U, 0U, 0U, 0x00401234U, 0U, 0U, 0U, 0U});
+        tres = thle.dispatch(kOrdinalPsCreateSystemThreadEx);
+        CHECK(tres.exit == ExitReason::None);
+        CHECK(tcpu.eax == 0xC000000DU);
+        CHECK(tcpu.esp == kFrameBase + 44U);
+        // NULL StartRoutine -> STATUS_INVALID_PARAMETER.
+        setThreadArgs({0x3720U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U});
+        tres = thle.dispatch(kOrdinalPsCreateSystemThreadEx);
+        CHECK(tres.exit == ExitReason::None);
+        CHECK(tcpu.eax == 0xC000000DU);
+        // KeGetCurrentThread -> main KTHREAD in this fresh HLE's TEB page.
+        setThreadArgs({});
+        tres = thle.dispatch(kOrdinalKeGetCurrentThread);
+        CHECK(tres.exit == ExitReason::None);
+        CHECK(tcpu.eax == kTebBase + kTebThreadObjectOffset);
+        // ObReferenceObjectByHandle resolves the created thread handle.
+        setThreadArgs({firstHandle, 0U, 0x3730U});
+        tres = thle.dispatch(kOrdinalObReferenceObjectByHandle);
+        CHECK(tres.exit == ExitReason::None);
+        CHECK(tcpu.eax == 0U);
+        CHECK(guestRead32(tmemory, 0x3730U) != 0U);
+        CHECK(guestRead32(tmemory, 0x3730U) < kTrampolineBase);
+        // NULL out pointer with a thread handle -> STATUS_ACCESS_VIOLATION.
+        setThreadArgs({firstHandle, 0U, 0U});
+        tres = thle.dispatch(kOrdinalObReferenceObjectByHandle);
+        CHECK(tres.exit == ExitReason::None);
+        CHECK(tcpu.eax == 0xC0000005U);
+    }
 
     // ObfDereferenceObject: fastcall ECX argument, 0 stack bytes.
     setArgs({});
@@ -9854,16 +9898,27 @@ void testPhase12LoaderTeb() {
     std::string error;
     CHECK(loadXbeImage(reader, "teb.xbe", memory, image, error));
     CHECK(error.empty());
+    // Phase 13 corrected Xbox FS_STRUCTURE layout (verified against nxdk):
     CHECK(guestRead32(memory, kTebBase + 0x00U) == 0xFFFFFFFFU);
-    CHECK(guestRead32(memory, kTebBase + 0x04U) == kStackTop);
+    CHECK(guestRead32(memory, kTebBase + kFsOffsetTlsArray) == kTebBase + kTebTlsArrayOffset);
     CHECK(guestRead32(memory, kTebBase + 0x08U) == kStackBottom);
     CHECK(guestRead32(memory, kTebBase + 0x18U) == kTebBase);
     CHECK(guestRead32(memory, kTebBase + 0x1CU) == kTebBase);
     CHECK(guestRead32(memory, kTebBase + 0x20U) == kTebProcessId);
-    CHECK(guestRead32(memory, kTebBase + 0x24U) == kTebThreadId);
-    CHECK(guestRead32(memory, kTebBase + 0x28U) == kTebBase + kTebTlsBlockOffset);
+    CHECK(guestRead32(memory, kTebBase + kFsOffsetCurrentIrql) == 0U);
+    CHECK(guestRead32(memory, kTebBase + kFsOffsetThreadObject) == kTebBase + kTebThreadObjectOffset);
     CHECK(guestRead32(memory, kTebBase + 0x2CU) == kTebBase + kTebTlsBlockOffset);
+    // TLS pointer array -> TLS block, plus the nxdk self-reference header.
+    CHECK(guestRead32(memory, kTebBase + kTebTlsArrayOffset) == kTebBase + kTebTlsBlockOffset);
+    CHECK(guestRead32(memory, kTebBase + kTebTlsBlockOffset - 4U) == kTebBase + kTebTlsBlockOffset);
     CHECK(guestRead32(memory, kTebBase + kTebTlsBlockOffset) == 0U);
+    // Main thread KTHREAD fields read by nxdk's WinapiThreadStartup.
+    const std::uint32_t kthread = kTebBase + kTebThreadObjectOffset;
+    CHECK(guestRead32(memory, kthread + kThreadOffsetStackBase) == kStackTop);
+    CHECK(guestRead32(memory, kthread + kThreadOffsetStackLimit) == kStackBottom);
+    CHECK(guestRead32(memory, kthread + kThreadOffsetKernelStack) == kStackTop);
+    CHECK(guestRead32(memory, kthread + kThreadOffsetTlsData) == kTebBase + kTebTlsBlockOffset - 4U);
+    CHECK(guestRead32(memory, kthread + kThreadOffsetUniqueThread) == kTebThreadId);
     CHECK(kTebBase + kTebSize <= kHostExitAddress);
 }
 
@@ -9893,8 +9948,8 @@ void testPhase12SehTebDemo() {
         "SEH/TEB demo: seh=FFFFFFFF->0BADF00D self=03E20000 tls=03E20100 tlsx=0000005A "
         "cpuid=756E6547/49656E69/6C65746E sig=00000686 feat=03008011 "
         "tsc=10000000/10001000 pushad=12345678/A1B2C3D4 sse=40A00000 xor=00000000 "
-        "mxcsr=00001F80 th=0/FFFFF001/105 unt=12/67/88 app=52494143/584E free=0 set=0 "
-        "ob=C00000BB snap=CAIRNX 5A";
+        "mxcsr=00001F80 th=0/000241C0/108 unt=12/67/88 app=52494143/584E free=0 set=0 "
+        "ob=C0000005 snap=CAIRNX 5A";
     const GuestSnapshot on = runGuestSnapshot(xbe, true, "CAIRNX-SEH-TEB-Demo.xbe");
     const GuestSnapshot off = runGuestSnapshot(xbe, false, "CAIRNX-SEH-TEB-Demo.xbe");
     checkSnapshotEquivalence(on, off, "SEH-TEB-Demo");
@@ -9909,11 +9964,11 @@ void testPhase12SehTebDemo() {
     CHECK(snapshotLogContains(on, "HalReturnToFirmware(routine=0)"));
     CHECK(snapshotLogContains(on, "[HLE] RtlAnsiStringToUnicodeString -> \"CAIRNX\" (caller buffer)"));
     CHECK(snapshotLogContains(on, "[HLE] RtlAppendStringToString -> length=6"));
-    CHECK(snapshotLogContains(on, "[HLE] RtlFreeAnsiString(0x00020000) -> freed"));
+    CHECK(snapshotLogContains(on, "[HLE] RtlFreeAnsiString(0x000241D0) -> freed"));
     CHECK(snapshotLogContains(on, "[HLE] RtlSnprintf(\"CAIRNX %02X\") -> \"CAIRNX 5A\""));
-    CHECK(snapshotLogContains(on, "[HLE] PsCreateSystemThreadEx(start=0x00401234, ctx=0x00001234) -> handle=0xFFFFF001 tid=261 (stub: thread not scheduled)"));
-    CHECK(snapshotLogContains(on, "[HLE] ObfDereferenceObject(0xFFFFF001) -> no-op (stub)"));
-    CHECK(snapshotLogContains(on, "[HLE] ObReferenceObjectByHandle(0xFFFFF001) -> STATUS_NOT_SUPPORTED"));
+    CHECK(snapshotLogContains(on, "[HLE] PsCreateSystemThreadEx(start=0x00401234, ctx=0x00001234, sys=0x00000000) -> handle=0x000241C0 tid=264"));
+    CHECK(snapshotLogContains(on, "[HLE] ObfDereferenceObject(0x000241C0) -> no-op (stub)"));
+    CHECK(snapshotLogContains(on, "[HLE] ObReferenceObjectByHandle(0x000241C0) -> STATUS_ACCESS_VIOLATION (NULL out pointer)"));
 
     // CRNS v3: SSE/XMM/MXCSR, segment selectors, FS.base and TSC round-trip.
     const MemoryReader reader(spanOf(xbe));
@@ -9982,6 +10037,364 @@ void testPhase12SehTebDemo() {
     }
 }
 
+// --- Phase 13: CMPXCHG, SHA-1, XcSHA, kernel data exports, Xbox TEB layout,
+// cooperative guest threads, console stdout and the clang-compiled C demo ---
+
+void testPhase13X86Instructions() {
+    // CMPXCHG r/m32, r32 — equal: dest = src, ZF = 1, accumulator unchanged.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CodeBuilder b;
+        emitMovImm32(b, 0, 0x10U);       // eax = 0x10
+        emitMovImm32(b, 2, 0x10U);       // edx = 0x10 (destination)
+        emitMovImm32(b, 1, 0x99U);       // ecx = 0x99 (source)
+        b.emitBytes({0x0F, 0xB1, 0xCA}); // cmpxchg edx, ecx
+        emitStoreAbs(b, 0, 0x3000U);     // eax
+        emitStoreAbs(b, 2, 0x3004U);     // edx
+        b.emit8(0x9F);                   // lahf
+        emitStoreAbs(b, 0, 0x3008U);     // flags
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(guestRead32(memory, 0x3000U) == 0x10U);
+        CHECK(guestRead32(memory, 0x3004U) == 0x99U);
+        CHECK((guestRead32(memory, 0x3008U) & 0x4000U) != 0U);  // LAHF ZF in AH
+    }
+    // CMPXCHG r/m32, r32 — not equal: dest unchanged, accumulator = dest, ZF=0.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CHECK(putGuest32(memory, 0x3100U, 0x20U));
+        CodeBuilder b;
+        emitMovImm32(b, 0, 0x10U);       // eax = 0x10
+        emitMovImm32(b, 1, 0x77U);       // ecx = 0x77
+        b.emitBytes({0x0F, 0xB1, 0x0D}); // cmpxchg dword [0x3100], ecx
+        b.emit32(0x3100U);
+        emitStoreAbs(b, 0, 0x3000U);
+        b.emit8(0x9F);
+        emitStoreAbs(b, 0, 0x3008U);
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(guestRead32(memory, 0x3000U) == 0x20U);
+        CHECK(guestRead32(memory, 0x3100U) == 0x20U);
+        CHECK((guestRead32(memory, 0x3008U) & 0x4000U) == 0U);  // LAHF ZF in AH
+    }
+    // CMPXCHG r/m8, r8 (0F B0) — byte equal and unequal.
+    {
+        GuestMemory memory;
+        CpuState state = makeDirectState();
+        CHECK(putGuest32(memory, 0x3110U, 0x5AU));
+        CodeBuilder b;
+        emitMovImm32(b, 0, 0x5AU);       // al = 0x5A
+        emitMovImm32(b, 1, 0x11U);       // cl = 0x11
+        b.emitBytes({0x0F, 0xB0, 0x0D}); // cmpxchg byte [0x3110], cl
+        b.emit32(0x3110U);
+        b.emit8(0x9F);
+        emitStoreAbs(b, 0, 0x3008U);
+        b.emit8(0xF4);
+        CHECK(loadDirectCode(memory, b.bytes));
+        std::string error;
+        CHECK(runDirect(memory, state, error));
+        CHECK(error.empty());
+        CHECK(guestRead32(memory, 0x3110U) == 0x11U);
+        CHECK((guestRead32(memory, 0x3008U) & 0x4000U) != 0U);  // LAHF ZF in AH
+    }
+    // CMPXCHG loop with the block cache ON vs OFF must stay bit-identical.
+    {
+        auto buildProgram = []() {
+            CodeBuilder b;
+            emitMovImm32(b, 1, 0U);       // ecx = i = 0 (modrm reg field use)
+            // Loop body: eax = ecx; edx = ecx ^ 0x55; cmpxchg edx, ecx; ...
+            const std::uint32_t kLoop = 0x1000U + static_cast<std::uint32_t>(b.pos());
+            b.emitBytes({0x89, 0xC8});    // mov eax, ecx
+            b.emitBytes({0x89, 0xCA});    // mov edx, ecx
+            b.emitBytes({0x83, 0xF2, 0x55});  // xor edx, 0x55
+            b.emitBytes({0x89, 0xCB});    // mov ebx, ecx
+            b.emitBytes({0x83, 0xF3, 0x55});  // xor ebx, 0x55
+            b.emitBytes({0x0F, 0xB1, 0xDA});  // cmpxchg edx, ebx  (equal -> edx=ebx)
+            b.emitBytes({0x01, 0xD0});    // add eax, edx
+            b.emitBytes({0x41});          // inc ecx
+            b.emitBytes({0x83, 0xF9, 0x10});  // cmp ecx, 16
+            const std::uint32_t rel = kLoop - (0x1000U + static_cast<std::uint32_t>(b.pos()) + 2U);
+            b.emitBytes({0x75, static_cast<std::uint8_t>(static_cast<std::int8_t>(rel))});
+            emitStoreAbs(b, 0, 0x3000U);
+            b.emit8(0xF4);
+            return b.bytes;
+        };
+        const std::vector<std::byte> program = buildProgram();
+        struct RunOut { std::uint32_t eax; std::uint32_t flags; std::uint64_t hits; bool ok; };
+        auto runOnce = [&](bool cacheEnabled) {
+            GuestMemory memory;
+            CpuState state = makeDirectState();
+            CHECK(loadDirectCode(memory, program));
+            BasicBlockCache cache;
+            X86Interpreter cpu(memory, state, CpuLimits{kStackBottom, kStackTop, true});
+            cpu.attachBlockCache(&cache);
+            cpu.setBlockCacheEnabled(cacheEnabled);
+            std::string error;
+            bool halted = false;
+            for (int i = 0; i < 5000; ++i) {
+                const ExitReason reason = cpu.step(error);
+                if (reason == ExitReason::Halted) { halted = true; break; }
+                if (reason != ExitReason::None) { break; }
+            }
+            return RunOut{state.eax, state.eflags, cache.hits(), halted && error.empty()};
+        };
+        const RunOut on = runOnce(true);
+        const RunOut off = runOnce(false);
+        CHECK(on.ok && off.ok);
+        CHECK(on.hits > 0U);
+        CHECK(off.hits == 0U);
+        CHECK(on.eax == off.eax);
+        CHECK(on.flags == off.flags);
+    }
+}
+
+void testPhase13KernelAndFeatures() {
+    // --- Shadow RAM alias (0xF0000000.. mirrors main RAM) -----------------
+    {
+        GuestMemory memory;
+        CHECK(memory.write(0x3000U, std::span<const std::byte>()));
+        std::array<std::byte, 4> value{};
+        putGuest32(memory, 0x3000U, 0x12345678U);
+        CHECK(memory.read(GuestMemory::kShadowRamBase + 0x3000U, std::span<std::byte>(value.data(), 4)));
+        const std::uint32_t shadow = static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(value[0])) |
+                                     (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(value[1])) << 8) |
+                                     (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(value[2])) << 16) |
+                                     (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(value[3])) << 24);
+        CHECK(shadow == 0x12345678U);
+        const std::array<std::byte, 4> bytes = {std::byte{0xAA}, std::byte{0xBB}, std::byte{0xCC}, std::byte{0xDD}};
+        CHECK(memory.write(GuestMemory::kShadowRamBase + 0x3004U,
+                           std::span<const std::byte>(bytes.data(), bytes.size())));
+        CHECK(guestRead32(memory, 0x3004U) == 0xDDCCBBAAU);
+        // Unmapped above the 64 MiB alias window is rejected.
+        CHECK(!memory.write(GuestMemory::kShadowRamBase + kGuestRamSize, std::span<const std::byte>(bytes.data(), 1)));
+    }
+
+    GuestMemory memory;
+    CpuState cpu;
+    KernelHle hle(memory, cpu, 0x20000U, kTrampolineBase, 256);
+    constexpr std::uint32_t kFrameBase = 0x03FFFF00U;
+    auto setArgs = [&cpu, &memory](std::initializer_list<std::uint32_t> args) {
+        cpu.esp = kFrameBase;
+        putGuest32(memory, cpu.esp, 0x00001000U);
+        std::size_t index = 0;
+        for (std::uint32_t value : args) {
+            putGuest32(memory, cpu.esp + 4U + static_cast<std::uint32_t>(index) * 4U, value);
+            ++index;
+        }
+    };
+    auto containsLog = [&hle](const std::string& needle) {
+        for (const std::string& line : hle.logs()) {
+            if (line.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    // --- XcSHAInit / XcSHAUpdate / XcSHAFinal: SHA-1("abc") ----------------
+    constexpr std::uint32_t kShaCtx = 0x3000U;
+    constexpr std::uint32_t kShaIn = 0x3100U;
+    constexpr std::uint32_t kShaOut = 0x3120U;
+    auto readDigestText = [&memory]() {
+        static const char kHex[] = "0123456789ABCDEF";
+        std::string text;
+        for (std::uint32_t i = 0; i < 20; ++i) {
+            const std::uint8_t byte = guestRead8(memory, kShaOut + i);
+            text.push_back(kHex[byte >> 4]);
+            text.push_back(kHex[byte & 0x0F]);
+        }
+        return text;
+    };
+    memory.write(kShaIn, std::span<const std::byte>(bytesOfString("abc").data(), 3));
+    setArgs({kShaCtx});
+    auto result = hle.dispatch(kOrdinalXcSHAInit);
+    CHECK(result.exit == ExitReason::None);
+    setArgs({kShaCtx, kShaIn, 3U});
+    result = hle.dispatch(kOrdinalXcSHAUpdate);
+    CHECK(result.exit == ExitReason::None);
+    setArgs({kShaCtx, kShaOut});
+    result = hle.dispatch(kOrdinalXcSHAFinal);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(readDigestText() == "A9993E364706816ABA3E25717850C26C9CD0D89D");
+    // Split update ("a" + "bc") yields the same digest.
+    setArgs({kShaCtx});
+    (void)hle.dispatch(kOrdinalXcSHAInit);
+    setArgs({kShaCtx, kShaIn, 1U});
+    (void)hle.dispatch(kOrdinalXcSHAUpdate);
+    setArgs({kShaCtx, kShaIn + 1U, 2U});
+    (void)hle.dispatch(kOrdinalXcSHAUpdate);
+    setArgs({kShaCtx, kShaOut});
+    (void)hle.dispatch(kOrdinalXcSHAFinal);
+    CHECK(readDigestText() == "A9993E364706816ABA3E25717850C26C9CD0D89D");
+
+    // --- ExQueryNonVolatileSetting: 256-byte EEPROM block -----------------
+    setArgs({0xFFFFU, 0x3200U, 0x3300U, 256U, 0x3204U});
+    result = hle.dispatch(kOrdinalExQueryNonVolatileSetting);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(cpu.esp == kFrameBase + 24U);
+    CHECK(guestRead32(memory, 0x3200U) == 3U);    // REG_BINARY
+    CHECK(guestRead32(memory, 0x3204U) == 256U);
+    CHECK(guestRead32(memory, 0x3300U) == 0U);    // deterministic zero block
+    setArgs({0x0007U, 0x3200U, 0x3300U, 256U, 0x3204U});
+    result = hle.dispatch(kOrdinalExQueryNonVolatileSetting);
+    CHECK(cpu.eax == 0xC0000034U);                // STATUS_OBJECT_NAME_NOT_FOUND
+
+    // --- NtOpenSymbolicLinkObject: \??\T: exists, \??\Q: does not ---------
+    CHECK(putGuest32(memory, 0x3400U, 0U));       // RootDirectory
+    CHECK(putGuest32(memory, 0x3404U, 0x3420U));  // ObjectName -> ANSI_STRING
+    CHECK(putGuest32(memory, 0x3408U, 0x40U));    // OBJ_CASE_INSENSITIVE
+    CHECK(putGuest32(memory, 0x3424U, 0x3440U));  // ANSI_STRING.Buffer
+    memory.write(0x3440U, std::span<const std::byte>(bytesOfString("\\??\\T:").data(), 6));
+    memory.write(0x3420U, std::span<const std::byte>({std::byte{6}, std::byte{0}, std::byte{7}, std::byte{0}}));
+    const std::size_t allocBefore = hle.activeAllocations();
+    setArgs({0x3460U, 0x3400U});
+    result = hle.dispatch(kOrdinalNtOpenSymbolicLinkObject);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    const std::uint32_t symHandle = guestRead32(memory, 0x3460U);
+    CHECK(symHandle >= 0x20000U && symHandle < kTrampolineBase);
+    CHECK(hle.activeAllocations() == allocBefore + 1U);
+    setArgs({symHandle});
+    result = hle.dispatch(kOrdinalNtClose);
+    CHECK(cpu.eax == 0U);
+    CHECK(hle.activeAllocations() == allocBefore);
+    memory.write(0x3440U, std::span<const std::byte>(bytesOfString("\\??\\Q:").data(), 6));
+    setArgs({0x3460U, 0x3400U});
+    result = hle.dispatch(kOrdinalNtOpenSymbolicLinkObject);
+    CHECK(cpu.eax == 0xC0000034U);                // STATUS_OBJECT_NAME_NOT_FOUND
+    // "D:" exists only when a disc image is mounted (none in this unit test).
+    memory.write(0x3440U, std::span<const std::byte>(bytesOfString("\\??\\D:").data(), 6));
+    setArgs({0x3460U, 0x3400U});
+    result = hle.dispatch(kOrdinalNtOpenSymbolicLinkObject);
+    CHECK(cpu.eax == 0xC0000034U);
+
+    // --- AvSendTVEncoderOption / AvSetDisplayMode -------------------------
+    setArgs({0xFD000000U, 6U, 0U, 0x3500U});
+    result = hle.dispatch(kOrdinalAvSendTVEncoderOption);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(guestRead32(memory, 0x3500U) == 0x00400101U);  // AV_PACK_STANDARD|NTSCM|60Hz
+    CHECK(!hle.displayModeConfigured());
+    setArgs({0xFD000000U, 0U, 0x04010101U, 0x12U, 2560U, 0x00052000U});
+    result = hle.dispatch(kOrdinalAvSetDisplayMode);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);                         // Step 0 = mode complete
+    CHECK(hle.displayModeConfigured());
+    CHECK(hle.displayFbAddress() == 0x00052000U);
+    CHECK(hle.displayPitch() == 2560U);
+    CHECK(hle.displayFormat() == 0x12U);
+    CHECK(hle.displayModeWord() == 0x04010101U);
+
+    // --- KeGetCurrentThread / InterlockedExchange / critical sections -----
+    setArgs({});
+    result = hle.dispatch(kOrdinalKeGetCurrentThread);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == kTebBase + kTebThreadObjectOffset);
+    putGuest32(memory, 0x3600U, 0x1234U);
+    cpu.ecx = 0x3600U;
+    cpu.edx = 0x5678U;
+    setArgs({});
+    result = hle.dispatch(kOrdinalInterlockedExchange);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0x1234U);
+    CHECK(guestRead32(memory, 0x3600U) == 0x5678U);
+    CHECK(cpu.esp == kFrameBase + 4U);            // fastcall: 0 stack bytes
+    CHECK(putGuest32(memory, 0x3610U, 0xFFFFFFFFU));
+    setArgs({0x3610U});
+    result = hle.dispatch(kOrdinalRtlInitializeCriticalSection);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(guestRead32(memory, 0x3610U) == 0U);
+    CHECK(guestRead32(memory, 0x3610U + 20U) == 0U);
+    setArgs({0x3610U});
+    result = hle.dispatch(kOrdinalRtlTryEnterCriticalSection);
+    CHECK(cpu.eax == 1U);
+    setArgs({0xC0000034U});
+    result = hle.dispatch(kOrdinalRtlNtStatusToDosError);
+    CHECK(cpu.eax == 2U);
+    setArgs({0x00000000U});
+    result = hle.dispatch(kOrdinalRtlNtStatusToDosError);
+    CHECK(cpu.eax == 0U);
+
+    // --- Console stdout (NtWriteFile handle 1) ----------------------------
+    const std::string consoleText = "Hi console\n";
+    memory.write(0x3700U, std::span<const std::byte>(
+        reinterpret_cast<const std::byte*>(consoleText.data()), consoleText.size()));
+    setArgs({1U, 0U, 0U, 0U, 0x3740U, 0x3700U, static_cast<std::uint32_t>(consoleText.size()), 0U});
+    result = hle.dispatch(kOrdinalNtWriteFile);
+    CHECK(result.exit == ExitReason::None);
+    CHECK(cpu.eax == 0U);
+    CHECK(guestRead32(memory, 0x3740U + 4U) == consoleText.size());
+    CHECK(containsLog("Hi console"));
+
+    // --- Ordinals added in phase 13 are reported as implemented -----------
+    for (std::uint32_t ordinal : {kOrdinalNtCreateMutant, kOrdinalNtReleaseMutant,
+                                  kOrdinalXcSHAInit, kOrdinalXcSHAUpdate, kOrdinalXcSHAFinal,
+                                  kOrdinalExQueryNonVolatileSetting, kOrdinalNtOpenSymbolicLinkObject,
+                                  kOrdinalAvSetDisplayMode, kOrdinalAvSendTVEncoderOption,
+                                  kOrdinalKeGetCurrentThread, kOrdinalInterlockedExchange,
+                                  kOrdinalRtlInitializeCriticalSection, kOrdinalRtlEnterCriticalSection,
+                                  kOrdinalRtlLeaveCriticalSection, kOrdinalRtlTryEnterCriticalSection,
+                                  kOrdinalRtlNtStatusToDosError, kOrdinalNtWaitForSingleObject,
+                                  kOrdinalNtYieldExecution, kOrdinalNtCreateEvent, kOrdinalNtSetEvent,
+                                  kOrdinalNtClearEvent, kOrdinalNtPulseEvent}) {
+        CHECK(KernelHle::isImplementedOrdinal(ordinal));
+    }
+    CHECK(kOrdinalNtCreateMutant == 192U && kOrdinalXcSHAInit == 335U &&
+          kOrdinalXcSHAUpdate == 336U && kOrdinalXcSHAFinal == 337U &&
+          kOrdinalExQueryNonVolatileSetting == 24U && kOrdinalNtOpenSymbolicLinkObject == 203U &&
+          kOrdinalAvSetDisplayMode == 3U && kOrdinalAvSendTVEncoderOption == 2U &&
+          kOrdinalKeGetCurrentThread == 104U && kOrdinalInterlockedExchange == 54U &&
+          kOrdinalNtWaitForSingleObject == 233U && kOrdinalNtWriteFile == 236U);
+}
+
+void testPhase13CompiledCDemo() {
+#ifdef CAIRN_TEST_FIXTURE_DIR
+    const std::filesystem::path fixtureDir = CAIRN_TEST_FIXTURE_DIR;
+#else
+    const std::filesystem::path fixtureDir = std::filesystem::path(__FILE__).parent_path() / "fixtures";
+#endif
+    const std::filesystem::path path = fixtureDir / "CAIRNX-C-Homebrew-Demo.xbe";
+    std::ifstream input(path, std::ios::binary);
+    std::vector<std::byte> xbe;
+    if (input) {
+        input.seekg(0, std::ios::end);
+        const std::streamoff size = input.tellg();
+        if (size > 0 && size <= 1024 * 1024) {
+            input.seekg(0, std::ios::beg);
+            xbe.resize(static_cast<std::size_t>(size));
+            input.read(reinterpret_cast<char*>(xbe.data()), size);
+        }
+    }
+    CHECK(xbe.size() == 6656U);
+    if (xbe.empty()) {
+        return;
+    }
+    const std::string name = "CAIRNX-C-Homebrew-Demo.xbe";
+    const GuestSnapshot on = runGuestSnapshot(xbe, true, name);
+    const GuestSnapshot off = runGuestSnapshot(xbe, false, name);
+    checkSnapshotEquivalence(on, off, "C-Homebrew-Demo");
+    CHECK(on.halted);
+    CHECK(on.exitReason == "halted");
+    CHECK(on.steps == 286U);
+    CHECK(on.perf.cacheHits > 0U);
+    CHECK(on.perf.cachedBlocks > 0U);
+    CHECK(off.perf.cacheHits == 0U);
+    CHECK(snapshotLogContains(on, "C demo: compiler=clang mainSum=2842719179 flags=0 gpu=A1 mcp=B1 imageLen=29"));
+    CHECK(snapshotLogContains(on, "C demo: image=D:\\CAIRNX-C-Homebrew-Demo.xbe"));
+    CHECK(snapshotLogContains(on, "C demo: createThread status=0 handle=000241C0 tid=264"));
+    CHECK(snapshotLogContains(on, "C demo worker: kthread=00024000 sum=3063019092"));
+    CHECK(snapshotLogContains(on, "C demo: wait status=0 workerMagic=574F524B workerSum=3063019092"));
+    CHECK(snapshotLogContains(on, "C demo: done OK"));
+    CHECK(snapshotLogContains(on, "[HLE] HalReturnToFirmware(routine=0)"));
+}
+
 int main() {
     testReaderBasics();
     testXbeRetail();
@@ -10042,6 +10455,9 @@ int main() {
     testPhase12KernelOrdinals();
     testPhase12LoaderTeb();
     testPhase12SehTebDemo();
+    testPhase13X86Instructions();
+    testPhase13KernelAndFeatures();
+    testPhase13CompiledCDemo();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);
