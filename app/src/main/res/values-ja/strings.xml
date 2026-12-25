@@ -160,4 +160,9 @@
     <string name="hud_line_video">"画質 %1$s  ·  %2$s"</string>
     <string name="session_console_header">"リアルタイムセッション  ·  %1$s"</string>
     <string name="error_session_start">"このファイルのリアルタイムセッションを開始できませんでした。"</string>
+
+    <!-- プレーヤー プレビュー（デモ モード）とクラッシュ セーフティ ネット -->
+    <string name="player_preview_button">"▶  プレーヤー プレビュー"</string>
+    <string name="preview_session_title">"プレーヤー プレビュー (デモ)"</string>
+    <string name="crash_dialog_title">"CAIRNX エラー レポート"</string>
 </resources>

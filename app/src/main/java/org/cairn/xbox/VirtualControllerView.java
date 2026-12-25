@@ -41,6 +41,11 @@ public final class VirtualControllerView extends View {
         void onGamepadStateChanged(int buttons, int lt, int rt, int lx, int ly, int rx, int ry);
     }
 
+    /** Crash safety net: reports unexpected errors instead of killing the app. */
+    public interface OnErrorListener {
+        void onControllerError(String where, Throwable error);
+    }
+
     private static final int CONTROL_NONE = 0;
     private static final int CONTROL_DPAD = 1;
     private static final int CONTROL_LSTICK = 2;
@@ -111,10 +116,15 @@ public final class VirtualControllerView extends View {
     private float stickNormY = 0f;
 
     private OnStateChangedListener stateListener;
+    private OnErrorListener errorListener;
 
     public VirtualControllerView(Context context) {
         super(context);
-        init();
+        try {
+            init();
+        } catch (Throwable error) {
+            reportError("controller.init", error);
+        }
     }
 
     private void init() {
@@ -132,9 +142,32 @@ public final class VirtualControllerView extends View {
         stateListener = listener;
     }
 
+    public void setOnErrorListener(OnErrorListener listener) {
+        errorListener = listener;
+    }
+
+    private void reportError(String where, Throwable error) {
+        final OnErrorListener listener = errorListener;
+        if (listener != null) {
+            try {
+                listener.onControllerError(where, error);
+            } catch (Throwable ignored) {
+                // The listener itself failed; nothing else is safe to do here.
+            }
+        }
+    }
+
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
+        try {
+            layoutControls(w, h);
+        } catch (Throwable error) {
+            reportError("controller.onSizeChanged", error);
+        }
+    }
+
+    private void layoutControls(int w, int h) {
         if (w <= 0 || h <= 0) {
             return;
         }
@@ -181,54 +214,79 @@ public final class VirtualControllerView extends View {
     }
 
     public void releaseAll() {
-        if (pointerControls.size() == 0 && currentButtons == 0 && currentLt == 0
-                && currentRt == 0 && currentLx == 0 && currentLy == 0) {
-            return;
+        try {
+            if (pointerControls.size() == 0 && currentButtons == 0 && currentLt == 0
+                    && currentRt == 0 && currentLx == 0 && currentLy == 0) {
+                return;
+            }
+            pointerControls.clear();
+            dpadButtons = 0;
+            stickActive = false;
+            stickNormX = 0f;
+            stickNormY = 0f;
+            applyState(0, 0, 0, 0, 0);
+            invalidate();
+        } catch (Throwable error) {
+            reportError("controller.releaseAll", error);
         }
-        pointerControls.clear();
-        dpadButtons = 0;
-        stickActive = false;
-        stickNormX = 0f;
-        stickNormY = 0f;
-        applyState(0, 0, 0, 0, 0);
-        invalidate();
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        final int action = event.getActionMasked();
-        switch (action) {
-            case MotionEvent.ACTION_DOWN:
-            case MotionEvent.ACTION_POINTER_DOWN: {
-                final int index = event.getActionIndex();
-                final int id = event.getPointerId(index);
-                final int control = hitTest(event.getX(index), event.getY(index));
-                if (control != CONTROL_NONE) {
-                    pointerControls.put(id, control);
-                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        try {
+            if (event == null) {
+                return false;
+            }
+            final int action = event.getActionMasked();
+            switch (action) {
+                case MotionEvent.ACTION_DOWN:
+                case MotionEvent.ACTION_POINTER_DOWN: {
+                    final int index = event.getActionIndex();
+                    if (index < 0 || index >= event.getPointerCount()) {
+                        return true;
+                    }
+                    final int id = event.getPointerId(index);
+                    final int control = hitTest(event.getX(index), event.getY(index));
+                    if (control != CONTROL_NONE) {
+                        pointerControls.put(id, control);
+                        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    }
+                    updateFromPointers(event);
+                    return true;
                 }
-                updateFromPointers(event);
-                return true;
+                case MotionEvent.ACTION_MOVE:
+                    updateFromPointers(event);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_POINTER_UP: {
+                    final int index = event.getActionIndex();
+                    if (index >= 0 && index < event.getPointerCount()) {
+                        pointerControls.delete(event.getPointerId(index));
+                    }
+                    updateFromPointers(event);
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL:
+                    releaseAll();
+                    return true;
+                default:
+                    return super.onTouchEvent(event);
             }
-            case MotionEvent.ACTION_MOVE:
-                updateFromPointers(event);
-                return true;
-            case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_POINTER_UP: {
-                final int index = event.getActionIndex();
-                pointerControls.delete(event.getPointerId(index));
-                updateFromPointers(event);
-                return true;
-            }
-            case MotionEvent.ACTION_CANCEL:
+        } catch (Throwable error) {
+            reportError("controller.onTouchEvent", error);
+            try {
                 releaseAll();
-                return true;
-            default:
-                return super.onTouchEvent(event);
+            } catch (Throwable ignored) {
+                // Keep the touch dispatcher alive even if cleanup fails.
+            }
+            return true;
         }
     }
 
     private int hitTest(float x, float y) {
+        if (dpadCell <= 0f) {
+            return CONTROL_NONE;
+        }
         if (ltRect.contains(x, y)) {
             return CONTROL_LT;
         }
@@ -294,7 +352,7 @@ public final class VirtualControllerView extends View {
             final int pointerId = pointerControls.keyAt(i);
             final int control = pointerControls.valueAt(i);
             final int pointerIndex = event.findPointerIndex(pointerId);
-            if (pointerIndex < 0) {
+            if (pointerIndex < 0 || pointerIndex >= event.getPointerCount()) {
                 continue;
             }
             final float x = event.getX(pointerIndex);
@@ -350,6 +408,9 @@ public final class VirtualControllerView extends View {
     }
 
     private int dpadBitsFor(float x, float y) {
+        if (dpadCell <= 0f) {
+            return 0;
+        }
         final float dx = x - dpadCx;
         final float dy = y - dpadCy;
         final float distance = (float) Math.hypot(dx, dy);
@@ -421,14 +482,18 @@ public final class VirtualControllerView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (dpadCell <= 0f) {
+        if (canvas == null || dpadCell <= 0f || getWidth() <= 0 || getHeight() <= 0) {
             return;
         }
-        drawTriggers(canvas);
-        drawDpad(canvas);
-        drawLeftStick(canvas);
-        drawMenuChips(canvas);
-        drawFaceButtons(canvas);
+        try {
+            drawTriggers(canvas);
+            drawDpad(canvas);
+            drawLeftStick(canvas);
+            drawMenuChips(canvas);
+            drawFaceButtons(canvas);
+        } catch (Throwable error) {
+            reportError("controller.onDraw", error);
+        }
     }
 
     private void drawRoundedRect(Canvas canvas, RectF rect, float radius, int fillColor,

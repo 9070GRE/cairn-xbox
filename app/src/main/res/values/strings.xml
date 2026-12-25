@@ -162,4 +162,9 @@
     <string name="hud_line_video">"VIDEO %1$s  ·  %2$s"</string>
     <string name="session_console_header">"Live session  ·  %1$s"</string>
     <string name="error_session_start">"Could not start the live session for this file."</string>
+
+    <!-- Player preview (demo mode) and crash safety net -->
+    <string name="player_preview_button">"▶  Player preview"</string>
+    <string name="preview_session_title">"Player preview (demo)"</string>
+    <string name="crash_dialog_title">"CAIRNX error report"</string>
 </resources>

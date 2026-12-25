@@ -19,6 +19,7 @@ import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -161,17 +162,22 @@ public final class MainActivity extends Activity {
     }
 
     private void configureSystemBars() {
-        Window window = getWindow();
-        window.getDecorView().setBackgroundColor(COLOR_BACKGROUND);
-        if (Build.VERSION.SDK_INT >= 30) {
-            WindowInsetsController controller = window.getInsetsController();
-            if (controller != null) {
-                controller.setSystemBarsAppearance(0,
-                        WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        try {
+            Window window = getWindow();
+            // getDecorView() installs the decor so getInsetsController() is safe.
+            window.getDecorView().setBackgroundColor(COLOR_BACKGROUND);
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsetsController controller = window.getInsetsController();
+                if (controller != null) {
+                    controller.setSystemBarsAppearance(0,
+                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+                }
+            } else {
+                applyLegacySystemBars(window);
             }
-        } else {
-            applyLegacySystemBars(window);
+        } catch (Throwable ignored) {
+            // System bar styling is cosmetic; never fail the library screen for it.
         }
     }
 
@@ -190,7 +196,12 @@ public final class MainActivity extends Activity {
 
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setPadding(dp(20), dp(26), dp(20), dp(28));
+        final int pageLeft = dp(20);
+        final int pageTop = dp(26);
+        final int pageRight = dp(20);
+        final int pageBottom = dp(28);
+        page.setPadding(pageLeft, pageTop, pageRight, pageBottom);
+        applySystemInsetPadding(scrollView, page, pageLeft, pageTop, pageRight, pageBottom);
         scrollView.addView(page);
 
         TextView brand = text(getString(R.string.brand), 11, COLOR_MUTED);
@@ -229,6 +240,24 @@ public final class MainActivity extends Activity {
         supportedTypes.setPadding(0, dp(12), 0, 0);
         page.addView(supportedTypes);
 
+        // Opens PlayerActivity in demo mode without any .xbe/.iso file, so the
+        // translucent CAIRNX quick-menu logo, virtual/physical controllers and
+        // Video / Quality settings can be tested straight from the library.
+        Button previewButton = new Button(this);
+        previewButton.setText(getString(R.string.player_preview_button));
+        previewButton.setAllCaps(false);
+        previewButton.setTextColor(Color.WHITE);
+        previewButton.setTextSize(15);
+        previewButton.setTypeface(Typeface.DEFAULT_BOLD);
+        previewButton.setPadding(dp(16), 0, dp(16), 0);
+        previewButton.setBackground(rounded(Color.rgb(45, 58, 86), COLOR_SUCCESS, 14, 1));
+        previewButton.setBackgroundTintList(null);
+        previewButton.setOnClickListener(view -> openPlayerPreview());
+        LinearLayout.LayoutParams previewParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(50));
+        previewParams.topMargin = dp(12);
+        page.addView(previewButton, previewParams);
+
         scanStatusView = text("", 13, COLOR_ACCENT);
         scanStatusView.setPadding(0, dp(10), 0, 0);
         scanStatusView.setVisibility(View.GONE);
@@ -263,6 +292,59 @@ public final class MainActivity extends Activity {
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
         startActivityForResult(intent, REQUEST_GAME_FILE);
+    }
+
+    private void openPlayerPreview() {
+        try {
+            Intent intent = new Intent(this, PlayerActivity.class);
+            intent.putExtra(PlayerActivity.EXTRA_DEMO, true);
+            startActivity(intent);
+        } catch (Throwable error) {
+            String detail = error.getMessage();
+            if (detail == null || detail.isEmpty()) {
+                detail = error.getClass().getSimpleName();
+            }
+            Toast.makeText(this, detail, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    // Adds the status bar / display cutout / navigation bar insets to the
+    // page padding. Android 15+ (targetSdk 35+) forces edge-to-edge, so the
+    // library header would otherwise sit right under the status bar/notch.
+    private void applySystemInsetPadding(View root, LinearLayout page,
+                                         int baseLeft, int baseTop, int baseRight, int baseBottom) {
+        try {
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
+                int left = baseLeft;
+                int top = baseTop;
+                int right = baseRight;
+                int bottom = baseBottom;
+                try {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        top += insets.getInsets(WindowInsets.Type.systemBars()
+                                | WindowInsets.Type.displayCutout()).top;
+                        left += insets.getInsets(WindowInsets.Type.systemBars()
+                                | WindowInsets.Type.displayCutout()).left;
+                        right += insets.getInsets(WindowInsets.Type.systemBars()
+                                | WindowInsets.Type.displayCutout()).right;
+                        bottom += insets.getInsets(WindowInsets.Type.systemBars()
+                                | WindowInsets.Type.displayCutout()).bottom;
+                    } else {
+                        top += insets.getSystemWindowInsetTop();
+                        left += insets.getSystemWindowInsetLeft();
+                        right += insets.getSystemWindowInsetRight();
+                        bottom += insets.getSystemWindowInsetBottom();
+                    }
+                } catch (Throwable ignored) {
+                    // Keep the base padding if insets cannot be read.
+                }
+                page.setPadding(left, top, right, bottom);
+                return insets;
+            });
+            root.requestApplyInsets();
+        } catch (Throwable ignored) {
+            // Fall back to the base padding.
+        }
     }
 
     @Override

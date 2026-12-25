@@ -160,4 +160,9 @@
     <string name="hud_line_video">"画质 %1$s  ·  %2$s"</string>
     <string name="session_console_header">"实时会话  ·  %1$s"</string>
     <string name="error_session_start">"无法为此文件启动实时会话。"</string>
+
+    <!-- 播放器预览（演示模式）与崩溃安全网 -->
+    <string name="player_preview_button">"▶  播放器预览"</string>
+    <string name="preview_session_title">"播放器预览（演示）"</string>
+    <string name="crash_dialog_title">"CAIRNX 错误报告"</string>
 </resources>

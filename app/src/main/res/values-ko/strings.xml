@@ -160,4 +160,9 @@
     <string name="hud_line_video">"화질 %1$s  ·  %2$s"</string>
     <string name="session_console_header">"실시간 세션  ·  %1$s"</string>
     <string name="error_session_start">"이 파일의 실시간 세션을 시작하지 못했습니다."</string>
+
+    <!-- 플레이어 미리보기(데모 모드) 및 크래시 안전망 -->
+    <string name="player_preview_button">"▶  플레이어 미리보기"</string>
+    <string name="preview_session_title">"플레이어 미리보기 (데모)"</string>
+    <string name="crash_dialog_title">"CAIRNX 오류 보고"</string>
 </resources>

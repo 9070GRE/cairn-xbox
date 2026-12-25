@@ -1,6 +1,7 @@
 #include <jni.h>
 
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,6 +32,47 @@ std::string jstringToStd(JNIEnv* env, jstring value) {
     return out;
 }
 
+// RAII wrapper around a caller-owned Java int[]: validates the length before
+// pinning the elements and always releases them, even if a C++ exception is
+// thrown while drawing (std::bad_alloc on a low-memory phone, etc.).
+class IntArrayElements {
+public:
+    IntArrayElements(JNIEnv* env, jintArray array, jsize minimumLength)
+        : env_(env), array_(array) {
+        if (env_ == nullptr || array_ == nullptr) {
+            return;
+        }
+        const jsize length = env_->GetArrayLength(array_);
+        if (length < minimumLength) {
+            return;
+        }
+        elements_ = env_->GetIntArrayElements(array_, nullptr);
+    }
+
+    ~IntArrayElements() {
+        if (env_ != nullptr && array_ != nullptr && elements_ != nullptr) {
+            env_->ReleaseIntArrayElements(array_, elements_, 0);
+        }
+    }
+
+    IntArrayElements(const IntArrayElements&) = delete;
+    IntArrayElements& operator=(const IntArrayElements&) = delete;
+
+    jint* data() const noexcept { return elements_; }
+    bool valid() const noexcept { return elements_ != nullptr; }
+
+private:
+    JNIEnv* env_ = nullptr;
+    jintArray array_ = nullptr;
+    jint* elements_ = nullptr;
+};
+
+std::string describeException(const std::exception& error) {
+    const char* what = error.what();
+    return (what != nullptr && what[0] != '\0') ? std::string(what)
+                                                 : std::string("std::exception");
+}
+
 // Shared controller state fed by VirtualControllerView and physical pads.
 cairn::InputState g_inputState;
 
@@ -39,7 +81,7 @@ cairn::InputState g_inputState;
 std::mutex g_framebufferMutex;
 cairn::Framebuffer g_statusFramebuffer;
 
-// Live progress for the currently executing nativeRunFd call.
+// Live progress for the currently executing run / session.
 cairn::RunProgress g_runProgress;
 
 // Last finished run metadata, shown on the status frame after execution ends.
@@ -79,14 +121,24 @@ void storeSessionProgressLocked(bool running) {
     g_runProgress.eax.store(p.eax.load());
 }
 
+void appendSessionLogLine(const std::string& line) {
+    std::lock_guard<std::mutex> lock(g_sessionMutex);
+    g_sessionLogText += line;
+    g_sessionLogText += '\n';
+}
+
 }  // namespace
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_cairn_xbox_NativeBridge_nativeStatus(JNIEnv* env, jclass /* clazz */) {
-    const std::string status =
-        "Cairn native core " CAIRN_VERSION
-        " loaded; phase 4 live session, XID input, guest framebuffer, and video settings ready.";
-    return env->NewStringUTF(status.c_str());
+    try {
+        const std::string status =
+            "Cairn native core " CAIRN_VERSION
+            " loaded; phase 4 live session, XID input, guest framebuffer, and video settings ready.";
+        return env->NewStringUTF(status.c_str());
+    } catch (...) {
+        return env->NewStringUTF("Cairn native core " CAIRN_VERSION " loaded");
+    }
 }
 
 // Inspects an open file descriptor (owned by Java's ParcelFileDescriptor).
@@ -98,24 +150,28 @@ Java_org_cairn_xbox_NativeBridge_nativeInspectFd(JNIEnv* env,
                                                  jint fd,
                                                  jlong fileSize,
                                                  jstring displayName) {
-    const std::string name = jstringToStd(env, displayName);
-    const std::uint64_t fallbackSize =
-        fileSize > 0 ? static_cast<std::uint64_t>(fileSize) : 0ULL;
+    try {
+        const std::string name = jstringToStd(env, displayName);
+        const std::uint64_t fallbackSize =
+            fileSize > 0 ? static_cast<std::uint64_t>(fileSize) : 0ULL;
 
-    cairn::FdReader reader(static_cast<int>(fd), fallbackSize);
-    cairn::InspectionResult result;
-    if (!reader.isOpen()) {
-        result.ok = false;
-        result.format = cairn::GameFormat::Error;
-        result.displayName = name;
-        result.status = "Cannot read file";
-        result.error = "Failed to duplicate or stat the file descriptor";
-    } else {
-        result = cairn::inspectGameFile(reader, name);
+        cairn::FdReader reader(static_cast<int>(fd), fallbackSize);
+        cairn::InspectionResult result;
+        if (!reader.isOpen()) {
+            result.ok = false;
+            result.format = cairn::GameFormat::Error;
+            result.displayName = name;
+            result.status = "Cannot read file";
+            result.error = "Failed to duplicate or stat the file descriptor";
+        } else {
+            result = cairn::inspectGameFile(reader, name);
+        }
+
+        const std::string json = cairn::toJson(result);
+        return env->NewStringUTF(json.c_str());
+    } catch (...) {
+        return env->NewStringUTF("{\"ok\":false,\"format\":\"ERR\",\"error\":\"native inspect failed\"}");
     }
-
-    const std::string json = cairn::toJson(result);
-    return env->NewStringUTF(json.c_str());
 }
 
 // Loads and runs an .xbe or .xiso/.iso game file from an open descriptor with
@@ -129,42 +185,46 @@ Java_org_cairn_xbox_NativeBridge_nativeRunFd(JNIEnv* env,
                                              jlong fileSize,
                                              jstring displayName,
                                              jint maxSteps) {
-    const std::string name = jstringToStd(env, displayName);
-    const std::uint64_t fallbackSize =
-        fileSize > 0 ? static_cast<std::uint64_t>(fileSize) : 0ULL;
+    try {
+        const std::string name = jstringToStd(env, displayName);
+        const std::uint64_t fallbackSize =
+            fileSize > 0 ? static_cast<std::uint64_t>(fileSize) : 0ULL;
 
-    {
-        std::lock_guard<std::mutex> lock(g_runMetaMutex);
-        g_lastTitle = name;
-        g_lastExitReason.clear();
-        g_lastKernelCalls = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_runMetaMutex);
+            g_lastTitle = name;
+            g_lastExitReason.clear();
+            g_lastKernelCalls = 0;
+        }
+
+        cairn::FdReader reader(static_cast<int>(fd), fallbackSize);
+        cairn::RunResult result;
+        if (!reader.isOpen()) {
+            result.ok = false;
+            result.loaded = false;
+            result.halted = false;
+            result.format = "ERR";
+            result.displayName = name;
+            result.exitReason = "load_error";
+            result.error = "Failed to duplicate or stat the file descriptor";
+        } else {
+            const std::uint64_t stepBudget =
+                maxSteps > 0 ? static_cast<std::uint64_t>(maxSteps) : 0ULL;
+            result = cairn::runFromReader(reader, name, stepBudget, &g_runProgress);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_runMetaMutex);
+            g_lastTitle = result.title.empty() ? name : result.title;
+            g_lastExitReason = result.exitReason;
+            g_lastKernelCalls = result.kernelCalls;
+        }
+
+        const std::string json = cairn::toJson(result);
+        return env->NewStringUTF(json.c_str());
+    } catch (...) {
+        return env->NewStringUTF("{\"ok\":false,\"exitReason\":\"error\",\"error\":\"native run failed\"}");
     }
-
-    cairn::FdReader reader(static_cast<int>(fd), fallbackSize);
-    cairn::RunResult result;
-    if (!reader.isOpen()) {
-        result.ok = false;
-        result.loaded = false;
-        result.halted = false;
-        result.format = "ERR";
-        result.displayName = name;
-        result.exitReason = "load_error";
-        result.error = "Failed to duplicate or stat the file descriptor";
-    } else {
-        const std::uint64_t stepBudget =
-            maxSteps > 0 ? static_cast<std::uint64_t>(maxSteps) : 0ULL;
-        result = cairn::runFromReader(reader, name, stepBudget, &g_runProgress);
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(g_runMetaMutex);
-        g_lastTitle = result.title.empty() ? name : result.title;
-        g_lastExitReason = result.exitReason;
-        g_lastKernelCalls = result.kernelCalls;
-    }
-
-    const std::string json = cairn::toJson(result);
-    return env->NewStringUTF(json.c_str());
 }
 
 // Updates the common Xbox gamepad state. Called by the virtual touch pad and
@@ -179,28 +239,38 @@ Java_org_cairn_xbox_NativeBridge_nativeSetGamepadState(JNIEnv* /* env */,
                                                        jint ly,
                                                        jint rx,
                                                        jint ry) {
-    cairn::XboxGamepadState state;
-    state.buttons = static_cast<std::uint32_t>(buttons) & cairn::kXboxButtonAll;
-    state.lt = static_cast<std::int32_t>(lt);
-    state.rt = static_cast<std::int32_t>(rt);
-    state.lx = static_cast<std::int32_t>(lx);
-    state.ly = static_cast<std::int32_t>(ly);
-    state.rx = static_cast<std::int32_t>(rx);
-    state.ry = static_cast<std::int32_t>(ry);
-    g_inputState.setState(state);
+    try {
+        cairn::XboxGamepadState state;
+        state.buttons = static_cast<std::uint32_t>(buttons) & cairn::kXboxButtonAll;
+        state.lt = static_cast<std::int32_t>(lt);
+        state.rt = static_cast<std::int32_t>(rt);
+        state.lx = static_cast<std::int32_t>(lx);
+        state.ly = static_cast<std::int32_t>(ly);
+        state.rx = static_cast<std::int32_t>(rx);
+        state.ry = static_cast<std::int32_t>(ry);
+        g_inputState.setState(state);
+    } catch (...) {
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_org_cairn_xbox_NativeBridge_nativeResetInput(JNIEnv* /* env */,
                                                   jclass /* clazz */) {
-    g_inputState.reset();
+    try {
+        g_inputState.reset();
+    } catch (...) {
+    }
 }
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_cairn_xbox_NativeBridge_nativeGetGamepadSummary(JNIEnv* env,
                                                          jclass /* clazz */) {
-    const std::string summary = g_inputState.summary();
-    return env->NewStringUTF(summary.c_str());
+    try {
+        const std::string summary = g_inputState.summary();
+        return env->NewStringUTF(summary.c_str());
+    } catch (...) {
+        return env->NewStringUTF("none");
+    }
 }
 
 // Renders the 640x480 phase-3 status frame (engine state + controller
@@ -217,39 +287,42 @@ Java_org_cairn_xbox_NativeBridge_nativeRenderTestFrame(JNIEnv* env,
                                                        jint steps,
                                                        jint eip,
                                                        jint eax) {
-    if (outArgb == nullptr || width <= 0 || height <= 0 || width > 4096 || height > 4096) {
-        return;
-    }
-    const jsize length = env->GetArrayLength(outArgb);
-    const long long needed = static_cast<long long>(width) * static_cast<long long>(height);
-    if (needed <= 0 || static_cast<long long>(length) < needed) {
-        return;
-    }
+    try {
+        if (outArgb == nullptr || width <= 0 || height <= 0 || width > 4096 || height > 4096) {
+            return;
+        }
+        const long long needed = static_cast<long long>(width) * static_cast<long long>(height);
+        if (needed <= 0) {
+            return;
+        }
+        IntArrayElements elements(env, outArgb, static_cast<jsize>(needed));
+        if (!elements.valid()) {
+            return;
+        }
 
-    cairn::StatusFrameInfo info;
-    info.running = running != JNI_FALSE;
-    info.steps = steps > 0 ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(steps)) : 0ULL;
-    info.eip = static_cast<std::uint32_t>(eip);
-    info.eax = static_cast<std::uint32_t>(eax);
-    info.frameIndex = frameIndex >= 0 ? static_cast<std::uint64_t>(frameIndex) : 0ULL;
-    {
-        std::lock_guard<std::mutex> lock(g_runMetaMutex);
-        info.title = g_lastTitle;
-        info.exitReason = g_lastExitReason;
-        info.kernelCalls = g_lastKernelCalls;
-    }
+        cairn::StatusFrameInfo info;
+        info.running = running != JNI_FALSE;
+        info.steps = steps > 0 ? static_cast<std::uint64_t>(static_cast<std::uint32_t>(steps)) : 0ULL;
+        info.eip = static_cast<std::uint32_t>(eip);
+        info.eax = static_cast<std::uint32_t>(eax);
+        info.frameIndex = frameIndex >= 0 ? static_cast<std::uint64_t>(frameIndex) : 0ULL;
+        {
+            std::lock_guard<std::mutex> lock(g_runMetaMutex);
+            info.title = g_lastTitle;
+            info.exitReason = g_lastExitReason;
+            info.kernelCalls = g_lastKernelCalls;
+        }
 
-    jint* elements = env->GetIntArrayElements(outArgb, nullptr);
-    if (elements == nullptr) {
-        return;
+        {
+            std::lock_guard<std::mutex> lock(g_framebufferMutex);
+            cairn::renderStatusFrame(g_statusFramebuffer, info, g_inputState.getState());
+            g_statusFramebuffer.copyScaledTo(reinterpret_cast<std::uint32_t*>(elements.data()),
+                                             static_cast<int>(width), static_cast<int>(height));
+        }
+    } catch (const std::exception&) {
+        // Never let a C++ exception cross the JNI boundary.
+    } catch (...) {
     }
-    {
-        std::lock_guard<std::mutex> lock(g_framebufferMutex);
-        cairn::renderStatusFrame(g_statusFramebuffer, info, g_inputState.getState());
-        g_statusFramebuffer.copyScaledTo(reinterpret_cast<std::uint32_t*>(elements),
-                                         static_cast<int>(width), static_cast<int>(height));
-    }
-    env->ReleaseIntArrayElements(outArgb, elements, 0);
 }
 
 // Copies {running ? 1 : 0, steps, eip, eax} into a preallocated long[4].
@@ -257,15 +330,18 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_cairn_xbox_NativeBridge_nativeGetRunProgress(JNIEnv* env,
                                                       jclass /* clazz */,
                                                       jlongArray out) {
-    if (out == nullptr || env->GetArrayLength(out) < 4) {
-        return;
+    try {
+        if (out == nullptr || env->GetArrayLength(out) < 4) {
+            return;
+        }
+        jlong values[4] = {};
+        values[0] = g_runProgress.running.load() ? 1 : 0;
+        values[1] = static_cast<jlong>(g_runProgress.steps.load());
+        values[2] = static_cast<jlong>(g_runProgress.eip.load());
+        values[3] = static_cast<jlong>(g_runProgress.eax.load());
+        env->SetLongArrayRegion(out, 0, 4, values);
+    } catch (...) {
     }
-    jlong values[4] = {};
-    values[0] = g_runProgress.running.load() ? 1 : 0;
-    values[1] = static_cast<jlong>(g_runProgress.steps.load());
-    values[2] = static_cast<jlong>(g_runProgress.eip.load());
-    values[3] = static_cast<jlong>(g_runProgress.eax.load());
-    env->SetLongArrayRegion(out, 0, 4, values);
 }
 
 // --- Phase 4: live RuntimeSession, XID input HLE, guest framebuffer, video ---
@@ -280,70 +356,86 @@ Java_org_cairn_xbox_NativeBridge_nativeStartSessionFd(JNIEnv* env,
                                                       jint fd,
                                                       jlong fileSize,
                                                       jstring displayName) {
-    const std::string name = jstringToStd(env, displayName);
-    const std::uint64_t fallbackSize =
-        fileSize > 0 ? static_cast<std::uint64_t>(fileSize) : 0ULL;
-    cairn::FdReader reader(static_cast<int>(fd), fallbackSize);
+    try {
+        const std::string name = jstringToStd(env, displayName);
+        const std::uint64_t fallbackSize =
+            fileSize > 0 ? static_cast<std::uint64_t>(fileSize) : 0ULL;
+        cairn::FdReader reader(static_cast<int>(fd), fallbackSize);
 
-    std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
-    if (g_session && g_session->isRunning()) {
-        g_session->stop();
-        appendNewSessionLogsLocked();
-    }
-    g_session.reset();
-    g_sessionLogText.clear();
-    {
-        std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
-        g_guestFramebuffer.setGuestActive(false);
-        g_guestFramebuffer.setFrameInterpolation(g_videoSettings.frameInterp);
-        g_guestFramebuffer.clear(0xFF000000u);
-    }
-    {
-        std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
-        g_lastTitle = name;
-        g_lastExitReason.clear();
-        g_lastKernelCalls = 0;
-    }
-    g_runProgress.running.store(false);
-    g_runProgress.steps.store(0);
-    g_runProgress.eip.store(0);
-    g_runProgress.eax.store(0);
+        std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+        if (g_session && g_session->isRunning()) {
+            g_session->stop();
+            appendNewSessionLogsLocked();
+        }
+        g_session.reset();
+        g_sessionLogText.clear();
+        {
+            std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
+            g_guestFramebuffer.setGuestActive(false);
+            g_guestFramebuffer.setFrameInterpolation(g_videoSettings.frameInterp);
+            g_guestFramebuffer.clear(0xFF000000u);
+        }
+        {
+            std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+            g_lastTitle = name;
+            g_lastExitReason.clear();
+            g_lastKernelCalls = 0;
+        }
+        g_runProgress.running.store(false);
+        g_runProgress.steps.store(0);
+        g_runProgress.eip.store(0);
+        g_runProgress.eax.store(0);
 
-    if (!reader.isOpen()) {
-        g_sessionLogText = "[SESSION] load_error: failed to duplicate or stat the file descriptor\n";
-        std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
-        g_lastExitReason = "load_error";
+        if (!reader.isOpen()) {
+            g_sessionLogText = "[SESSION] load_error: failed to duplicate or stat the file descriptor\n";
+            std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+            g_lastExitReason = "load_error";
+            return JNI_FALSE;
+        }
+
+        auto session = std::make_unique<cairn::RuntimeSession>();
+        session->attachInput(&g_inputState);
+        session->attachFramebuffer(&g_guestFramebuffer);
+        std::string error;
+        if (!session->start(reader, name, &error)) {
+            g_sessionLogText = "[SESSION] load_error: " +
+                               (error.empty() ? std::string("failed to load image") : error) + "\n";
+            std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+            g_lastTitle = name;
+            g_lastExitReason = session->result().exitReason.empty()
+                                   ? std::string("load_error")
+                                   : session->result().exitReason;
+            g_lastKernelCalls = 0;
+            return JNI_FALSE;
+        }
+
+        {
+            std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+            g_lastTitle = session->result().title.empty() ? name : session->result().title;
+            g_lastExitReason.clear();
+            g_lastKernelCalls = 0;
+        }
+        g_runProgress.running.store(true);
+        g_runProgress.steps.store(0);
+        g_runProgress.eip.store(session->progress().eip.load());
+        g_runProgress.eax.store(0);
+        g_session = std::move(session);
+        return JNI_TRUE;
+    } catch (const std::exception& ex) {
+        g_runProgress.running.store(false);
+        try {
+            appendSessionLogLine("[SESSION] runtime error: " + describeException(ex));
+        } catch (...) {
+        }
+        return JNI_FALSE;
+    } catch (...) {
+        g_runProgress.running.store(false);
+        try {
+            appendSessionLogLine("[SESSION] runtime error: unknown exception");
+        } catch (...) {
+        }
         return JNI_FALSE;
     }
-
-    auto session = std::make_unique<cairn::RuntimeSession>();
-    session->attachInput(&g_inputState);
-    session->attachFramebuffer(&g_guestFramebuffer);
-    std::string error;
-    if (!session->start(reader, name, &error)) {
-        g_sessionLogText = "[SESSION] load_error: " +
-                           (error.empty() ? std::string("failed to load image") : error) + "\n";
-        std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
-        g_lastTitle = name;
-        g_lastExitReason = session->result().exitReason.empty()
-                               ? std::string("load_error")
-                               : session->result().exitReason;
-        g_lastKernelCalls = 0;
-        return JNI_FALSE;
-    }
-
-    {
-        std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
-        g_lastTitle = session->result().title.empty() ? name : session->result().title;
-        g_lastExitReason.clear();
-        g_lastKernelCalls = 0;
-    }
-    g_runProgress.running.store(true);
-    g_runProgress.steps.store(0);
-    g_runProgress.eip.store(session->progress().eip.load());
-    g_runProgress.eax.store(0);
-    g_session = std::move(session);
-    return JNI_TRUE;
 }
 
 // Advances the live session by up to maxSteps guest steps. Returns true while
@@ -354,79 +446,119 @@ Java_org_cairn_xbox_NativeBridge_nativeStepSession(JNIEnv* env,
                                                    jclass /* clazz */,
                                                    jint maxSteps,
                                                    jlongArray outProgress) {
-    bool running = false;
-    std::uint64_t steps = 0;
-    std::uint64_t kernelCalls = 0;
-    std::uint32_t eip = 0;
-    std::uint32_t eax = 0;
-    {
-        std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
-        if (g_session) {
-            const bool wasRunning = g_session->isRunning();
-            {
-                std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
-                running = g_session->step(maxSteps > 0 ? static_cast<std::uint32_t>(maxSteps) : 1U);
-            }
-            appendNewSessionLogsLocked();
-            const cairn::RunProgress& p = g_session->progress();
-            steps = p.steps.load();
-            eip = p.eip.load();
-            eax = p.eax.load();
-            const cairn::RunResult& r = g_session->result();
-            kernelCalls = r.kernelCalls;
-            storeSessionProgressLocked(running);
-            if (wasRunning && !running) {
-                std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
-                g_lastExitReason = r.exitReason;
-                g_lastKernelCalls = static_cast<std::uint32_t>(r.kernelCalls);
-                std::string summary = "[SESSION] exit=" + r.exitReason +
-                                      " steps=" + std::to_string(r.steps);
-                if (!r.error.empty()) {
-                    summary += " error=" + r.error;
+    try {
+        bool running = false;
+        std::uint64_t steps = 0;
+        std::uint64_t kernelCalls = 0;
+        std::uint32_t eip = 0;
+        std::uint32_t eax = 0;
+        {
+            std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+            if (g_session) {
+                const bool wasRunning = g_session->isRunning();
+                {
+                    std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
+                    running = g_session->step(maxSteps > 0 ? static_cast<std::uint32_t>(maxSteps) : 1U);
                 }
-                g_sessionLogText += summary;
-                g_sessionLogText += '\n';
+                appendNewSessionLogsLocked();
+                const cairn::RunProgress& p = g_session->progress();
+                steps = p.steps.load();
+                eip = p.eip.load();
+                eax = p.eax.load();
+                const cairn::RunResult& r = g_session->result();
+                kernelCalls = r.kernelCalls;
+                storeSessionProgressLocked(running);
+                if (wasRunning && !running) {
+                    std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+                    g_lastExitReason = r.exitReason;
+                    g_lastKernelCalls = static_cast<std::uint32_t>(r.kernelCalls);
+                    std::string summary = "[SESSION] exit=" + r.exitReason +
+                                          " steps=" + std::to_string(r.steps);
+                    if (!r.error.empty()) {
+                        summary += " error=" + r.error;
+                    }
+                    g_sessionLogText += summary;
+                    g_sessionLogText += '\n';
+                }
             }
         }
-    }
-    if (outProgress != nullptr) {
-        const jsize length = env->GetArrayLength(outProgress);
-        if (length >= 4) {
-            jlong values[5] = {
-                running ? 1 : 0,
-                static_cast<jlong>(steps),
-                static_cast<jlong>(eip),
-                static_cast<jlong>(eax),
-                static_cast<jlong>(kernelCalls),
-            };
-            env->SetLongArrayRegion(outProgress, 0, length >= 5 ? 5 : 4, values);
+        if (outProgress != nullptr) {
+            const jsize length = env->GetArrayLength(outProgress);
+            if (length >= 4) {
+                jlong values[5] = {
+                    running ? 1 : 0,
+                    static_cast<jlong>(steps),
+                    static_cast<jlong>(eip),
+                    static_cast<jlong>(eax),
+                    static_cast<jlong>(kernelCalls),
+                };
+                env->SetLongArrayRegion(outProgress, 0, length >= 5 ? 5 : 4, values);
+            }
         }
+        return running ? JNI_TRUE : JNI_FALSE;
+    } catch (const std::exception& ex) {
+        // A C++ exception must never cross the JNI boundary (it would abort
+        // the whole app). Stop the session and report the error in the log.
+        try {
+            std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+            if (g_session) {
+                g_session->stop();
+                appendNewSessionLogsLocked();
+            }
+            g_runProgress.running.store(false);
+            g_sessionLogText += "[SESSION] runtime error: " + describeException(ex);
+            g_sessionLogText += '\n';
+            {
+                std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+                g_lastExitReason = "runtime_error";
+            }
+        } catch (...) {
+        }
+        return JNI_FALSE;
+    } catch (...) {
+        try {
+            std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+            if (g_session) {
+                g_session->stop();
+                appendNewSessionLogsLocked();
+            }
+            g_runProgress.running.store(false);
+            g_sessionLogText += "[SESSION] runtime error: unknown exception\n";
+            {
+                std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+                g_lastExitReason = "runtime_error";
+            }
+        } catch (...) {
+        }
+        return JNI_FALSE;
     }
-    return running ? JNI_TRUE : JNI_FALSE;
 }
 
 // Safely stops the live session (called on Exit / onDestroy / surface loss).
 extern "C" JNIEXPORT void JNICALL
 Java_org_cairn_xbox_NativeBridge_nativeStopSession(JNIEnv* /* env */,
                                                    jclass /* clazz */) {
-    std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
-    if (!g_session) {
-        return;
-    }
-    const bool wasRunning = g_session->isRunning();
-    g_session->stop();
-    appendNewSessionLogsLocked();
-    const cairn::RunResult& r = g_session->result();
-    g_runProgress.running.store(false);
-    g_runProgress.steps.store(r.steps);
-    g_runProgress.eip.store(r.eip);
-    g_runProgress.eax.store(r.eax);
-    if (wasRunning) {
-        std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
-        g_lastExitReason = r.exitReason;
-        g_lastKernelCalls = static_cast<std::uint32_t>(r.kernelCalls);
-        g_sessionLogText += "[SESSION] exit=" + r.exitReason +
-                            " steps=" + std::to_string(r.steps) + "\n";
+    try {
+        std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+        if (!g_session) {
+            return;
+        }
+        const bool wasRunning = g_session->isRunning();
+        g_session->stop();
+        appendNewSessionLogsLocked();
+        const cairn::RunResult& r = g_session->result();
+        g_runProgress.running.store(false);
+        g_runProgress.steps.store(r.steps);
+        g_runProgress.eip.store(r.eip);
+        g_runProgress.eax.store(r.eax);
+        if (wasRunning) {
+            std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+            g_lastExitReason = r.exitReason;
+            g_lastKernelCalls = static_cast<std::uint32_t>(r.kernelCalls);
+            g_sessionLogText += "[SESSION] exit=" + r.exitReason +
+                                " steps=" + std::to_string(r.steps) + "\n";
+        }
+    } catch (...) {
     }
 }
 
@@ -434,12 +566,16 @@ Java_org_cairn_xbox_NativeBridge_nativeStopSession(JNIEnv* /* env */,
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_cairn_xbox_NativeBridge_nativeGetSessionLog(JNIEnv* env,
                                                      jclass /* clazz */) {
-    std::string text;
-    {
-        std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
-        text = g_sessionLogText;
+    try {
+        std::string text;
+        {
+            std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+            text = g_sessionLogText;
+        }
+        return env->NewStringUTF(text.c_str());
+    } catch (...) {
+        return env->NewStringUTF("");
     }
-    return env->NewStringUTF(text.c_str());
 }
 
 // Applies the video/quality settings from the Android dialog. The internal
@@ -454,13 +590,16 @@ Java_org_cairn_xbox_NativeBridge_nativeApplyVideoSettings(JNIEnv* /* env */,
                                                           jboolean frameInterp,
                                                           jint filterMode,
                                                           jboolean widescreen) {
-    const cairn::VideoSettings settings = cairn::videoSettingsFromInts(
-        static_cast<int>(scalePreset), static_cast<int>(renderer), static_cast<int>(frameSkip),
-        frameInterp != JNI_FALSE, static_cast<int>(filterMode), widescreen != JNI_FALSE);
-    std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
-    g_videoSettings = settings;
-    g_statusFramebuffer.setFrameInterpolation(settings.frameInterp);
-    g_guestFramebuffer.setFrameInterpolation(settings.frameInterp);
+    try {
+        const cairn::VideoSettings settings = cairn::videoSettingsFromInts(
+            static_cast<int>(scalePreset), static_cast<int>(renderer), static_cast<int>(frameSkip),
+            frameInterp != JNI_FALSE, static_cast<int>(filterMode), widescreen != JNI_FALSE);
+        std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
+        g_videoSettings = settings;
+        g_statusFramebuffer.setFrameInterpolation(settings.frameInterp);
+        g_guestFramebuffer.setFrameInterpolation(settings.frameInterp);
+    } catch (...) {
+    }
 }
 
 // Renders one display frame into the caller-reused ARGB array (width x height):
@@ -474,46 +613,49 @@ Java_org_cairn_xbox_NativeBridge_nativeRenderFrame(JNIEnv* env,
                                                    jint width,
                                                    jint height,
                                                    jlong frameIndex) {
-    if (outArgb == nullptr || width <= 0 || height <= 0 || width > 4096 || height > 4096) {
-        return;
-    }
-    const jsize length = env->GetArrayLength(outArgb);
-    const long long needed = static_cast<long long>(width) * static_cast<long long>(height);
-    if (needed <= 0 || static_cast<long long>(length) < needed) {
-        return;
-    }
-    jint* elements = env->GetIntArrayElements(outArgb, nullptr);
-    if (elements == nullptr) {
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
-        const cairn::VideoSettings settings = g_videoSettings;
-        const cairn::Framebuffer* source = &g_statusFramebuffer;
-        if (g_guestFramebuffer.guestActive()) {
-            source = &g_guestFramebuffer;
-        } else {
-            cairn::StatusFrameInfo info;
-            info.running = g_runProgress.running.load();
-            info.steps = g_runProgress.steps.load();
-            info.eip = g_runProgress.eip.load();
-            info.eax = g_runProgress.eax.load();
-            info.frameIndex = frameIndex >= 0 ? static_cast<std::uint64_t>(frameIndex) : 0ULL;
-            info.video = settings;
-            {
-                std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
-                info.title = g_lastTitle;
-                info.exitReason = g_lastExitReason;
-                info.kernelCalls = g_lastKernelCalls;
-            }
-            cairn::renderStatusFrame(g_statusFramebuffer, info, g_inputState.getState());
-            if (settings.frameInterp) {
-                g_statusFramebuffer.blendWithPrevious();
-            }
+    try {
+        if (outArgb == nullptr || width <= 0 || height <= 0 || width > 4096 || height > 4096) {
+            return;
         }
-        source->copyScaledToFiltered(reinterpret_cast<std::uint32_t*>(elements),
-                                     static_cast<int>(width), static_cast<int>(height),
-                                     settings.filter);
+        const long long needed = static_cast<long long>(width) * static_cast<long long>(height);
+        if (needed <= 0) {
+            return;
+        }
+        IntArrayElements elements(env, outArgb, static_cast<jsize>(needed));
+        if (!elements.valid()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> fbLock(g_framebufferMutex);
+            const cairn::VideoSettings settings = g_videoSettings;
+            const cairn::Framebuffer* source = &g_statusFramebuffer;
+            if (g_guestFramebuffer.guestActive()) {
+                source = &g_guestFramebuffer;
+            } else {
+                cairn::StatusFrameInfo info;
+                info.running = g_runProgress.running.load();
+                info.steps = g_runProgress.steps.load();
+                info.eip = g_runProgress.eip.load();
+                info.eax = g_runProgress.eax.load();
+                info.frameIndex = frameIndex >= 0 ? static_cast<std::uint64_t>(frameIndex) : 0ULL;
+                info.video = settings;
+                {
+                    std::lock_guard<std::mutex> metaLock(g_runMetaMutex);
+                    info.title = g_lastTitle;
+                    info.exitReason = g_lastExitReason;
+                    info.kernelCalls = g_lastKernelCalls;
+                }
+                cairn::renderStatusFrame(g_statusFramebuffer, info, g_inputState.getState());
+                if (settings.frameInterp) {
+                    g_statusFramebuffer.blendWithPrevious();
+                }
+            }
+            source->copyScaledToFiltered(reinterpret_cast<std::uint32_t*>(elements.data()),
+                                         static_cast<int>(width), static_cast<int>(height),
+                                         settings.filter);
+        }
+    } catch (const std::exception&) {
+        // Never let a C++ exception cross the JNI boundary.
+    } catch (...) {
     }
-    env->ReleaseIntArrayElements(outArgb, elements, 0);
 }
