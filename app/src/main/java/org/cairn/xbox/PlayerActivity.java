@@ -549,12 +549,13 @@ public final class PlayerActivity extends Activity {
         hudLayoutParams.topMargin = dp(HUD_MARGIN_DP);
         rootLayout.addView(hudView, hudLayoutParams);
 
-        // Translucent CAIRNX logo quick-menu button: circular outline clip
-        // removes the dark square corners of the launcher icon, with a
-        // semi-transparent dark disc and a 2dp green (#22C55E) ring so it is
-        // clearly visible over both the status screen and guest frames.
+        // Translucent CAIRNX logo quick-menu button: the circular legacy launcher
+        // icon (Liquid Glass tile cropped to a circle) fills the oval clip
+        // edge-to-edge, with a semi-transparent dark disc and a 2dp green
+        // (#22C55E) ring so it is clearly visible over both the status screen
+        // and guest frames — no rounded-square tile border inside the ring.
         quickMenuButton = new ImageButton(this);
-        quickMenuButton.setImageResource(R.drawable.ic_launcher_foreground);
+        quickMenuButton.setImageResource(R.mipmap.ic_launcher_round);
         quickMenuButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
         quickMenuButton.setAlpha(0.78f);
         quickMenuButton.setPadding(dp(3), dp(3), dp(3), dp(3));
