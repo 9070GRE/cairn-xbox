@@ -14371,6 +14371,778 @@ void testPhase21SessionWiringAndYield() {
     }
 }
 
+// --- Phase 22: AC'97 PCM Out bus-master DMA engine --------------------------
+void testPhase22Ac97PcmOutDma() {
+    CHECK(McpxApu::kAc97PcmOutBlock == 1U);
+    CHECK(McpxApu::kAc97MaxBdEntries == 32U);
+    CHECK(McpxApu::kAc97BdIoc == 0x80000000U);
+    CHECK(McpxApu::kAc97BdBup == 0x40000000U);
+    CHECK(McpxApu::kAc97BdLengthMask == 0xFFFFU);
+    CHECK(McpxApu::kAc97GsPoint == 0x40U);
+    CHECK(McpxApu::kAc97CrLvbie == 0x04U);
+    CHECK(McpxApu::kAc97CrFeie == 0x08U);
+    CHECK(McpxApu::kAc97CrIoce == 0x10U);
+    CHECK(McpxApu::kPcmOutFramesPerVblank == 800U);
+
+    constexpr std::uint32_t kNam = 0xFEC00000U;
+    constexpr std::uint32_t kPo = 0xFEC00110U;   // NABM PCM Out block
+    constexpr std::uint32_t kPoBdbar = kPo + 0x00U;
+    constexpr std::uint32_t kPoCiv = kPo + 0x04U;
+    constexpr std::uint32_t kPoLvi = kPo + 0x05U;
+    constexpr std::uint32_t kPoSr = kPo + 0x06U;
+    constexpr std::uint32_t kPoPicb = kPo + 0x08U;
+    constexpr std::uint32_t kPoPiv = kPo + 0x0AU;
+    constexpr std::uint32_t kPoCr = kPo + 0x0BU;
+
+    auto wr8 = [](GuestMemory& memory, std::uint32_t address, std::uint8_t value) {
+        const std::byte b = static_cast<std::byte>(value);
+        return memory.write(address, std::span<const std::byte>(&b, 1));
+    };
+    auto wr16 = [](GuestMemory& memory, std::uint32_t address, std::uint16_t value) {
+        const std::byte b[2] = {static_cast<std::byte>(value & 0xFFU), static_cast<std::byte>(value >> 8)};
+        return memory.write(address, std::span<const std::byte>(b, 2));
+    };
+    auto writePcm = [](GuestMemory& memory, std::uint32_t address,
+                       const std::vector<std::int16_t>& samples) {
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            const std::uint16_t v = static_cast<std::uint16_t>(samples[i]);
+            const std::byte b[2] = {static_cast<std::byte>(v & 0xFFU), static_cast<std::byte>(v >> 8)};
+            (void)memory.write(address + static_cast<std::uint32_t>(i * 2U),
+                               std::span<const std::byte>(b, 2));
+        }
+    };
+    auto writeBd = [](GuestMemory& memory, std::uint32_t bdl, std::uint32_t index,
+                      std::uint32_t addr, std::uint32_t ctl) {
+        (void)putGuest32(memory, bdl + index * 8U, addr);
+        (void)putGuest32(memory, bdl + index * 8U + 4U, ctl);
+    };
+    auto unmute = [&wr16](GuestMemory& memory) {
+        (void)wr16(memory, kNam + 0x02U, 0x0000U);  // Master Volume: 0 dB
+        (void)wr16(memory, kNam + 0x18U, 0x0000U);  // PCM Out Volume: 0 dB
+    };
+
+    // --- (A) BDL parsing, start, PICB, CIV/PIV, IOC -> BCIS, BUP zeros ---
+    {
+        GuestMemory memory;
+        McpxApu apu;
+        memory.attachApu(&apu);
+        AudioBuffer audio(4096);
+        constexpr std::uint32_t kBdl = 0x00100000U;
+        constexpr std::uint32_t kBuf0 = 0x00110000U;
+        constexpr std::uint32_t kBuf1 = 0x00120000U;
+        writePcm(memory, kBuf0, {1000, -1000, 2000, -2000, 3000, -3000, 4000, -4000});
+        writePcm(memory, kBuf1, {5000, -5000, 6000, -6000, 7000, -7000, 8000, -8000});
+        writeBd(memory, kBdl, 0, kBuf0, 8U | McpxApu::kAc97BdIoc);
+        writeBd(memory, kBdl, 1, kBuf1, 8U | McpxApu::kAc97BdIoc | McpxApu::kAc97BdBup);
+
+        // Reset defaults are muted (master 0x8000 / PCM Out 0x8808).
+        float gl = 0.0f, gr = 0.0f;
+        bool gm = false;
+        apu.pcmOutGain(gl, gr, gm);
+        CHECK(gm);
+        unmute(memory);
+        (void)wr16(memory, kNam + 0x2CU, 0xBB80U);
+        apu.pcmOutGain(gl, gr, gm);
+        CHECK(!gm);
+        CHECK(std::fabs(gl - 1.0f) < 1e-6f && std::fabs(gr - 1.0f) < 1e-6f);
+        CHECK(apu.pcmOutSampleRate() == 48000U);
+        CHECK(apu.pumpPcmOut(memory, &audio, 8U) == 0U);  // not running yet
+
+        (void)putGuest32(memory, kPoBdbar, kBdl);
+        (void)wr8(memory, kPoLvi, 1U);
+        CHECK(apu.pcmOutLvi() == 1U);
+        CHECK(apu.pcmOutStats().descriptorsFetched == 0U);
+        CHECK((apu.pcmOutSr() & McpxApu::kAc97SrDch) != 0U);
+        (void)wr8(memory, kPoCr, McpxApu::kAc97CrRpbm | McpxApu::kAc97CrLvbie | McpxApu::kAc97CrIoce);
+        CHECK(apu.pcmOutCr() == 0x15U);
+        CHECK(apu.pcmOutCiv() == 0U);
+        CHECK(apu.pcmOutPiv() == 1U);
+        CHECK(apu.pcmOutPicb() == 8U);  // 8 16-bit samples = 4 stereo frames
+        CHECK(apu.pcmOutSr() == 0U);    // DCH cleared on start
+        CHECK(apu.pcmOutStats().descriptorsFetched == 1U);
+        CHECK(apu.pcmOutStats().buffersCompleted == 0U);
+        CHECK(!apu.ac97PcmOutIrq());
+
+        CHECK(apu.pumpPcmOut(memory, &audio, 4U) == 4U);
+        std::int16_t out[8] = {};
+        CHECK(audio.readSamples(out, 4U) == 4U);
+        CHECK(out[0] == 1000 && out[1] == -1000 && out[2] == 2000 && out[3] == -2000);
+        CHECK(out[4] == 3000 && out[5] == -3000 && out[6] == 4000 && out[7] == -4000);
+        CHECK(apu.pcmOutCiv() == 1U);
+        CHECK(apu.pcmOutPiv() == 2U);
+        CHECK(apu.pcmOutPicb() == 4U);  // 4 of 8 samples remain in buffer 1 (2 prefetched frames)
+        CHECK((apu.pcmOutSr() & McpxApu::kAc97SrBcis) != 0U);  // IOC -> BCIS
+        CHECK((apu.pcmOutSr() & McpxApu::kAc97SrDch) == 0U);
+        CHECK(apu.ac97PcmOutIrq());
+        CHECK((apu.ac97GlobalStatus() & McpxApu::kAc97GsPoint) != 0U);
+        CHECK(apu.pcmOutStats().buffersCompleted == 1U);
+        CHECK(apu.pcmOutStats().sourceFramesRead == 6U);  // 4 played + 2-frame lookahead
+        CHECK(apu.pcmOutStats().framesEmitted == 4U);
+        CHECK(apu.pcmOutStats().bytesRead == 24U);
+        CHECK(apu.pcmOutStats().underrunFrames == 0U);
+        CHECK(guestRead16(memory, kPoPicb) == 4U);
+        CHECK(guestRead32(memory, kPoCiv) == ((1U) | (1U << 8) | (0x08U << 16)));  // CIV 1, LVI 1, SR BCIS
+        // W1C clears BCIS and with it the POINT interrupt.
+        (void)wr16(memory, kPoSr, McpxApu::kAc97SrBcis);
+        CHECK((apu.pcmOutSr() & McpxApu::kAc97SrBcis) == 0U);
+        CHECK(!apu.ac97PcmOutIrq());
+        CHECK((apu.ac97GlobalStatus() & McpxApu::kAc97GsPoint) == 0U);
+
+        // Second buffer completes (CIV == LVI): DCH | CELV | LVBCI | BCIS.
+        CHECK(apu.pumpPcmOut(memory, &audio, 4U) == 4U);
+        CHECK(audio.readSamples(out, 4U) == 4U);
+        CHECK(out[0] == 5000 && out[1] == -5000 && out[2] == 6000 && out[3] == -6000);
+        CHECK(out[4] == 7000 && out[5] == -7000 && out[6] == 8000 && out[7] == -8000);
+        CHECK(apu.pcmOutCiv() == 1U);
+        CHECK(apu.pcmOutPicb() == 0U);
+        CHECK(apu.pcmOutSr() == (McpxApu::kAc97SrDch | McpxApu::kAc97SrCelv |
+                                 McpxApu::kAc97SrLvbci | McpxApu::kAc97SrBcis));
+        CHECK(apu.ac97PcmOutIrq());  // LVBCI && LVBIE
+        CHECK(apu.pcmOutStats().buffersCompleted == 2U);
+        CHECK(apu.pcmOutStats().underrunEvents == 1U);
+        CHECK(apu.pcmOutStats().underrunFrames == 2U);  // 2 lookahead frames already BUP zeros
+
+        // Last descriptor had BUP set -> zero (silence) padding after the
+        // last valid buffer instead of holding the last sample.
+        CHECK(apu.pumpPcmOut(memory, &audio, 2U) == 2U);
+        CHECK(audio.readSamples(out, 2U) == 2U);
+        CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+        CHECK(apu.pcmOutStats().underrunFrames == 4U);
+        CHECK(apu.pcmOutStats().framesEmitted == 10U);
+        (void)wr16(memory, kPoSr, McpxApu::kAc97SrLvbci | McpxApu::kAc97SrBcis);
+        CHECK(apu.pcmOutSr() == (McpxApu::kAc97SrDch | McpxApu::kAc97SrCelv));
+        CHECK(!apu.ac97PcmOutIrq());
+    }
+
+    // --- (B) LVI resume after underrun, BUP hold policy, pause, CR.RR ----
+    {
+        GuestMemory memory;
+        McpxApu apu;
+        memory.attachApu(&apu);
+        AudioBuffer audio(4096);
+        constexpr std::uint32_t kBdl = 0x00100000U;
+        constexpr std::uint32_t kBuf0 = 0x00110000U;
+        constexpr std::uint32_t kBuf1 = 0x00120000U;
+        constexpr std::uint32_t kBuf2 = 0x00130000U;
+        writePcm(memory, kBuf0, {1111, -1111});
+        writePcm(memory, kBuf1, {2222, -2222});
+        writePcm(memory, kBuf2, {3333, -3333});
+        writeBd(memory, kBdl, 0, kBuf0, 2U | McpxApu::kAc97BdIoc);
+        writeBd(memory, kBdl, 1, kBuf1, 2U | McpxApu::kAc97BdIoc);
+        writeBd(memory, kBdl, 2, kBuf2, 2U | McpxApu::kAc97BdIoc);  // no BUP -> hold
+        unmute(memory);
+        (void)putGuest32(memory, kPoBdbar, kBdl);
+        (void)wr8(memory, kPoLvi, 0U);
+        (void)wr8(memory, kPoCr, McpxApu::kAc97CrRpbm | McpxApu::kAc97CrLvbie | McpxApu::kAc97CrIoce);
+        CHECK(apu.pcmOutCiv() == 0U);
+        CHECK(apu.pcmOutPicb() == 2U);
+        CHECK(apu.pumpPcmOut(memory, &audio, 1U) == 1U);
+        std::int16_t out[2] = {};
+        CHECK(audio.readSamples(out, 1U) == 1U);
+        CHECK(out[0] == 1111 && out[1] == -1111);
+        CHECK((apu.pcmOutSr() & (McpxApu::kAc97SrDch | McpxApu::kAc97SrCelv |
+                                 McpxApu::kAc97SrLvbci | McpxApu::kAc97SrBcis)) ==
+              (McpxApu::kAc97SrDch | McpxApu::kAc97SrCelv | McpxApu::kAc97SrLvbci | McpxApu::kAc97SrBcis));
+        // Buffer 0 had no BUP -> hold the last valid sample.
+        CHECK(apu.pumpPcmOut(memory, &audio, 1U) == 1U);
+        CHECK(audio.readSamples(out, 1U) == 1U);
+        CHECK(out[0] == 1111 && out[1] == -1111);
+        CHECK(apu.pcmOutStats().underrunFrames == 3U);  // 1 BUP lookahead + 1 shift + 1 shift
+
+        // Resume by writing LVI while RPBM && DCH: CIV = PIV (1), PIV -> 2.
+        (void)wr8(memory, kPoLvi, 1U);
+        CHECK(apu.pcmOutCiv() == 1U);
+        CHECK(apu.pcmOutPiv() == 2U);
+        CHECK(apu.pcmOutPicb() == 2U);
+        CHECK((apu.pcmOutSr() & (McpxApu::kAc97SrDch | McpxApu::kAc97SrCelv)) == 0U);
+        CHECK(apu.pumpPcmOut(memory, &audio, 1U) == 1U);
+        CHECK(audio.readSamples(out, 1U) == 1U);
+        CHECK(out[0] == 2222 && out[1] == -2222);
+        CHECK(apu.pumpPcmOut(memory, &audio, 1U) == 1U);  // hold 2222
+        CHECK(audio.readSamples(out, 1U) == 1U);
+        CHECK(out[0] == 2222 && out[1] == -2222);
+        CHECK(apu.pcmOutStats().underrunFrames == 6U);
+
+        // Resume again at LVI = 2 -> plays 3333 and holds it.
+        (void)wr8(memory, kPoLvi, 2U);
+        CHECK(apu.pcmOutCiv() == 2U);
+        CHECK(apu.pcmOutPiv() == 3U);
+        CHECK(apu.pumpPcmOut(memory, &audio, 1U) == 1U);
+        CHECK(audio.readSamples(out, 1U) == 1U);
+        CHECK(out[0] == 3333 && out[1] == -3333);
+        CHECK(apu.pumpPcmOut(memory, &audio, 1U) == 1U);
+        CHECK(audio.readSamples(out, 1U) == 1U);
+        CHECK(out[0] == 3333 && out[1] == -3333);
+        CHECK(apu.pcmOutStats().underrunFrames == 9U);
+
+        // Pause (RPBM clear): DCH set, pump is a no-op.
+        (void)wr8(memory, kPoCr, 0U);
+        CHECK(apu.pcmOutCr() == 0U);
+        CHECK((apu.pcmOutSr() & McpxApu::kAc97SrDch) != 0U);
+        CHECK(apu.pumpPcmOut(memory, &audio, 4U) == 0U);
+        // Interrupt enables survive reset-registers (CR.RR keeps DONT_CLEAR).
+        (void)wr8(memory, kPoCr, 0x1CU);
+        CHECK(apu.pcmOutCr() == 0x1CU);
+        (void)wr8(memory, kPoCr, McpxApu::kAc97CrRr);
+        CHECK(apu.pcmOutCr() == 0x1CU);
+        CHECK(apu.pcmOutSr() == McpxApu::kAc97SrDch);
+        CHECK(apu.pcmOutCiv() == 0U && apu.pcmOutLvi() == 0U && apu.pcmOutPiv() == 0U);
+        CHECK(apu.pcmOutPicb() == 0U);
+        CHECK(guestRead32(memory, kPoBdbar) == 0U);
+        CHECK(!apu.ac97PcmOutIrq());
+    }
+
+    // --- (C) Zero-length descriptor skip + 32-entry ring wrap loop --------
+    {
+        GuestMemory memory;
+        McpxApu apu;
+        memory.attachApu(&apu);
+        AudioBuffer audio(4096);
+        constexpr std::uint32_t kBdl = 0x00100000U;
+        writePcm(memory, 0x00110000U, {101, -101, 102, -102});
+        writeBd(memory, kBdl, 0, 0x00110000U, 0U);  // zero-length -> skip
+        writeBd(memory, kBdl, 1, 0x00110000U, 4U | McpxApu::kAc97BdIoc);
+        unmute(memory);
+        (void)putGuest32(memory, kPoBdbar, kBdl);
+        (void)wr8(memory, kPoLvi, 1U);
+        (void)wr8(memory, kPoCr, McpxApu::kAc97CrRpbm | McpxApu::kAc97CrIoce);
+        CHECK(apu.pcmOutCiv() == 0U);
+        CHECK(apu.pumpPcmOut(memory, &audio, 2U) == 2U);
+        std::int16_t out[4] = {};
+        CHECK(audio.readSamples(out, 2U) == 2U);
+        CHECK(out[0] == 101 && out[1] == -101 && out[2] == 102 && out[3] == -102);
+        CHECK(apu.pcmOutCiv() == 1U);
+        CHECK(apu.pcmOutStats().descriptorsFetched == 2U);  // empty BD0 skipped, BD1 played
+        CHECK(apu.pcmOutStats().buffersCompleted == 1U);
+        CHECK(apu.pcmOutStats().underrunFrames == 2U);  // BUP lookahead after the last buffer
+    }
+    {
+        GuestMemory memory;
+        McpxApu apu;
+        memory.attachApu(&apu);
+        AudioBuffer audio(8192);
+        constexpr std::uint32_t kBdl = 0x00100000U;
+        constexpr std::uint32_t kBufBase = 0x00110000U;  // 32 buffers x 16 B (4 frames each)
+        for (std::uint32_t i = 0; i < 32U; ++i) {
+            const std::int16_t base = static_cast<std::int16_t>(100 + i);
+            writePcm(memory, kBufBase + i * 16U,
+                     {base, static_cast<std::int16_t>(-base),
+                      static_cast<std::int16_t>(base + 10), static_cast<std::int16_t>(-(base + 10)),
+                      static_cast<std::int16_t>(base + 20), static_cast<std::int16_t>(-(base + 20)),
+                      static_cast<std::int16_t>(base + 30), static_cast<std::int16_t>(-(base + 30))});
+            writeBd(memory, kBdl, i, kBufBase + i * 16U, 8U | McpxApu::kAc97BdIoc |
+                                                               (i == 31U ? McpxApu::kAc97BdBup : 0U));
+        }
+        unmute(memory);
+        (void)putGuest32(memory, kPoBdbar, kBdl);
+        (void)wr8(memory, kPoLvi, 1U);
+        (void)wr8(memory, kPoCr, McpxApu::kAc97CrRpbm | McpxApu::kAc97CrLvbie | McpxApu::kAc97CrIoce);
+        std::vector<int> civSeq;
+        bool samplesOk = true;
+        bool lviOk = true;
+        for (int iteration = 0; iteration < 40; ++iteration) {
+            const int civBefore = apu.pcmOutCiv();
+            civSeq.push_back(civBefore);
+            std::int16_t out[8] = {};
+            if (apu.pumpPcmOut(memory, &audio, 4U) != 4U) samplesOk = false;
+            if (audio.readSamples(out, 4U) != 4U) samplesOk = false;
+            const int base = 100 + civBefore;
+            for (int f = 0; f < 4; ++f) {
+                if (out[f * 2] != base + f * 10 || out[f * 2 + 1] != -(base + f * 10)) samplesOk = false;
+            }
+            const std::uint8_t next = static_cast<std::uint8_t>((apu.pcmOutCiv() + 1U) & 31U);
+            (void)wr8(memory, kPoLvi, next);  // keep LVI one descriptor ahead
+            if (apu.pcmOutLvi() != next) lviOk = false;
+        }
+        CHECK(samplesOk);
+        CHECK(lviOk);
+        bool walkOk = true;
+        bool sawWrap = false;
+        for (std::size_t i = 0; i < civSeq.size(); ++i) {
+            if (civSeq[i] != static_cast<int>(i % 32U)) walkOk = false;
+            if (i > 0U && civSeq[i] == 0) sawWrap = true;
+        }
+        CHECK(walkOk);
+        CHECK(sawWrap);
+        CHECK(apu.pcmOutStats().buffersCompleted == 40U);
+        CHECK(apu.pcmOutStats().underrunFrames == 0U);  // LVI kept ahead -> never dry
+        CHECK(apu.pcmOutStats().underrunEvents == 0U);
+    }
+
+    // --- (D) NAM PCM Front DAC Rate (0x2C): 24 kHz linear resampling --------
+    {
+        GuestMemory memory;
+        McpxApu apu;
+        memory.attachApu(&apu);
+        AudioBuffer audio(4096);
+        constexpr std::uint32_t kBdl = 0x00100000U;
+        writePcm(memory, 0x00110000U, {0, 0, 4000, -4000, 8000, -8000, 12000, -12000, 16000, -16000});
+        writeBd(memory, kBdl, 0, 0x00110000U, 10U | McpxApu::kAc97BdIoc | McpxApu::kAc97BdBup);
+        unmute(memory);
+        // Extended Audio Ctrl (0x2A) default 0x0009 has VRA set -> rate accepted.
+        (void)wr16(memory, kNam + 0x2CU, 0x5DC0U);  // 24000 Hz
+        CHECK(apu.pcmOutSampleRate() == 24000U);
+        (void)putGuest32(memory, kPoBdbar, kBdl);
+        (void)wr8(memory, kPoLvi, 0U);
+        (void)wr8(memory, kPoCr, McpxApu::kAc97CrRpbm | McpxApu::kAc97CrIoce);
+        CHECK(apu.pumpPcmOut(memory, &audio, 6U) == 6U);
+        std::int16_t out[12] = {};
+        CHECK(audio.readSamples(out, 6U) == 6U);
+        CHECK(out[0] == 0 && out[1] == 0);          // src 0
+        CHECK(out[2] == 2000 && out[3] == -2000);   // midpoint(src0, src1)
+        CHECK(out[4] == 4000 && out[5] == -4000);   // src 1
+        CHECK(out[6] == 6000 && out[7] == -6000);   // midpoint(src1, src2)
+        CHECK(out[8] == 8000 && out[9] == -8000);   // src 2
+        CHECK(out[10] == 10000 && out[11] == -10000);  // midpoint(src2, src3)
+        CHECK(apu.pcmOutStats().sourceFramesRead == 5U);  // 3 emitted source frames + 2 lookahead
+        CHECK(apu.pcmOutStats().framesEmitted == 6U);
+        CHECK(apu.pcmOutStats().buffersCompleted == 1U);
+        CHECK(apu.pcmOutStats().underrunFrames == 0U);
+        // Rate 0 falls back to 48 kHz.
+        (void)wr16(memory, kNam + 0x2CU, 0x0000U);
+        CHECK(apu.pcmOutSampleRate() == 0U);
+    }
+
+    // --- (E) NAM mute bits and Master x PCM Out volume gain ----------------
+    {
+        GuestMemory memory;
+        McpxApu apu;
+        memory.attachApu(&apu);
+        float l = -1.0f, r = -1.0f;
+        bool muted = false;
+        apu.pcmOutGain(l, r, muted);
+        CHECK(muted);  // reset: master 0x8000 + PCM out 0x8808 both muted
+        (void)wr16(memory, kNam + 0x02U, 0x0000U);
+        apu.pcmOutGain(l, r, muted);
+        CHECK(muted);  // PCM Out reset value 0x8808 still has the mute bit
+        (void)wr16(memory, kNam + 0x18U, 0x0000U);
+        apu.pcmOutGain(l, r, muted);
+        CHECK(!muted);
+        CHECK(std::fabs(l - 1.0f) < 1e-6f && std::fabs(r - 1.0f) < 1e-6f);
+        // Master fields 31/63, PCM Out fields 15/31 -> (32/63) * (16/31).
+        (void)wr16(memory, kNam + 0x02U, 0x1F1FU);
+        (void)wr16(memory, kNam + 0x18U, 0x0F0FU);
+        apu.pcmOutGain(l, r, muted);
+        const float expected = (32.0f / 63.0f) * (16.0f / 31.0f);
+        CHECK(!muted);
+        CHECK(std::fabs(l - expected) < 1e-5f && std::fabs(r - expected) < 1e-5f);
+        // Independent left/right attenuation fields.
+        (void)wr16(memory, kNam + 0x02U, 0x0000U);
+        (void)wr16(memory, kNam + 0x18U, 0x001FU);  // left 0 -> 1.0, right 0x1F -> 0.0
+        apu.pcmOutGain(l, r, muted);
+        CHECK(std::fabs(l - 1.0f) < 1e-6f && std::fabs(r - 0.0f) < 1e-6f);
+        // Mute bit of either register mutes the output.
+        (void)wr16(memory, kNam + 0x02U, 0x8000U);
+        (void)wr16(memory, kNam + 0x18U, 0x0000U);
+        apu.pcmOutGain(l, r, muted);
+        CHECK(muted);
+        (void)wr16(memory, kNam + 0x02U, 0x0000U);
+        (void)wr16(memory, kNam + 0x18U, 0x8000U);
+        apu.pcmOutGain(l, r, muted);
+        CHECK(muted);
+
+        // Gain is applied to the emitted samples: master 0x3E3E -> 1/63
+        // (~0.01587), PCM Out 0 dB -> 10000 -> 159, 20000 -> 317.
+        AudioBuffer audio(1024);
+        constexpr std::uint32_t kBdl = 0x00100000U;
+        writePcm(memory, 0x00110000U, {10000, -10000, 20000, -20000, 10000, -10000, 20000, -20000});
+        writeBd(memory, kBdl, 0, 0x00110000U, 8U | McpxApu::kAc97BdIoc | McpxApu::kAc97BdBup);
+        (void)wr16(memory, kNam + 0x02U, 0x3E3EU);
+        (void)wr16(memory, kNam + 0x18U, 0x0000U);
+        (void)putGuest32(memory, kPoBdbar, kBdl);
+        (void)wr8(memory, kPoLvi, 0U);
+        (void)wr8(memory, kPoCr, McpxApu::kAc97CrRpbm | McpxApu::kAc97CrIoce);
+        CHECK(apu.pumpPcmOut(memory, &audio, 2U) == 2U);
+        std::int16_t out[4] = {};
+        CHECK(audio.readSamples(out, 2U) == 2U);
+        CHECK(out[0] == 159 && out[1] == -159 && out[2] == 317 && out[3] == -317);
+        // Muted -> zeros even while the DMA keeps playing.
+        (void)wr16(memory, kNam + 0x18U, 0x8000U);
+        CHECK(apu.pumpPcmOut(memory, &audio, 2U) == 2U);
+        CHECK(audio.readSamples(out, 2U) == 2U);
+        CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+        CHECK(apu.pcmOutStats().framesEmitted == 4U);
+    }
+
+    // --- (F) AudioBuffer headroom, back-pressure and no-overrun pacing -------
+    {
+        GuestMemory memory;
+        McpxApu apu;
+        memory.attachApu(&apu);
+        AudioBuffer audio(256);
+        constexpr std::uint32_t kBdl = 0x00100000U;
+        writeBd(memory, kBdl, 0, 0x00110000U, 2048U | McpxApu::kAc97BdIoc);  // 1024 frames
+        unmute(memory);
+        (void)putGuest32(memory, kPoBdbar, kBdl);
+        (void)wr8(memory, kPoLvi, 0U);
+        (void)wr8(memory, kPoCr, McpxApu::kAc97CrRpbm | McpxApu::kAc97CrIoce);
+        CHECK(apu.pumpPcmOut(memory, &audio, 400U) == 256U);  // clamped to ring capacity
+        CHECK(apu.pcmOutStats().framesEmitted == 256U);
+        CHECK(audio.freeFrames() == 0U);
+        const std::uint16_t picbBefore = apu.pcmOutPicb();
+        CHECK(apu.pumpPcmOut(memory, &audio, 400U) == 0U);    // full ring -> no advance
+        CHECK(apu.pcmOutStats().framesEmitted == 256U);
+        CHECK(apu.pcmOutPicb() == picbBefore);
+        CHECK(audio.overrunFrames() == 0U);
+        std::int16_t tmp[256] = {};
+        CHECK(audio.readSamples(tmp, 100U) == 100U);
+        CHECK(apu.pumpPcmOut(memory, &audio, 400U) == 100U);  // exactly the free headroom
+        CHECK(apu.pcmOutStats().framesEmitted == 356U);
+        CHECK(audio.overrunFrames() == 0U);
+        // No AudioBuffer: the engine still advances deterministically, discarding.
+        CHECK(apu.pumpPcmOut(memory, nullptr, 50U) == 50U);
+        CHECK(apu.pcmOutStats().framesEmitted == 406U);
+    }
+
+    // --- (G) Invalid DMA ranges, aliases and full reset -----------------------
+    {
+        GuestMemory memory;
+        McpxApu apu;
+        memory.attachApu(&apu);
+        AudioBuffer audio(1024);
+        unmute(memory);
+        // Buffer pointer inside the NV2A MMIO aperture: DMA must refuse it
+        // (never route bus-master reads through device MMIO) and halt.
+        (void)putGuest32(memory, 0x00100000U, 0xFD600800U);
+        (void)putGuest32(memory, 0x00100004U, 4U | McpxApu::kAc97BdIoc);
+        (void)putGuest32(memory, kPoBdbar, 0x00100000U);
+        (void)wr8(memory, kPoLvi, 0U);
+        (void)wr8(memory, kPoCr, McpxApu::kAc97CrRpbm | McpxApu::kAc97CrIoce);
+        CHECK(apu.pumpPcmOut(memory, &audio, 2U) == 2U);
+        std::int16_t out[4] = {};
+        CHECK(audio.readSamples(out, 2U) == 2U);
+        CHECK(out[0] == 0 && out[1] == 0 && out[2] == 0 && out[3] == 0);
+        CHECK(apu.pcmOutStats().badBufferReads == 1U);
+        CHECK((apu.pcmOutSr() & McpxApu::kAc97SrDch) != 0U);
+
+        // BDL pointer outside guest RAM: fetch fails cleanly, silence is emitted.
+        apu.reset();
+        unmute(memory);
+        (void)putGuest32(memory, kPoBdbar, 0xFFFFFF00U);
+        (void)wr8(memory, kPoLvi, 0U);
+        (void)wr8(memory, kPoCr, McpxApu::kAc97CrRpbm | McpxApu::kAc97CrIoce);
+        CHECK(apu.pcmOutStats().badDescriptorReads >= 1U);
+        CHECK(apu.pumpPcmOut(memory, &audio, 1U) == 1U);
+        CHECK(audio.readSamples(out, 1U) == 1U);
+        CHECK(out[0] == 0 && out[1] == 0);
+        CHECK(apu.pcmOutStats().badDescriptorReads >= 2U);
+        CHECK((apu.pcmOutSr() & McpxApu::kAc97SrDch) != 0U);
+
+        // Kernel RAM alias (0x80000000) for the BDL + Shadow RAM alias
+        // (0xF0000000) for the PCM buffer resolve to the same guest RAM.
+        apu.reset();
+        unmute(memory);
+        writePcm(memory, 0x00110000U, {4321, -4321, 5432, -5432});
+        (void)putGuest32(memory, 0x00100000U, 0xF0110000U);
+        (void)putGuest32(memory, 0x00100004U, 4U | McpxApu::kAc97BdIoc | McpxApu::kAc97BdBup);
+        (void)putGuest32(memory, kPoBdbar, 0x80100000U);
+        (void)wr8(memory, kPoLvi, 0U);
+        (void)wr8(memory, kPoCr, McpxApu::kAc97CrRpbm | McpxApu::kAc97CrIoce);
+        CHECK(apu.pumpPcmOut(memory, &audio, 2U) == 2U);
+        CHECK(audio.readSamples(out, 2U) == 2U);
+        CHECK(out[0] == 4321 && out[1] == -4321 && out[2] == 5432 && out[3] == -5432);
+        CHECK(apu.pcmOutStats().badBufferReads == 0U);
+        CHECK(apu.pcmOutStats().badDescriptorReads == 0U);
+
+        // Full reset zeroes the DMA engine state and statistics.
+        apu.reset();
+        CHECK(apu.pcmOutSr() == McpxApu::kAc97SrDch);
+        CHECK(apu.pcmOutCr() == 0U);
+        CHECK(apu.pcmOutCiv() == 0U && apu.pcmOutLvi() == 0U && apu.pcmOutPiv() == 0U);
+        CHECK(apu.pcmOutPicb() == 0U);
+        CHECK(apu.pcmOutStats().descriptorsFetched == 0U);
+        CHECK(apu.pcmOutStats().buffersCompleted == 0U);
+        CHECK(apu.pcmOutStats().framesEmitted == 0U);
+        CHECK(apu.pcmOutStats().sourceFramesRead == 0U);
+        CHECK(apu.pcmOutStats().underrunFrames == 0U);
+        CHECK(!apu.ac97PcmOutIrq());
+        CHECK(apu.pumpPcmOut(memory, &audio, 8U) == 0U);
+    }
+}
+
+// --- Phase 22: CAIRNX-AC97-Demo.xbe end-to-end host probe --------------------
+std::vector<std::byte> loadAc97DemoFixture() {
+#ifdef CAIRN_TEST_FIXTURE_DIR
+    const std::filesystem::path fixtureDir = CAIRN_TEST_FIXTURE_DIR;
+#else
+    const std::filesystem::path fixtureDir = std::filesystem::path(__FILE__).parent_path() / "fixtures";
+#endif
+    const std::filesystem::path path = fixtureDir / "CAIRNX-AC97-Demo.xbe";
+    std::ifstream input(path, std::ios::binary);
+    std::vector<std::byte> bytes;
+    if (!input) {
+        return bytes;
+    }
+    input.seekg(0, std::ios::end);
+    const std::streamoff size = input.tellg();
+    if (size <= 0 || size > 1024 * 1024) {
+        return bytes;
+    }
+    input.seekg(0, std::ios::beg);
+    bytes.resize(static_cast<std::size_t>(size));
+    input.read(reinterpret_cast<char*>(bytes.data()), size);
+    if (!input) {
+        bytes.clear();
+    }
+    return bytes;
+}
+
+void testPhase22Ac97DemoXbe() {
+    const std::vector<std::byte> xbe = loadAc97DemoFixture();
+    CHECK(!xbe.empty());
+    if (xbe.empty()) {
+        return;
+    }
+    MemoryReader reader(spanOf(xbe));
+    RuntimeSession session;
+    AudioBuffer audio(48000);
+    CHECK(session.start(reader, "CAIRNX-AC97-Demo.xbe"));
+    session.attachAudio(&audio);
+    // Skip CPU rasterisation of the endlessly flipped demo frames; the GPU
+    // drawlist capture still records every completed NV2A frame.
+    session.setGpuDrawOffload(true);
+
+    constexpr std::uint32_t kNam = 0xFEC00000U;
+    constexpr std::uint32_t kPoBdbar = 0xFEC00110U;
+    constexpr std::uint32_t kPoCiv = 0xFEC00114U;
+    constexpr std::uint32_t kPoLvi = 0xFEC00115U;
+    constexpr std::uint32_t kPoSr = 0xFEC00116U;
+    constexpr std::uint32_t kPoPicb = 0xFEC00118U;
+    constexpr std::uint32_t kPoCr = 0xFEC0011BU;
+
+    // Guest setup (PCM synthesis, BDL, NAM mixer, NAM PCM Out start) finishes
+    // well before the first 500,000-step virtual blank; stay below that
+    // boundary so only the explicit pumpAc97Audio() drives the DMA here.
+    CHECK(session.step(200000));
+    CHECK(session.step(200000));
+    CHECK(session.isRunning());
+    CHECK(session.result().exitReason == "none");
+    CHECK(session.executedSteps() == 400000U);
+    CHECK(guestRead16(session.memory(), kNam + 0x02U) == 0x0000U);  // master unmuted 0 dB
+    CHECK(guestRead16(session.memory(), kNam + 0x18U) == 0x0000U);  // PCM out unmuted 0 dB
+    CHECK(guestRead16(session.memory(), kNam + 0x2CU) == 0xBB80U);  // 48000 Hz
+    CHECK(guestRead32(session.memory(), kPoBdbar) == 0x00A08000U);
+    CHECK(guestRead8(session.memory(), kPoCr) == 0x15U);  // RPBM | LVBIE | IOCE
+    CHECK((guestRead16(session.memory(), kPoSr) & McpxApu::kAc97SrDch) == 0U);
+    CHECK(session.apu().pcmOutStats().descriptorsFetched == 1U);  // BD0 fetched at CR write
+    CHECK(session.apu().pcmOutStats().framesEmitted == 0U);
+    CHECK(audio.availableFrames() == 0U);
+
+    // Zero audio cheat hooks: the XBE imports only DbgPrint/HalReturnToFirmware
+    // and never calls CairnAudioSubmit (403) or CairnAudioTone (404).
+    CHECK(session.kernel().audioSubmitCount() == 0U);
+    CHECK(session.kernel().audioToneCount() == 0U);
+    bool bannerSeen = false;
+    bool audioHookLogSeen = false;
+    for (const std::string& line : session.logs()) {
+        if (line.find("CAIRNX AC97 Demo:") != std::string::npos) bannerSeen = true;
+        if (line.find("[AUDIO]") != std::string::npos) audioHookLogSeen = true;
+    }
+    CHECK(bannerSeen);
+    CHECK(!audioHookLogSeen);
+    CHECK(session.logs().size() <= 4U);  // one banner, no log flood
+
+    // 41 pump cycles of 800 frames (the same 800 frames per 60 Hz virtual blank
+    // the runtime pumps) = 32,800 48 kHz frames strictly from the AC'97 DMA
+    // path, crossing the full 32-entry BDL ring once. The guest loop runs
+    // 2,000 steps after each pump to extend LVI, redraw and flip the frame.
+    constexpr int kPumps = 41;
+    constexpr std::size_t kFramesPerPump = 800U;
+    std::vector<std::int16_t> pcm;
+    pcm.reserve(static_cast<std::size_t>(kPumps) * kFramesPerPump * 2U);
+    std::vector<std::int16_t> chunk(kFramesPerPump * 2U);
+    std::vector<std::byte> drawList(262144);
+    std::vector<int> civSeq;
+    std::vector<int> activeX0;
+    std::vector<int> pulseX1;
+    int completedFrames = 0;
+    int holdPulls = 0;
+    int failedPulls = 0;
+    auto readU16At = [](const std::vector<std::byte>& b, std::size_t off) -> std::uint32_t {
+        return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b[off])) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b[off + 1])) << 8);
+    };
+    auto readU32At = [&readU16At](const std::vector<std::byte>& b, std::size_t off) -> std::uint32_t {
+        return readU16At(b, off) | (readU16At(b, off + 2) << 16);
+    };
+    auto readF32At = [&readU32At](const std::vector<std::byte>& b, std::size_t off) -> float {
+        const std::uint32_t bits = readU32At(b, off);
+        float value = 0.0f;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    };
+    for (int v = 0; v < kPumps; ++v) {
+        CHECK(session.pumpAc97Audio(kFramesPerPump) == kFramesPerPump);
+        CHECK(session.step(2000));
+        CHECK(session.isRunning());
+        CHECK(session.executedSteps() < 500000U);  // no automatic vblank pump yet
+        civSeq.push_back(guestRead8(session.memory(), kPoCiv));
+        // Pull the latest completed GPU frame (PCRTC_START flip gated).
+        const int pull = session.renderGpuDrawList(drawList.data(), drawList.size());
+        if (pull > 0) {
+            ++completedFrames;
+            CHECK(readU32At(drawList, 0) == 0x31444743U);  // "CGD1"
+            CHECK(readU32At(drawList, 4) == 1U);
+            const std::uint32_t commandCount = readU32At(drawList, 8);
+            CHECK(commandCount == 27U);  // 1 clear + 26 triangles
+            CHECK(readU32At(drawList, 12) == 0U);  // no textures
+            std::size_t off = 20;
+            bool activeSeen = false;
+            bool pulseSeen = false;
+            for (std::uint32_t c = 0; c < commandCount && off + 20 <= drawList.size(); ++c) {
+                if (std::to_integer<std::uint8_t>(drawList[off]) == 1U) {
+                    if (c == 0) {
+                        CHECK(std::to_integer<std::uint8_t>(drawList[off + 1]) == 0x03U);  // colour | depth
+                        CHECK(std::to_integer<std::uint8_t>(drawList[off + 2]) == 0x0FU);  // R|G|B|A mask
+                        CHECK(readU16At(drawList, off + 4) == 0U && readU16At(drawList, off + 6) == 0U);
+                        CHECK(readU16At(drawList, off + 8) == 639U && readU16At(drawList, off + 10) == 479U);
+                        CHECK(readU32At(drawList, off + 12) == 0xFF101828U);  // opaque navy
+                    }
+                    off += 20;
+                    continue;
+                }
+                CHECK(std::to_integer<std::uint8_t>(drawList[off]) == 2U);
+                const float r = readF32At(drawList, off + 16 + 12);
+                const float g = readF32At(drawList, off + 16 + 16);
+                const float b = readF32At(drawList, off + 16 + 20);
+                const float x0 = readF32At(drawList, off + 16 + 0);
+                const float y0 = readF32At(drawList, off + 16 + 4);
+                // Quad triangulation v0,v1,v2: v2 = (x1, y1) of the source quad.
+                const float x1v = readF32At(drawList, off + 88 + 0);
+                const float y1v = readF32At(drawList, off + 88 + 4);
+                if (g > 0.9f && r < 0.3f && b < 0.8f) {  // bright active bar (0.20, 0.95, 0.60)
+                    if (!activeSeen) {
+                        activeX0.push_back(static_cast<int>(x0 + 0.5f));
+                        CHECK(static_cast<int>(x1v + 0.5f) - static_cast<int>(x0 + 0.5f) == 44);
+                        CHECK(y0 == 140.0f && y1v == 400.0f);
+                    }
+                    activeSeen = true;
+                } else if (r > 0.9f && g < 0.7f && b < 0.3f) {  // pulse bar (1.0, 0.62, 0.18)
+                    if (!pulseSeen) {
+                        pulseX1.push_back(static_cast<int>(x1v + 0.5f));
+                        CHECK(y0 == 424.0f && y1v == 452.0f);
+                    }
+                    pulseSeen = true;
+                }
+                off += 124;
+            }
+            CHECK(activeSeen);
+            CHECK(pulseSeen);
+            // Active bar index == CIV & 7; pulse width level == clamp((2048 - PICB) >> 8, 0, 7).
+            const int civNow = guestRead8(session.memory(), kPoCiv);
+            const int picbNow = guestRead16(session.memory(), kPoPicb);
+            int level = (2048 - picbNow) >> 8;
+            if (level < 0) level = 0;
+            if (level > 7) level = 7;
+            CHECK(!activeX0.empty() && activeX0.back() == 60 + (civNow & 7) * 68);
+            CHECK(!pulseX1.empty() && pulseX1.back() == 60 + (level + 1) * 65);
+        } else if (pull == 0) {
+            ++holdPulls;
+        } else {
+            ++failedPulls;
+        }
+        const std::size_t got = audio.readSamples(chunk.data(), kFramesPerPump);
+        CHECK(got == kFramesPerPump);
+        pcm.insert(pcm.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(got * 2U));
+    }
+    CHECK(completedFrames == kPumps);  // one completed frame per cycle, zero holds
+    CHECK(holdPulls == 0);
+    CHECK(failedPulls == 0);
+
+    auto& apu = session.apu();
+    const McpxApu::PcmOutDmaStats st = apu.pcmOutStats();
+    CHECK(st.buffersCompleted == 32U);   // 32,802 source frames / 1024-frame buffers
+    CHECK(st.framesEmitted == static_cast<std::uint64_t>(kPumps) * kFramesPerPump);
+    CHECK(st.sourceFramesRead == st.framesEmitted + 2U);  // + 2-frame resampler lookahead
+    CHECK(st.underrunFrames == 0U);
+    CHECK(st.underrunEvents == 0U);
+    CHECK(st.badDescriptorReads == 0U);
+    CHECK(st.badBufferReads == 0U);
+    CHECK((apu.pcmOutSr() & McpxApu::kAc97SrBcis) != 0U);           // IOC -> BCIS latched
+    CHECK(apu.ac97PcmOutIrq());
+    CHECK((apu.ac97GlobalStatus() & McpxApu::kAc97GsPoint) != 0U);
+    CHECK(apu.pcmOutSampleRate() == 48000U);
+    // CIV walks the 32-entry ring one descriptor at a time, wraps 31 -> 0 and
+    // the guest keeps LVI one descriptor ahead of CIV the whole way.
+    bool civStepOk = true;
+    bool civWrapSeen = false;
+    for (std::size_t i = 1; i < civSeq.size(); ++i) {
+        const int delta = (civSeq[i] - civSeq[i - 1] + 32) % 32;
+        if (delta != 0 && delta != 1) civStepOk = false;
+        if (civSeq[i] == 0 && civSeq[i - 1] == 31) civWrapSeen = true;
+    }
+    CHECK(civStepOk);
+    CHECK(civWrapSeen);
+    CHECK(civSeq.back() == 0);  // 32 completions: ring wrapped back to 0
+    CHECK(guestRead8(session.memory(), kPoLvi) == 1U);  // LVI = (CIV + 1) & 31
+
+    // --- Audio quality: non-silent stereo triangle melody from real PCM ---
+    const std::size_t frames = pcm.size() / 2U;
+    CHECK(frames == static_cast<std::size_t>(kPumps) * kFramesPerPump);
+    double sumL = 0.0, sumR = 0.0;
+    int peakL = 0, peakR = 0;
+    std::size_t nonZero = 0;
+    std::size_t stereoDiffer = 0;
+    for (std::size_t i = 0; i < frames; ++i) {
+        const int l = pcm[i * 2];
+        const int r = pcm[i * 2 + 1];
+        sumL += static_cast<double>(l) * l;
+        sumR += static_cast<double>(r) * r;
+        peakL = std::max(peakL, std::abs(l));
+        peakR = std::max(peakR, std::abs(r));
+        if (l != 0 || r != 0) ++nonZero;
+        if (std::abs(l - r) > 100) ++stereoDiffer;
+    }
+    CHECK(nonZero == frames);  // every frame non-silent
+    CHECK(peakL >= 13000 && peakL <= 13200);  // 0.40 full-scale triangle (13107)
+    CHECK(peakR >= 13000 && peakR <= 13200);
+    const double rmsL = std::sqrt(sumL / static_cast<double>(frames));
+    const double rmsR = std::sqrt(sumR / static_cast<double>(frames));
+    CHECK(rmsL > 7400.0 && rmsL < 7800.0);  // triangle RMS ~ 13107 / sqrt(3) = 7568
+    CHECK(rmsR > 7400.0 && rmsR < 7800.0);
+    CHECK(stereoDiffer > frames / 4U);  // left = melody, right = fifth harmony
+
+    // Per-1024-frame zero-crossing frequency of the first 8 windows matches the
+    // 8-note melody (left) and its x3/2 harmony (right) at 48 kHz.
+    static const double kMelodyHz[8] = {261.63, 329.63, 392.00, 523.25, 659.25, 523.25, 392.00, 329.63};
+    auto zeroCrossHz = [&pcm](std::size_t start, std::size_t window, int ch) {
+        int crossings = 0;
+        for (std::size_t i = start + 1; i < start + window; ++i) {
+            const int a = pcm[(i - 1) * 2 + ch];
+            const int b = pcm[i * 2 + ch];
+            if ((a < 0 && b >= 0) || (a >= 0 && b < 0)) ++crossings;
+        }
+        return static_cast<double>(crossings) * 48000.0 / static_cast<double>(window) / 2.0;
+    };
+    bool leftNotesOk = true;
+    bool rightNotesOk = true;
+    for (int w = 0; w < 8; ++w) {
+        const double hzL = zeroCrossHz(static_cast<std::size_t>(w) * 1024U, 1024U, 0);
+        const double hzR = zeroCrossHz(static_cast<std::size_t>(w) * 1024U, 1024U, 1);
+        if (std::fabs(hzL - kMelodyHz[w]) > 30.0) leftNotesOk = false;
+        if (std::fabs(hzR - kMelodyHz[w] * 1.5) > 30.0) rightNotesOk = false;
+    }
+    CHECK(leftNotesOk);
+    CHECK(rightNotesOk);
+
+    // The visual bars must have followed the melody: several distinct active
+    // bar positions and pulse widths across the captured frames.
+    std::vector<int> distinctActive = activeX0;
+    std::sort(distinctActive.begin(), distinctActive.end());
+    distinctActive.erase(std::unique(distinctActive.begin(), distinctActive.end()), distinctActive.end());
+    CHECK(distinctActive.size() >= 4U);
+    std::vector<int> distinctPulse = pulseX1;
+    std::sort(distinctPulse.begin(), distinctPulse.end());
+    distinctPulse.erase(std::unique(distinctPulse.begin(), distinctPulse.end()), distinctPulse.end());
+    CHECK(distinctPulse.size() >= 4U);
+    for (int x : activeX0) CHECK((x - 60) % 68 == 0 && x >= 60 && x <= 60 + 7 * 68);
+    for (int x : pulseX1) CHECK((x - 125) % 65 == 0 && x >= 125 && x <= 580);
+
+    // No log flood after the whole capture.
+    CHECK(session.logs().size() <= 4U);
+    session.stop();
+}
+
 int main() { 
     testReaderBasics();
     testXbeRetail();
@@ -14450,6 +15222,8 @@ int main() {
     testPhase21HotLogThrottle();
     testPhase21McpxApuAc97();
     testPhase21SessionWiringAndYield();
+    testPhase22Ac97PcmOutDma();
+    testPhase22Ac97DemoXbe();
 
     if (g_failures == 0) {
         std::printf("cairn_tests: all %d checks passed\n", g_checks);

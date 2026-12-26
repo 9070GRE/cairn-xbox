@@ -172,6 +172,10 @@ RunResult runFromReader(const ByteReader& reader,
             if (steps >= nextVblankStep) {
                 nextVblankStep += kVblankStepPeriod;
                 nv2a.triggerVblank();
+                // Phase 22: synthetic APU frame clock + AC'97 PCM Out DMA pump
+                // (no host AudioBuffer on the batch path; frames are discarded).
+                apu.onVblank();
+                apu.pumpPcmOut(memory, nullptr, McpxApu::kPcmOutFramesPerVblank);
             }
             if (hle.hasPendingInterrupt() && hle.deliverPendingInterrupt()) {
                 ++steps;
@@ -645,6 +649,14 @@ void RuntimeSession::attachAudio(AudioBuffer* audio) {
     }
 }
 
+std::size_t RuntimeSession::pumpAc97Audio(std::size_t maxFrames) {
+    std::lock_guard<std::mutex> lock(impl_->stepMutex);
+    if (!impl_->loaded || !impl_->memory || impl_->audio == nullptr) {
+        return 0U;
+    }
+    return impl_->apu.pumpPcmOut(*impl_->memory, impl_->audio, maxFrames);
+}
+
 bool RuntimeSession::syncFramebuffer() {
     std::lock_guard<std::mutex> lock(impl_->stepMutex);
     if (!impl_->memory || impl_->framebuffer == nullptr || !impl_->loaded) {
@@ -874,6 +886,10 @@ bool RuntimeSession::step(std::uint32_t maxSteps) {
             impl_->nextVblankStep += kVblankStepPeriod;
             impl_->nv2a.triggerVblank();
             impl_->apu.onVblank();  // phase 21: synthetic APU frame clock (XGSCNT)
+            // Phase 22: AC'97 PCM Out bus-master DMA -> AudioBuffer (800 48 kHz
+            // frames per 60 Hz virtual blank; headroom-clamped by pumpPcmOut).
+            (void)impl_->apu.pumpPcmOut(*impl_->memory, impl_->audio,
+                                        McpxApu::kPcmOutFramesPerVblank);
         }
         if (impl_->hle->hasPendingInterrupt() && impl_->hle->deliverPendingInterrupt()) {
             ++impl_->steps;

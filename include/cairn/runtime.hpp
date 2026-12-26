@@ -127,6 +127,13 @@ public:
     // Phase-8 audio: wires the CAIRNX audio HLE hooks (CairnAudioSubmit 403,
     // CairnAudioTone 404) to a caller-owned 48 kHz stereo AudioBuffer.
     void attachAudio(AudioBuffer* audio);
+    // Phase 22: advances the AC'97 PCM Out bus-master DMA by up to `maxFrames`
+    // 48 kHz stereo frames into the attached AudioBuffer (same engine the
+    // virtual-blank pump drives; the Android AudioTrack consumer calls this
+    // through nativeReadAudio so real-time consumption paces the DMA on
+    // device). Returns frames stored; 0 when no session/audio is attached or
+    // the PCM Out bus master is not running.
+    std::size_t pumpAc97Audio(std::size_t maxFrames);
 
     // Render-time NV2A flush (call at ~30 fps, never per guest step).
     // Phase 7: queued PGRAPH pushbuffers are decoded and rasterised first; if

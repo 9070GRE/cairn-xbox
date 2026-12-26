@@ -7,13 +7,19 @@
 [![Original Xbox](https://img.shields.io/badge/platform-original%20Xbox-107C10?logo=xbox&logoColor=white)](#目前已实现的功能)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Languages: EN / KO / ZH / JA](https://img.shields.io/badge/languages-EN%20%7C%20KO%20%7C%20ZH%20%7C%20JA-orange)](#支持的语言)
-[![Status: Phase 21](https://img.shields.io/badge/status-phase%2021-green)](#目前已实现的功能)
+[![Status: Phase 21](https://img.shields.io/badge/status-phase%2022-green)](#目前已实现的功能)
 
 CAIRNX（原生核心与 CLI 仍叫 `cairn`）是一个面向**低配 Android 手机**的**初代 Xbox（2001）**实验性模拟器——针对内存小、CPU 普通、没有专用模拟硬件的设备。应用采用类似 PPSSPP 的深色 UI、轻量游戏库、简单的 APK 安装方式，支持 4 种语言（English、한국어、简体中文、日本語），应用 ID 为 `org.cairn.xbox`。
 
-> **当前状态：** 第 21 阶段已实现。第 14 阶段是外部 **nxdk** `samples/triangle` 的 3D 突破（已在 Galaxy A15 真机确认），第 15 阶段加入了 GPU IRQ/DPC 日志抑制、日志上限、光栅化器热路径提速和 NV2A 寄存器组合器基础。第 16 阶段修复了第 15 阶段在手机上变慢的原因（Android debug APK 的原生库未优化编译 → 对 Android 目标强制 **`-O2`**），并加入**真正的 Early-Z**、**组合器判定缓存**、呈现/滤镜快速路径和 **OpenGL ES 3.0 GPU 呈现器**。第 17 阶段加入 **GLES 3.0 GPU 3D 绘制调用卸载（第一阶段）**：NV2A PGRAPH 的 `CLEAR_SURFACE` 矩形与漫反射/纹理 0 三角形被记录进帧绘制列表并在 GPU 的离屏 FBO 上渲染，失败时自动回退到 CPU 光栅化器。第 18 阶段修复了**第 17 阶段手机帧率下降（Galaxy A15 上 `FPS 3.5`）**：nxdk 调试文字由客户机用每帧约 190–640 个白色 `CLEAR_SURFACE` 子矩形绘制，而第 17 阶段为每个矩形单独发出一次带裁剪的 `glClear`；现在 GPU 3D 渲染器把相邻同状态的 CLEAR **批量合并**为一次四边形绘制（全屏 clear 保持一次快速 `glClear`），相邻同状态三角形也合并为一次绘制，步进线程会把会话锁让给渲染线程。第 19 阶段修复了第 18 阶段 Galaxy A15 截图中 **GPU 3D FBO 画面上下颠倒**的问题（客户机行 0 现在落在 FBO 行 0，与呈现器 v = 0 顶部采样一致），新增 **30 / 60 FPS 上限**设置（视频 / 画质设置），并为 GPU 3D 卸载加入**单级纹理 modulate / replace 寄存器组合器**。
+> **当前状态：** 第 22 阶段已实现。在第 21 阶段基础上加入 AC'97 PCM Out 总线主控 DMA（`pumpPcmOut` → `AudioBuffer`）与自制 `CAIRNX-AC97-Demo.xbe`。第 14 阶段是外部 **nxdk** `samples/triangle` 的 3D 突破（已在 Galaxy A15 真机确认），第 15 阶段加入了 GPU IRQ/DPC 日志抑制、日志上限、光栅化器热路径提速和 NV2A 寄存器组合器基础。第 16 阶段修复了第 15 阶段在手机上变慢的原因（Android debug APK 的原生库未优化编译 → 对 Android 目标强制 **`-O2`**），并加入**真正的 Early-Z**、**组合器判定缓存**、呈现/滤镜快速路径和 **OpenGL ES 3.0 GPU 呈现器**。第 17 阶段加入 **GLES 3.0 GPU 3D 绘制调用卸载（第一阶段）**：NV2A PGRAPH 的 `CLEAR_SURFACE` 矩形与漫反射/纹理 0 三角形被记录进帧绘制列表并在 GPU 的离屏 FBO 上渲染，失败时自动回退到 CPU 光栅化器。第 18 阶段修复了**第 17 阶段手机帧率下降（Galaxy A15 上 `FPS 3.5`）**：nxdk 调试文字由客户机用每帧约 190–640 个白色 `CLEAR_SURFACE` 子矩形绘制，而第 17 阶段为每个矩形单独发出一次带裁剪的 `glClear`；现在 GPU 3D 渲染器把相邻同状态的 CLEAR **批量合并**为一次四边形绘制（全屏 clear 保持一次快速 `glClear`），相邻同状态三角形也合并为一次绘制，步进线程会把会话锁让给渲染线程。第 19 阶段修复了第 18 阶段 Galaxy A15 截图中 **GPU 3D FBO 画面上下颠倒**的问题（客户机行 0 现在落在 FBO 行 0，与呈现器 v = 0 顶部采样一致），新增 **30 / 60 FPS 上限**设置（视频 / 画质设置），并为 GPU 3D 卸载加入**单级纹理 modulate / replace 寄存器组合器**。
 
-## 第 21 阶段新增内容（在第 20 阶段之上）
+## 第 22 阶段新增内容（在第 21 阶段之上）
+
+- **第 22 阶段（`v0.11.0-dev`）——AC'97 PCM Out 总线主控 DMA、`CAIRNX-AC97-Demo.xbe`**：`McpxApu` 在第 21 阶段寄存器基础上实现了 AC'97 PCM Out 总线主控 DMA 引擎（总线主控块 1，NABM `0xFEC00110..0xFEC0011F`）。`pumpPcmOut(guestMem, audioBuf, maxFrames)` 遍历客户机的 32 项 BDL（`BDBAR + index * 8`：`uint32 physAddr`（忽略低 2 位）+ `uint32 controlLen`（低 16 位 = 16 位样本数——一个立体声帧是两个样本，所以字节数 = 长度 × 2——，bit 31 `IOC` → `SR.BCIS`，bit 30 `BUP` 下溢策略：1 = 填零，0 = 保持最后一个样本）），通过 `GuestMemory` 读取真实的交错 16 位立体声 PCM（仅直接 RAM、`0x80000000` 内核别名与 `0xF0000000` Shadow RAM 别名——DMA 读取绝不经过 MMIO 窗口），按 NAM 主音量 `0x02` × PCM Out 音量 `0x18` 增益并处理两个静音位（bit 15），把 NAM PCM Front DAC Rate `0x2C`（默认 48000 Hz，0 → 48 kHz，钳制 8000–96000）用 2 帧前瞻线性插值重采样到 48 kHz 后写入现有 `AudioBuffer`。寄存器语义已与 xemu `hw/audio/ac97.c` 对照：`CIV`/`LVI`/`PIV` 32 项环、`PICB`（剩余 16 位样本数）、`SR`（`DCH`/`CELV` 只读，`LVBCI`/`BCIS`/`FIFOE` W1C）、`CR`（`RPBM`/`RR`/`LVBIE`/`FEIE`/`IOCE`；RR 复位保留中断使能位）、`GLOB_STA` `GS_POINT` bit 6 = `(BCIS && IOCE) || (LVBCI && LVBIE)`、`RPBM && DCH` 时写 LVI 恢复环形队列，并尊重 `AudioBuffer` 余量（环满时引擎停止推进，不溢出也不空转）。运行时的 60 Hz 虚拟消隐每次泵入 800 帧（`RuntimeSession::step` → `pumpPcmOut`；批量 `runFromReader` 路径无主机缓冲也推进同一引擎），JNI `nativeReadAudio` 调用 `RuntimeSession::pumpAc97Audio(maxFrames)`，让实时的 Android `AudioTrack` 消费在真机上为 DMA 定速。`CairnAudioSubmit`（403）/`CairnAudioTone`（404）与第 21 阶段寄存器保持不变。CRNS 存档仍不含 `McpxApu`；PCM In / Mic In / SPDIF Out 仍仅寄存器。
+- **自制 `CAIRNX-AC97-Demo.xbe`（零音频作弊钩子）**（`tools/make_ac97_demo_xbe.py`，24,576 B，Title ID `AC97`）：客户机 x86 代码（仅导入 `DbgPrint` 8 与 `HalReturnToFirmware` 49——绝不调用 `CairnAudioSubmit`/`CairnAudioTone`）用整数定点三角波振荡器在客户机 RAM `0x00A00000` 合成 8 个真实 16 位立体声 48 kHz PCM 缓冲区（各 1024 帧，共 32 KiB）：左 = 8 音旋律 C4 E4 G4 C5 E5 C5 G4 E4（262/330/392/523/659/523/392/330 Hz），右 = 同音 × 3/2（纯五度和声）；在 `0x00A08000` 构建真实的 32 项 BDL（长度 2048 样本 | IOC | BUP），复位并解除 NAM 混音器静音（0x00 复位、0x02 主音量 0x0000、0x18 PCM Out 0x0000、0x2C 0xBB80 = 48000 Hz），编程 NABM PCM Out（`BDBAR = 0x00A08000`、`LVI = 1`、`CR = RPBM | LVBIE | IOCE = 0x15`），随后无限循环：读取 `CIV`（`0xFEC00114`）与 `PICB`（`0xFEC00118`），保持 `LVI = (CIV + 1) & 31`，修改 636 字 NV2A pushbuffer（27 条 CGD1 命令 = 1 次 clear + 26 个三角形：渐变、面板、8 根暗色柱、按 `CIV & 7` 选择的亮色活动柱、按 `clamp((2048 − PICB) >> 8, 0, 7)` 选择的脉冲宽度柱），经 CAIRNX NV2A 提交寄存器 kick 并写 `PCRTC_START`（翻转）——每次翻转完成一帧供第 20 阶段完成帧门控。主机探针（40 次虚拟消隐 × 800 帧 = 捕获 32,000 帧；探针统计为 41 次泵 = 32,800 帧）：全部非静音，峰值 13107 / −13105，RMS 7569 / 7567，每 1024 帧窗的过零音高左 258/328/398/516/656/539/375/352 Hz、右 398/492/586/773/1008/773/586/492 Hz（旋律 + ×3/2 和声，48 kHz），`CIV` 1..31 → 0 走完 32 项环（完成 32 个缓冲，`sourceFramesRead = 32802` = 输出 + 2 帧前瞻，下溢 0、错误读取 0），`SR = 0x0008`（`BCIS`）、`GLOB_STA = 0x140`（`GS_POINT` + codec ready），完成 GPU 帧 40/40（保持 0、失败 0；每帧 CGD1 活动柱 x = `60 + (CIV & 7) × 68`、脉冲 x1 = `60 + (level + 1) × 65`），`audioSubmitCount == 0`、`audioToneCount == 0`，日志 1 行（横幅），重复运行字节一致（音频 FNV-1a `0x70132C4ADE38E5BC`，32,000 帧）。
+- **测试**：`cairn_tests` **9,011 项检查**（+2,250：BDL 解析/启动/CIV/PIV/PICB/IOC→BCIS/W1C/BUP 填零与保持最后样本/LVI 恢复/CR 暂停/CR.RR 保留使能、零长度描述符跳过、32 项环回绕循环（40 个描述符）、24 kHz 线性重采样、NAM 静音 × 音量增益（含样本应用）、`AudioBuffer` 余量背压（零溢出）、无效 BDL/缓冲地址与 MMIO 窗口拒绝、内核/Shadow RAM 别名、完整复位，以及上述 `CAIRNX-AC97-Demo.xbe` 端到端主机探针）；逐位一致 `triangle.xbe` 80M FB FNV `0xCD72D7837A8E2902`、RAM FNV `0x5DB455078989F8B9`、82 行日志 `0xCD92A07162DC2D04`；`hello.xbe` 20M FB `0xB31F5AC0E63223DB`；`tools/verify_gpu_batch.py`、`tools/verify_pacing.py`（61/61）、`tools/verify_ui_layout.py` 通过。诚实的限制：合成 60 Hz 虚拟消隐每 500,000 客户机步泵入 800 帧，因此客户机步速不是 48 kHz × 625 步/秒的设备依靠实时 `nativeReadAudio` 泵保持正确音高；仅 PCM Out（无 PCM In/SPDIF 播放/VP 声道/DSP）；`McpxApu` 未纳入 CRNS 存档；Galaxy A15 上的 `CAIRNX-AC97-Demo.xbe` 真机确认待完成。
+
+### 第 21 阶段（之前）
 
 - **第 21 阶段（`v0.10.0-dev`）——消除 XID 日志洪水、缓解 60 FPS 微卡顿、MCPX APU / AC'97 MMIO 基础**：v0.9.0-dev 的 Galaxy A15 日志（`CAIRNX-Input-Demo.xbe`）显示 `[SESSION] showing latest 399 log lines (978218 older lines trimmed)`，全部是 `[XID] CairnXidRead(0x00015800) -> none`，挤掉了所有 `[GPU3D]` 诊断，并用每次轮询的字符串格式化和 `SessionLogBuffer` 首行裁剪拖垮 CPU。现在 `KernelHle::throttleHotLog()` 只在前 3 次输出详细日志，之后仅累加整数计数（每次轮询 0 次 `std::string`/`snprintf` 分配）：每 4096 次折叠输出 `[XID] CairnXidRead summary: 4096 calls folded`，会话结束时输出尾部汇总（`RuntimeSession::finalize` → `flushHotLogSummaries()`）。主机探针（`CAIRNX-Input-Demo.xbe`，按 5,000 步一批共 2,000,000 步）：**XID 行 18,868 → 7（详细 3 + 汇总 4）**，日志排空 + SessionLogBuffer 追加 **7.6 ms → 0.0 ms**；`CairnXidRead` 10,000 次在 flush 前输出 5 行（含尾部共 6 行，≤10）。`CairnAudioSubmit`/`CairnAudioTone` 也在 3 次后折叠（每 60 次汇总）；客户机等待循环中调用的计时/等待钩子（`KeQueryPerformanceCounter`、`KeQueryInterruptTime`、`KeStallExecutionProcessor`、`KeDelayExecutionThread`、`NtWaitForSingleObjectEx`、`NtWaitForMultipleObjectsEx`）同样在 3 次后折叠（每 256 次汇总）。`CairnFramePresent`/`CairnFramePattern` 原本就是 #1/#2 后每 60 次记录。GPU IRQ/DPC 汇总与 `triangle.xbe` 82 行日志哈希 `0xCD92A07162DC2D04` 保持不变。
 - **60 FPS 微卡顿**：`PlayerActivity` 改为按**绝对截止时间网格**推进帧节奏（消除每帧 `Thread.sleep` 超时造成的累计漂移）。当呈现本身已在显示管线阻塞（`presentNs * 2 >= frameIntervalNs`，例如 `eglSwapBuffers` 等待 vsync）时不再额外休眠并重新锚定网格；否则只休眠大部分时间，最后 ≤1.2 ms 自旋等待（`presenterPaced`、`spinGuardNs = 1_200_000`，落后超过 1 帧时重新锚定）。`tools/verify_pacing.py` 模型（600 帧，Android 风格 0.8–2.9 ms sleep 超时）：第 20 阶段仅 sleep → **65 帧双 vsync、最大屏幕间隔 33.33 ms**；第 21 阶段 → **0 次漏 vsync、稳定 16.667 ms**。`GlesPresenter.holdLastGpuFrame()` 在相同 GPU 完成帧以相同滤镜/比例已显示在屏幕上时立即返回，不做 `eglMakeCurrent`/GL 绘制/`eglSwapBuffers`，使交换次数减半（50% 保持时 60 → 30 次/秒）。`RuntimeSession::setStepYieldFlag()` 让渲染线程的绘制列表拉取可以每 64 个客户机步中断一次 5,000 步的 `step()` 调用（`android_jni.cpp` 传入 `&g_renderFrameWaiting`）。
@@ -83,9 +89,9 @@ CAIRNX（原生核心与 CLI 仍叫 `cairn`）是一个面向**低配 Android �
 | Android | Android 17 · One UI 9 |
 | 真实 nxdk `samples/triangle`（`triangle.xbe`） | 在 Galaxy A15 上渲染出 RGB Gouraud 三角形 + 深蓝背景 + `TRIANGLE DEMO / FRAMES: …` 文字（截图 `downloads/CAIRNX-nxdk-triangle-first-boot.png`，640×480；像素探针：左下 `(244,5,6)` 红、顶部 `(5,244,6)` 绿、右下 `(5,5,245)` 蓝、背景 `(16,16,96)`）——无硬编码：顶点程序、变换常量、顶点数组与 `DRAW_ARRAYS` 都来自 guest 二进制 |
 | 真实 nxdk `samples/hello`（`hello.xbe`） | CRT + guest 线程 + `XVideoSetMode` + `debugPrint` 渲染出 23 行 `Hello nxdk!`（截图 `downloads/CAIRNX-nxdk-hello-first-boot.png`） |
-| 自制演示 | `CAIRNX-Hello-Test`、`CAIRNX-ColorBar-Test`、`CAIRNX-NV2A-Demo`、`CAIRNX-VFS-Demo.xiso`、`CAIRNX-3D-Demo`、`CAIRNX-Audio-Demo`、`CAIRNX-Bench-Demo`、`CAIRNX-CRT-Demo`、`CAIRNX-SEH-TEB-Demo`、`CAIRNX-C-Homebrew-Demo`（发布页上的 10 个自制资产，全部为合成测试镜像） |
+| 自制演示 | `CAIRNX-Hello-Test`、`CAIRNX-ColorBar-Test`、`CAIRNX-NV2A-Demo`、`CAIRNX-VFS-Demo.xiso`、`CAIRNX-3D-Demo`、`CAIRNX-Audio-Demo`、`CAIRNX-Bench-Demo`、`CAIRNX-CRT-Demo`、`CAIRNX-SEH-TEB-Demo`、`CAIRNX-C-Homebrew-Demo`、`CAIRNX-Input-Demo`、`CAIRNX-AC97-Demo`（发布页上的 12 个自制资产，全部为合成测试镜像） |
 | 第 18 阶段 GPU 3D 卸载（Galaxy A15） | 在真实 Mali-G57 MC2 上确认批处理生效：HUD `FPS 29.6 · 스텝 105990000 · 9.6M/s · 캐시 100%`；`[GPU3D] GLES3D 108 frames, 8.31 ms/frame, 9.0 drawCalls/frame, 416.5 cmds/frame (clear 44296 -> fullClear 454 + quadBatch 289 [43842 quads], tri 681 -> batch 227), 29.8 fps`。截图中整个 GPU 3D 画面**上下颠倒**（第 17 阶段遗留缺陷）→ 第 19 阶段修复（方向已在主机验证，待真机确认） |
-| CI | GitHub Actions 的 `desktop-core`（6,761 项检查）与 `android-apk` 在 `main` 上均通过 |
+| CI | GitHub Actions 的 `desktop-core`（9,011 项检查）与 `android-apk` 在 `main` 上均通过 |
 | APK 检查 | zip 完整性、`arm64-v8a` + `armeabi-v7a` 原生库中的全部 **26 个 JNI 符号**、4 种语言区域（EN/KO/ZH/JA）、13 个启动图标 |
 
 > 外部构建的 nxdk 二进制仅作为测试输入，**不会**在本仓库或发布页重新分发。
@@ -94,9 +100,9 @@ CAIRNX（原生核心与 CLI 仍叫 `cairn`）是一个面向**低配 Android �
 
 预编译的 debug APK 发布在 [Releases 页面](https://github.com/9070GRE/cairn-xbox/releases)。
 
-**当前 Dev 发布（滚动）：** [`dev` — CAIRNX Dev Builds (Rolling)，最新构建 v0.10.0-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.10.0-dev-debug.apk`（第 21 阶段 · 消除 XID 日志洪水、60 FPS 帧节奏与保持 fast path、协作式步进让出、MCPX APU/AC'97 MMIO 基础、完成帧同步、Alpha 混合、CAIRNX-Input-Demo、30/60 FPS 上限、`-O2`）。所有开发构建（v0.1.0-dev → v0.8.1-dev → …）都集中在这一个滚动 Dev 发布中；正式构建将另行集中到 Stable 渠道。
+**当前 Dev 发布（滚动）：** [`dev` — CAIRNX Dev Builds (Rolling)，最新构建 v0.11.0-dev](https://github.com/9070GRE/cairn-xbox/releases/tag/dev) — `CAIRNX-v0.11.0-dev-debug.apk`（第 22 阶段 · AC'97 PCM Out 总线主控 DMA → AudioBuffer、`CAIRNX-AC97-Demo.xbe`、MCPX APU/AC'97 寄存器基础、消除 XID 日志洪水、60 FPS 帧节奏与保持 fast path、协作式步进让出、完成帧同步、Alpha 混合、CAIRNX-Input-Demo、30/60 FPS 上限、`-O2`）。所有开发构建（v0.1.0-dev → v0.8.1-dev → …）都集中在这一个滚动 Dev 发布中；正式构建将另行集中到 Stable 渠道。
 
-1. 在 Android 手机上打开发布页，下载 **`CAIRNX-v0.10.0-dev-debug.apk`** 和 **`CAIRNX-Input-Demo.xbe`**。
+1. 在 Android 手机上打开发布页，下载 **`CAIRNX-v0.11.0-dev-debug.apk`** 和 **`CAIRNX-AC97-Demo.xbe`**。
 2. 在通知栏或文件管理器中点击下载好的文件开始安装。
 3. 如果 Android 阻止安装，请为所用的浏览器/文件管理器允许 **安装未知应用**，然后再次点击 APK。
 4. 从旧版 CAIRNX 升级？先尝试覆盖安装。开发构建使用可能在 CI 之间变化的临时 debug 密钥签名，如果 Android 提示 **“应用未安装”**，请卸载旧 CAIRNX 后重新安装。
@@ -105,14 +111,14 @@ CAIRNX（原生核心与 CLI 仍叫 `cairn`）是一个面向**低配 Android �
 > [!NOTE]
 > 发布版本是 debug 签名的开发 APK（不是 Play Store 构建；`minSdk` 26，`targetSdk` 37）。不包含任何 Xbox 固件、BIOS 或游戏文件——请通过应用内文件选择器提供你有权使用的 `.xbe` / `.xiso` 文件。
 
-## 目前已实现的功能（第 0–21 阶段）
+## 目前已实现的功能（第 0–22 阶段）
 
 - **游戏库与文件检查** — 类 PPSSPP 的深色游戏卡片、带持久 URI 权限的 SAF 文件选择器、`.xbe` / `.xiso` 元数据检查、最近文件、4 语言 UI。
 - **XBE 加载器与 32 位 x86 解释器** — 64 MiB guest RAM、内核 thunk 修补、ModR/M + SIB、ALU/标志、字符串指令、x87 FPU 子集、SSE（MOVSS/UPS/APS、ADD/SUB/MUL/DIV、SQRT/RSQ/RCP、MIN/MAX、UCOMISS、CVT*、SHUFPS、UNPCK*、LDMXCSR/STMXCSR、fence）、x86 基本块解码缓存（4,096 槽位、自修改代码安全、ON/OFF 开关）与 `PerfStats`。
 - **无 BIOS 的 xboxkrnl HLE** — 内存/池/连续内存分配（含 `0x80000000` 内核虚拟地址别名）、事件/互斥体/信号量、计时器、协作式 guest 线程（`PsCreateSystemThreadEx`、`NtWaitForSingleObject`、`PsTerminateSystemThread`）、用 guest ISR/DPC 返回跳板的 DPC/中断投递、文件 I/O + `.xiso` `D:` / 内存 `T:` / `U:` VFS 与主机持久化存档（`HostSaveStore`）、CRNS v2/v3 存档状态、约 100 个真实 xboxkrnl 导出。
 - **显示与输入** — 带 **30 / 60 FPS 上限**设置的渲染循环；针对 640×480 帧的 **OpenGL ES 3.0 GPU 呈现器**（纹理上传、缩放、4:3/16:9、Nearest/Bilinear/Sharpen、帧插值由 GLSL ES 3.00 着色器完成）与 **第 17/18/19 阶段 GPU 3D 绘制列表渲染器**（批处理后的 clear — 全屏 `glClear` + 合并的四边形绘制 — 以及批处理后的漫反射/纹理 0 三角形（含单级纹理 modulate/replace 寄存器组合器）渲染到左上原点的离屏 FBO）及自动软件 `SurfaceView`/`Canvas` 回退；三层控制器栈（虚拟触屏、物理 USB/蓝牙手柄、共享原生后端）、带运行日志（含每 10 秒一行 `[GPU3D]` 批次摘要）的快捷菜单、视频/音频/画质设置（0.5x 240p ~ 2.25x 1080p、16:9、跳帧/插帧、FPS 上限 30/60、Nearest/Bilinear/Sharpen）。
 - **NV2A 图形** — 2D MMIO 帧缓冲（`PCRTC_START`）、PFIFO DMA 推送器（PRAMIN/RAMHT/DMA 上下文，jump/call/return）、PGRAPH 寄存器窗口 + `FIRE_INTERRUPT` 陷阱、NV2A 顶点程序（VP）解释器、NV097 变换/常量/数组绘制方法、**寄存器组合器基础**、带 Z 缓冲、纹理 0、剔除/背面剔除和 guest 表面回写的 640×480 软件光栅化器。
-- **音频** — 48 kHz 立体声 16 位环形缓冲、`CairnAudioSubmit`/`CairnAudioTone` HLE 钩子、Android `AudioTrack` 流，以及第 21 阶段的 **MCPX APU / AC'97（ACI）MMIO 寄存器基础**（`0xFE800000..0xFE87FFFF` / `0xFEC00000..0xFEC00FFF`：中断/状态、语音基址寄存器、AC'97 混音器 + 总线主控 codec-ready 块；仅寄存器层，尚无音频合成）。
+- **音频** — 48 kHz 立体声 16 位环形缓冲、`CairnAudioSubmit`/`CairnAudioTone` HLE 钩子、Android `AudioTrack` 流，第 21 阶段的 **MCPX APU / AC'97（ACI）MMIO 寄存器基础**与第 22 阶段的 **AC'97 PCM Out 总线主控 DMA 引擎**（`McpxApu::pumpPcmOut`：遍历 32 项 BDL、读取真实客户机 RAM 16 位立体声 PCM、IOC/BUP、CIV/LVI/PIV/PICB/SR、NAM 静音 × 音量增益、48 kHz 重采样 → `AudioBuffer`；每个 60 Hz 虚拟消隐泵入 800 帧，真机上由 `nativeReadAudio` → `pumpAc97Audio` 实时定速）。PCM In / Mic In / SPDIF Out 仍仅寄存器，MCPX APU 的 VP 声道／GP-EP DSP 仍未模拟。
 - **Android 应用** — `CAIRNX` 名称、启动图标、4 种语言、26 个 JNI 符号、持久存档与按游戏配置档案；Android 原生库以 `-O2` 构建。
 
 ## 从源码构建与测试
@@ -120,7 +126,7 @@ CAIRNX（原生核心与 CLI 仍叫 `cairn`）是一个面向**低配 Android �
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/cairn_tests          # 6,761 项检查
+./build/cairn_tests          # 9,011 项检查
 ./build/cairn --inspect my.xbe
 ./build/cairn --run my.xbe --max-steps 20000000
 ```
@@ -138,7 +144,7 @@ Android debug APK 由 GitHub Actions（`desktop-core` + `android-apk`）构建�
 - 寄存器组合器是逐像素 CPU 求值器（无着色器编译/缓存）：只采样纹理槽 0（`t0`），`t1`–`t3` 保持 `PS_TEXTUREMODES_NONE`，`v1`（高光）为 0，尚未实现混合/Alpha 测试/模板/雾效阶段。
 - 深度/模板只在主机表面，不写回 guest zeta 内存；GPU 状态和 guest 线程未纳入 CRNS 存档状态。
 - 没有 ARM64 JIT——`BasicBlockCache` 是解释器之上的预解码块缓存。GLES 3.0 加速呈现以及（第 17–19 阶段）在离屏 640×480 FBO 中执行 NV2A PGRAPH `CLEAR_SURFACE` 矩形、漫反射/旧版纹理 0 三角形以及单级纹理 modulate/replace 寄存器组合器；CPU 光栅化器仍是基准路径和回退（其他寄存器组合器链、线/点、超过 512 px 或不支持的纹理、客户机帧缓冲回读）。GPU 卸载接管一帧时 RAM 中的客户机帧缓冲不会更新，不写客户机 zeta 内存，没有硬件裁剪，GPU 状态不包含在 CRNS 存档中。
-- 音频只有 CAIRNX 自己的管线；未模拟真实 MCPX APU DSP、AC'97 编解码器和 DirectSound，也没有 FATX 硬盘栈。
+- 音频：AC'97 PCM Out 总线主控 DMA 路径（BDL → 客户机 RAM PCM → `AudioBuffer`）已真实工作，但 PCM In、SPDIF 播放、MCPX APU VP 声道／GP-EP DSP 和 DirectSound 尚未模拟，`McpxApu` 尚未纳入 CRNS 存档，虚拟消隐泵按客户机步数运行（真机上由 Android 音频线程的 `nativeReadAudio` 泵实时为 DMA 定速）。也没有 FATX 硬盘栈。
 - 第 16–18 阶段的主机基准数字是 **x86-64 桌面上运行 `triangle.xbe` 的测量值**，不是手机测量值。第 18 阶段的批处理已在 Galaxy A15 上确认：HUD `FPS 29.6`、`每帧 9.0 次绘制调用`、30 FPS 上限下 `8.31 ms/帧`（只要 GPU 帧时间低于 16.7 ms，60 FPS 上限设置现在就能以两倍频率呈现）。第 19 阶段的上下颠倒修复、30/60 FPS 上限和单级纹理组合器 GPU 路径只经过主机验证（`cairn_tests` 6,557 项检查、合成与捕获帧的 `verify_gpu_batch.py` 方向检查）和 CI 编译，**Galaxy A15 真机确认仍待进行**（确认 `triangle.xbe` 与 `CAIRNX-3D-Demo.xbe` 方向正确，以及 `[GPU3D]` 日志中的绘制调用数符合预期）。
 
 ## 法律声明

@@ -1073,6 +1073,15 @@ Java_org_cairn_xbox_NativeBridge_nativeReadAudio(JNIEnv* env,
             return 0;
         }
         static_assert(sizeof(jshort) == sizeof(int16_t), "jshort must be 16-bit");
+        // Phase 22: real-time AudioTrack consumption paces the AC'97 PCM Out
+        // bus-master DMA. pumpAc97Audio() returns 0 immediately when no
+        // session is attached or the guest has not started PCM Out (CR.RPBM).
+        {
+            std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+            if (g_session) {
+                (void)g_session->pumpAc97Audio(static_cast<std::size_t>(frames));
+            }
+        }
         const std::size_t real = g_audioBuffer.readSamples(
             reinterpret_cast<int16_t*>(elements.data()), static_cast<std::size_t>(frames));
         return static_cast<jint>(real);

@@ -8,8 +8,10 @@
 namespace cairn {
 
 class GuestMemory;
+class AudioBuffer;
 
-// Phase 21 — MCPX APU / AC'97 (ACI) MMIO register foundation (stage 1).
+// Phase 21 — MCPX APU / AC'97 (ACI) MMIO register foundation (stage 1),
+// extended in phase 22 with the AC'97 PCM Out bus-master DMA engine.
 //
 // Register layout and reset values are taken from the public Xbox hardware
 // documentation and the xemu reference implementation (read for semantics
@@ -35,15 +37,31 @@ class GuestMemory;
 //     CIV +4, LVI +5, SR +6, PICB +8, PIV +10, CR +11, GLOB_CNT +0x2C,
 //     GLOB_STA +0x30 and CAS +0x34.
 //
-// This is stage 1 only: register storage, reset, interrupts/status, voice
+// Stage 1 (phase 21): register storage, reset, interrupts/status, voice
 // base-address registers, the AC'97 mixer model (Sigmatel STAC9700 IDs as in
 // xemu: 0x8384 / 0x7600, extended audio ID 0x0809, 48 kHz rates 0xBB80) and
 // the AC'97 bus-master register block with its codec-ready status bit
 // (GLOB_STA bit 8, always asserted like xemu). There is NO audio synthesis,
-// VP voice processing, GP/EP DSP execution or DMA engine yet — the VP/GP/EP
-// sub-regions accept accesses (reads return 0) so guest drivers do not fault.
-// The existing CAIRNX AudioBuffer / CairnAudioSubmit / CairnAudioTone HLE
-// hooks are unchanged and independent of this device.
+// VP voice processing or GP/EP DSP execution — the VP/GP/EP sub-regions
+// accept accesses (reads return 0) so guest drivers do not fault.
+//
+// Phase 22: AC'97 PCM Out bus-master DMA (PCI bus master block 1, NABM
+// 0x110..0x11F). pumpPcmOut() walks the guest's Buffer Descriptor List
+// (32 entries x 8 bytes at BDBAR + index * 8), reads real 16-bit interleaved
+// stereo PCM from guest RAM, applies the NAM master/PCM Out volume and mute
+// bits, resamples the NAM PCM Front DAC rate (0x2C, default 48000 Hz) to
+// 48 kHz and writes the result into the caller's AudioBuffer. Entry layout
+// verified against xemu hw/audio/ac97.c and the Intel ICH AC'97 PRM:
+//   +0 uint32 physAddr   guest address of the buffer (low 2 bits ignored)
+//   +4 uint32 controlLen bits 15:0 buffer length in 16-bit samples (a stereo
+//                        frame is two samples, so byte length = length * 2 and
+//                        frames = length / 2); bit 31 IOC (interrupt on
+//                        completion -> SR.BCIS); bit 30 BUP (buffer underrun
+//                        policy: 1 = transmit zeros after the last valid
+//                        buffer, 0 = hold the last valid sample).
+// PCM In / Mic In / SPDIF Out stay register-only. The existing CAIRNX
+// AudioBuffer / CairnAudioSubmit / CairnAudioTone HLE hooks are unchanged and
+// independent of this device.
 class McpxApu final {
 public:
     // Windows (xboxdevwiki Memory).
@@ -164,6 +182,30 @@ public:
     static constexpr std::uint32_t kAc97GlobSta = 0x30U;
     static constexpr std::uint32_t kAc97Cas = 0x34U;
 
+    // --- Phase 22: AC'97 PCM Out bus-master DMA constants --------------------
+    static constexpr std::uint32_t kAc97PcmOutBlock = 1U;    // bm_[1]: NABM +0x10
+    static constexpr std::uint32_t kAc97MaxBdEntries = 32U;  // CIV/LVI/PIV ring
+    static constexpr std::uint32_t kAc97BdIoc = 1U << 31;    // interrupt on completion
+    static constexpr std::uint32_t kAc97BdBup = 1U << 30;    // buffer underrun policy
+    static constexpr std::uint32_t kAc97BdLengthMask = 0xFFFFU;
+    static constexpr std::uint32_t kAc97GsPoint = 1U << 6;   // GLOB_STA PCM Out interrupt
+    // 60 Hz virtual blank = 25 APU frames x 32 samples = 800 48 kHz frames.
+    static constexpr std::size_t kPcmOutFramesPerVblank =
+        static_cast<std::size_t>(kSamplesPerApuFrame) * kAudioFramesPerVblank;
+
+    // Phase 22 PCM Out DMA counters (host-side diagnostics for tests/probes).
+    struct PcmOutDmaStats {
+        std::uint64_t descriptorsFetched = 0;   // BDL entries loaded
+        std::uint64_t buffersCompleted = 0;     // descriptors finished
+        std::uint64_t sourceFramesRead = 0;     // stereo frames pulled from guest RAM
+        std::uint64_t bytesRead = 0;            // guest PCM bytes read
+        std::uint64_t framesEmitted = 0;        // 48 kHz output frames produced
+        std::uint64_t underrunFrames = 0;       // output frames filled by BUP policy
+        std::uint64_t underrunEvents = 0;       // CIV == LVI halt events (DMA underrun)
+        std::uint64_t badDescriptorReads = 0;   // BDL fetch outside RAM / read failure
+        std::uint64_t badBufferReads = 0;       // PCM buffer read failure
+    };
+
     // AC'97 status/control bits (xemu ac97.c).
     static constexpr std::uint16_t kAc97SrDch = 1U << 0;      // DMA controller halted (ro)
     static constexpr std::uint16_t kAc97SrCelv = 1U << 1;     // current equals last valid (ro)
@@ -174,7 +216,9 @@ public:
     static constexpr std::uint16_t kAc97SrWclearMask = kAc97SrFifoe | kAc97SrBcis | kAc97SrLvbci;
     static constexpr std::uint8_t kAc97CrRpbm = 1U << 0;      // run / pause bus master
     static constexpr std::uint8_t kAc97CrRr = 1U << 1;        // reset registers
-    static constexpr std::uint8_t kAc97CrIoce = 1U << 4;
+    static constexpr std::uint8_t kAc97CrLvbie = 1U << 2;     // last valid buffer interrupt enable
+    static constexpr std::uint8_t kAc97CrFeie = 1U << 3;      // FIFO error interrupt enable
+    static constexpr std::uint8_t kAc97CrIoce = 1U << 4;      // interrupt on completion enable
     static constexpr std::uint8_t kAc97CrValidMask = 0x1FU;
     static constexpr std::uint8_t kAc97CrDontClearMask = 0x1CU;  // IOCE | FEIE | LVBIE
     static constexpr std::uint32_t kAc97GcWarmReset = 1U << 2;   // GC_WR
@@ -227,7 +271,7 @@ public:
 
     // Synthetic audio frame clock: the runtime calls this once per 60 Hz
     // virtual blank, advancing NV_PAPU_XGSCNT by 25 frames = 800 samples
-    // (48000 Hz / 60). No audio is synthesised from it in stage 1.
+    // (48000 Hz / 60).
     void onVblank() noexcept;
     [[nodiscard]] std::uint64_t audioFrameCounter() const noexcept { return audioFrames_; }
     [[nodiscard]] std::uint32_t xgscnt() const noexcept {
@@ -238,6 +282,39 @@ public:
     // enabled interrupt is pending: (ISTS & IEN) != 0, with GINTSTS tracked.
     [[nodiscard]] bool irqAsserted() const noexcept { return (ists_ & kIstsGint) != 0U; }
     [[nodiscard]] bool frontEndRunning() const noexcept;
+
+    // --- Phase 22: AC'97 PCM Out DMA engine ---------------------------------
+    // Advances the PCM Out bus-master DMA by up to `maxFrames` 48 kHz stereo
+    // output frames. When `audio` is non-null the budget is clamped to the
+    // ring's free headroom (freeFrames()) so a stalled AudioTrack consumer
+    // applies clean back-pressure instead of overrunning the ring, and the
+    // produced frames are written with AudioBuffer::writeSamples(); the return
+    // value is the number of frames stored. When `audio` is null the engine
+    // still advances deterministically (frames are produced into a reused
+    // scratch buffer and discarded) and `maxFrames` frames are returned.
+    // Returns 0 when PCM Out is not running (CR.RPBM clear) or the ring is
+    // full. Safe to call at the virtual blank cadence or from the host audio
+    // consumer thread (RuntimeSession::pumpAc97Audio).
+    std::size_t pumpPcmOut(GuestMemory& memory, AudioBuffer* audio, std::size_t maxFrames) noexcept;
+    // NAM 0x2C PCM Front DAC rate as programmed (0 is treated as 48000 Hz and
+    // out-of-range values are clamped to 8000..96000 by the pump).
+    [[nodiscard]] std::uint32_t pcmOutSampleRate() const noexcept;
+    // Combined NAM output gain 0.0..1.0 per channel from Master Volume 0x02
+    // (6-bit fields, 0x3F = max attenuation) x PCM Out Volume 0x18 (5-bit
+    // fields, 0x1F = max attenuation), with the mute bits (bit 15 of either
+    // register) folded into `muted` (xemu update_combined_volume_out).
+    void pcmOutGain(float& left, float& right, bool& muted) const noexcept;
+    // True while the AC'97 GLOB_STA PCM Out interrupt (GS_POINT, bit 6) is
+    // asserted: (SR.BCIS && CR.IOCE) || (SR.LVBCI && CR.LVBIE).
+    [[nodiscard]] bool ac97PcmOutIrq() const noexcept { return (globSta_ & kAc97GsPoint) != 0U; }
+    [[nodiscard]] const PcmOutDmaStats& pcmOutStats() const noexcept { return pcmStats_; }
+    // Live PCM Out ring state (mirrors the NABM registers; also readable via MMIO).
+    [[nodiscard]] std::uint8_t pcmOutCiv() const noexcept { return bm_[kAc97PcmOutBlock].civ; }
+    [[nodiscard]] std::uint8_t pcmOutLvi() const noexcept { return bm_[kAc97PcmOutBlock].lvi; }
+    [[nodiscard]] std::uint8_t pcmOutPiv() const noexcept { return bm_[kAc97PcmOutBlock].piv; }
+    [[nodiscard]] std::uint16_t pcmOutPicb() const noexcept { return bm_[kAc97PcmOutBlock].picb; }
+    [[nodiscard]] std::uint16_t pcmOutSr() const noexcept { return bm_[kAc97PcmOutBlock].sr; }
+    [[nodiscard]] std::uint8_t pcmOutCr() const noexcept { return bm_[kAc97PcmOutBlock].cr; }
 
 
     [[nodiscard]] std::uint64_t mmioReads() const noexcept { return mmioReads_; }
@@ -255,6 +332,10 @@ private:
         std::uint16_t picb = 0;
         std::uint8_t piv = 0;
         std::uint8_t cr = 0;
+        // Phase 22: fetched Buffer Descriptor (currently playing entry).
+        bool bdValid = false;
+        std::uint32_t bdAddr = 0;    // next guest byte address inside the buffer
+        std::uint32_t bdCtlLen = 0;  // raw control/length word (IOC/BUP/length)
     };
     static constexpr std::size_t kBusMasterBlockCount = 8;
 
@@ -266,12 +347,25 @@ private:
     void apuWriteWord(std::uint32_t offset, std::uint32_t value, GuestMemory* memory) noexcept;
 
     [[nodiscard]] std::uint32_t aciRead(std::uint32_t offset, std::uint32_t size) const noexcept;
-    void aciWrite(std::uint32_t offset, std::uint32_t size, std::uint32_t value) noexcept;
+    void aciWrite(std::uint32_t offset, std::uint32_t size, std::uint32_t value,
+                  GuestMemory* memory) noexcept;
     [[nodiscard]] std::uint32_t namRead(std::uint32_t offset, std::uint32_t size) const noexcept;
     void namWrite(std::uint32_t offset, std::uint32_t size, std::uint32_t value) noexcept;
     [[nodiscard]] std::uint32_t nabmRead(std::uint32_t offset, std::uint32_t size) const noexcept;
-    void nabmWrite(std::uint32_t offset, std::uint32_t size, std::uint32_t value) noexcept;
+    void nabmWrite(std::uint32_t offset, std::uint32_t size, std::uint32_t value,
+                   GuestMemory* memory) noexcept;
     [[nodiscard]] std::uint32_t nabmRead8(std::uint32_t offset) const noexcept;
+
+    // Phase 22 PCM Out DMA helpers.
+    bool fetchPcmOutBd(BusMasterRegs& r, GuestMemory& memory) noexcept;
+    void pullPcmOutFrame(GuestMemory& memory, BusMasterRegs& r, std::int16_t& left,
+                         std::int16_t& right) noexcept;
+    void completePcmOutBuffer(BusMasterRegs& r, GuestMemory& memory) noexcept;
+    void updatePcmOutSr(BusMasterRegs& r, std::uint16_t newSr) noexcept;
+    void refreshPcmOutInterrupt() noexcept;
+    void emitBupSample(std::int16_t& left, std::int16_t& right) noexcept;
+    void resetPcmOutStream() noexcept;
+    void resetAciDmaState() noexcept;
 
     // MCPX APU main register file: xemu keeps 0x20000 u32 entries indexed by
     // byte offset; only the 4-byte aligned words of the 0x20000-byte main
@@ -287,6 +381,17 @@ private:
     std::uint32_t globCnt_ = 0;
     std::uint32_t globSta_ = 0;
     mutable std::uint32_t cas_ = 0;
+
+    // Phase 22: PCM Out resampler / underrun / statistics state.
+    bool resampleInit_ = false;               // cur frame prefetched
+    std::int16_t curL_ = 0, curR_ = 0;        // current source frame
+    std::int16_t prevL_ = 0, prevR_ = 0;      // previous source frame
+    std::uint32_t phaseNum_ = 0;              // 0..47999 of a source frame step
+    bool bupZeros_ = true;                    // underrun policy: zeros vs last sample
+    bool hasLastSample_ = false;
+    std::int16_t lastSampleL_ = 0, lastSampleR_ = 0;
+    PcmOutDmaStats pcmStats_{};
+    std::vector<std::int16_t> outScratch_;    // reused 48 kHz interleaved output
 
     mutable std::uint64_t mmioReads_ = 0;
     std::uint64_t mmioWrites_ = 0;

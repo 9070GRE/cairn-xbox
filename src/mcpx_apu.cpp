@@ -1,8 +1,10 @@
 #include "cairn/mcpx_apu.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <span>
 
+#include "cairn/audio.hpp"
 #include "cairn/guest_memory.hpp"
 
 namespace cairn {
@@ -25,6 +27,35 @@ inline void storeLe(std::byte* p, std::uint32_t size, std::uint32_t v) noexcept 
 
 inline std::uint32_t laneMask(std::uint32_t size) noexcept {
     return size >= 4U ? 0xFFFFFFFFU : ((1U << (8U * size)) - 1U);
+}
+
+inline std::uint32_t loadLe32(const std::byte* p) noexcept {
+    return static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0])) |
+           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])) << 8) |
+           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[2])) << 16) |
+           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[3])) << 24);
+}
+
+inline std::int16_t loadLe16Signed(const std::byte* p) noexcept {
+    const std::uint16_t raw = static_cast<std::uint16_t>(
+        std::to_integer<std::uint8_t>(p[0]) | (std::to_integer<std::uint8_t>(p[1]) << 8));
+    return static_cast<std::int16_t>(raw);
+}
+
+// AC'97 bus-master DMA may only read main RAM (direct, kernel 0x80000000 alias
+// or Shadow RAM 0xF0000000 alias). Never route DMA reads through the MMIO
+// apertures, even if a guest BDL points there.
+bool dmaReadableRange(const GuestMemory& memory, std::uint32_t address, std::uint32_t length) noexcept {
+    const std::uint64_t ramSize = static_cast<std::uint64_t>(memory.size());
+    const auto inWindow = [&](std::uint32_t base) -> bool {
+        if (address < base) {
+            return false;
+        }
+        const std::uint64_t delta = static_cast<std::uint64_t>(address) - base;
+        return delta + length <= ramSize;
+    };
+    return inWindow(0U) || inWindow(GuestMemory::kKernelRamBase) ||
+           inWindow(GuestMemory::kShadowRamBase);
 }
 
 }  // namespace
@@ -66,6 +97,7 @@ void McpxApu::reset() noexcept {
     globCnt_ = 0;
     globSta_ = 0;
     cas_ = 0;
+    resetAciDmaState();
     mmioReads_ = 0;
     mmioWrites_ = 0;
     unimplementedRegionAccesses_ = 0;
@@ -290,6 +322,9 @@ void McpxApu::resetBusMaster(BusMasterRegs& r) noexcept {
     r.picb = 0;
     r.piv = 0;
     r.cr &= kAc97CrDontClearMask;
+    r.bdValid = false;
+    r.bdAddr = 0;
+    r.bdCtlLen = 0;
 }
 
 std::uint32_t McpxApu::nabmRead8(std::uint32_t offset) const noexcept {
@@ -367,7 +402,8 @@ std::uint32_t McpxApu::nabmRead(std::uint32_t offset, std::uint32_t size) const 
     return read16(offset) | (read16(offset + 2U) << 16);
 }
 
-void McpxApu::nabmWrite(std::uint32_t offset, std::uint32_t size, std::uint32_t value) noexcept {
+void McpxApu::nabmWrite(std::uint32_t offset, std::uint32_t size, std::uint32_t value,
+                        GuestMemory* memory) noexcept {
     auto writeSr = [this](BusMasterRegs& r, std::uint16_t val) {
         r.sr = static_cast<std::uint16_t>((r.sr | (val & ~(kAc97SrRoMask | kAc97SrWclearMask))) &
                                           ~(val & kAc97SrWclearMask));
@@ -375,24 +411,39 @@ void McpxApu::nabmWrite(std::uint32_t offset, std::uint32_t size, std::uint32_t 
         if ((r.cr & kAc97CrRpbm) == 0U) {
             r.sr |= kAc97SrDch;
         }
+        refreshPcmOutInterrupt();
     };
-    auto write8 = [this, &writeSr](std::uint32_t off, std::uint32_t val) {
+    auto write8 = [this, &writeSr, memory](std::uint32_t off, std::uint32_t val) {
         if (off >= kAciBusMasterSize) {
             return;
         }
-        BusMasterRegs& r = bm_[(off >> 4) & 7U];
+        const std::uint32_t block = (off >> 4) & 7U;
+        BusMasterRegs& r = bm_[block];
         switch (off & 0x0FU) {
             case kAc97BmLvi:
                 if ((r.cr & kAc97CrRpbm) != 0U && (r.sr & kAc97SrDch) != 0U) {
                     r.sr &= static_cast<std::uint16_t>(~(kAc97SrDch | kAc97SrCelv));
                     r.civ = r.piv;
                     r.piv = static_cast<std::uint8_t>((r.piv + 1U) % 32U);
+                    if (block == kAc97PcmOutBlock) {
+                        resetPcmOutStream();  // fresh resume after an underrun halt
+                        if (memory != nullptr) {
+                            (void)fetchPcmOutBd(r, *memory);
+                        } else {
+                            r.bdValid = false;
+                        }
+                    }
                 }
                 r.lvi = static_cast<std::uint8_t>(val % 32U);
+                refreshPcmOutInterrupt();
                 return;
             case kAc97BmCr:
                 if ((val & kAc97CrRr) != 0U) {
                     resetBusMaster(r);
+                    if (block == kAc97PcmOutBlock) {
+                        resetPcmOutStream();
+                        refreshPcmOutInterrupt();
+                    }
                 } else {
                     r.cr = static_cast<std::uint8_t>(val & kAc97CrValidMask);
                     if ((r.cr & kAc97CrRpbm) == 0U) {
@@ -400,7 +451,18 @@ void McpxApu::nabmWrite(std::uint32_t offset, std::uint32_t size, std::uint32_t 
                     } else {
                         r.civ = r.piv;
                         r.piv = static_cast<std::uint8_t>((r.piv + 1U) % 32U);
+                        if (block == kAc97PcmOutBlock) {
+                            resetPcmOutStream();
+                            if (memory != nullptr) {
+                                (void)fetchPcmOutBd(r, *memory);
+                            } else {
+                                r.bdValid = false;
+                            }
+                        }
                         r.sr &= static_cast<std::uint16_t>(~kAc97SrDch);
+                    }
+                    if (block == kAc97PcmOutBlock) {
+                        refreshPcmOutInterrupt();
                     }
                 }
                 return;
@@ -419,6 +481,7 @@ void McpxApu::nabmWrite(std::uint32_t offset, std::uint32_t size, std::uint32_t 
             if ((r.cr & kAc97CrRpbm) == 0U) {
                 r.sr |= kAc97SrDch;
             }
+            refreshPcmOutInterrupt();
             return;
         }
         write8(off, val & 0xFFU);
@@ -464,14 +527,261 @@ std::uint32_t McpxApu::aciRead(std::uint32_t offset, std::uint32_t size) const n
     return 0U;
 }
 
-void McpxApu::aciWrite(std::uint32_t offset, std::uint32_t size, std::uint32_t value) noexcept {
+void McpxApu::aciWrite(std::uint32_t offset, std::uint32_t size, std::uint32_t value,
+                       GuestMemory* memory) noexcept {
     if (offset < kAciMixerSize) {
         namWrite(offset, size, value);
         return;
     }
     if (offset < kAciMixerSize + kAciBusMasterSize) {
-        nabmWrite(offset - kAciBusMasterBase, size, value);
+        nabmWrite(offset - kAciBusMasterBase, size, value, memory);
     }
+}
+
+// --- Phase 22: AC'97 PCM Out bus-master DMA engine ---------------------------
+
+void McpxApu::resetPcmOutStream() noexcept {
+    resampleInit_ = false;
+    curL_ = curR_ = 0;
+    prevL_ = prevR_ = 0;
+    phaseNum_ = 0;
+    bupZeros_ = true;  // zero-pad until a completed last descriptor says otherwise
+    hasLastSample_ = false;
+    lastSampleL_ = lastSampleR_ = 0;
+}
+
+void McpxApu::resetAciDmaState() noexcept {
+    resetPcmOutStream();
+    pcmStats_ = PcmOutDmaStats{};
+    outScratch_.clear();
+}
+
+std::uint32_t McpxApu::pcmOutSampleRate() const noexcept {
+    return static_cast<std::uint32_t>(mixer_[kAc97PcmFrontDacRate >> 1]);
+}
+
+void McpxApu::pcmOutGain(float& left, float& right, bool& muted) const noexcept {
+    const std::uint16_t master = mixer_[kAc97MasterVolume >> 1];
+    const std::uint16_t pcm = mixer_[kAc97PcmOutVolume >> 1];
+    muted = ((master & 0x8000U) != 0U) || ((pcm & 0x8000U) != 0U);
+    // xemu update_combined_volume_out(): each volume register is an
+    // attenuation field, max code = 0 dB, smaller code = more attenuation
+    // (masks: master 6-bit 0x3F, PCM Out 5-bit 0x1F).
+    const float masterL = (63.0f - static_cast<float>(std::min<std::uint32_t>((master >> 8) & 0x3FU, 0x3FU))) / 63.0f;
+    const float masterR = (63.0f - static_cast<float>(std::min<std::uint32_t>(master & 0x3FU, 0x3FU))) / 63.0f;
+    const float pcmL = (31.0f - static_cast<float>(std::min<std::uint32_t>((pcm >> 8) & 0x1FU, 0x1FU))) / 31.0f;
+    const float pcmR = (31.0f - static_cast<float>(std::min<std::uint32_t>(pcm & 0x1FU, 0x1FU))) / 31.0f;
+    left = masterL * pcmL;
+    right = masterR * pcmR;
+}
+
+void McpxApu::refreshPcmOutInterrupt() noexcept {
+    const BusMasterRegs& r = bm_[kAc97PcmOutBlock];
+    const bool active = ((r.sr & kAc97SrBcis) != 0U && (r.cr & kAc97CrIoce) != 0U) ||
+                        ((r.sr & kAc97SrLvbci) != 0U && (r.cr & kAc97CrLvbie) != 0U);
+    if (active) {
+        globSta_ |= kAc97GsPoint;
+    } else {
+        globSta_ &= ~kAc97GsPoint;
+    }
+}
+
+void McpxApu::updatePcmOutSr(BusMasterRegs& r, std::uint16_t newSr) noexcept {
+    r.sr = newSr;
+    refreshPcmOutInterrupt();
+}
+
+bool McpxApu::fetchPcmOutBd(BusMasterRegs& r, GuestMemory& memory) noexcept {
+    const std::uint32_t entryAddress =
+        r.bdbar + static_cast<std::uint32_t>(r.civ % kAc97MaxBdEntries) * 8U;
+    std::byte raw[8] = {};
+    if (!dmaReadableRange(memory, entryAddress, 8U) ||
+        !memory.read(entryAddress, std::span<std::byte>(raw, 8))) {
+        r.bdValid = false;
+        r.bdAddr = 0;
+        r.bdCtlLen = 0;
+        r.picb = 0;
+        ++pcmStats_.badDescriptorReads;
+        return false;
+    }
+    r.bdAddr = loadLe32(raw) & ~3U;
+    r.bdCtlLen = loadLe32(raw + 4);
+    r.picb = static_cast<std::uint16_t>(r.bdCtlLen & kAc97BdLengthMask);
+    r.bdValid = true;
+    ++pcmStats_.descriptorsFetched;
+    return true;
+}
+
+void McpxApu::emitBupSample(std::int16_t& left, std::int16_t& right) noexcept {
+    ++pcmStats_.underrunFrames;
+    if (bupZeros_ || !hasLastSample_) {
+        left = 0;
+        right = 0;
+    } else {
+        left = lastSampleL_;
+        right = lastSampleR_;
+    }
+}
+
+void McpxApu::completePcmOutBuffer(BusMasterRegs& r, GuestMemory& memory) noexcept {
+    std::uint16_t newSr = static_cast<std::uint16_t>(r.sr & ~kAc97SrCelv);
+    if ((r.bdCtlLen & kAc97BdIoc) != 0U) {
+        newSr |= kAc97SrBcis;
+    }
+    ++pcmStats_.buffersCompleted;
+    if (r.civ == r.lvi) {
+        // Last valid buffer finished: stop the engine and remember the
+        // descriptor's underrun policy for the silence that follows.
+        newSr |= static_cast<std::uint16_t>(kAc97SrLvbci | kAc97SrDch | kAc97SrCelv);
+        bupZeros_ = (r.bdCtlLen & kAc97BdBup) != 0U;
+        ++pcmStats_.underrunEvents;
+    } else {
+        r.civ = r.piv;
+        r.piv = static_cast<std::uint8_t>((r.piv + 1U) % 32U);
+        (void)fetchPcmOutBd(r, memory);
+    }
+    updatePcmOutSr(r, newSr);
+}
+
+void McpxApu::pullPcmOutFrame(GuestMemory& memory, BusMasterRegs& r, std::int16_t& left,
+                              std::int16_t& right) noexcept {
+    // Bounded descriptor walk: skips empty descriptors without recursing.
+    for (int guard = 0; guard < static_cast<int>(kAc97MaxBdEntries) + 2; ++guard) {
+        if ((r.cr & kAc97CrRpbm) == 0U) {
+            left = 0;
+            right = 0;
+            return;
+        }
+        if ((r.sr & kAc97SrDch) != 0U) {
+            emitBupSample(left, right);
+            return;
+        }
+        if (!r.bdValid) {
+            if (!fetchPcmOutBd(r, memory)) {
+                r.sr |= kAc97SrDch;
+                emitBupSample(left, right);
+                return;
+            }
+        }
+        if (r.picb == 0U) {
+            if (r.civ == r.lvi) {
+                r.sr |= kAc97SrDch;
+                ++pcmStats_.underrunEvents;
+                emitBupSample(left, right);
+                return;
+            }
+            r.sr &= static_cast<std::uint16_t>(~kAc97SrCelv);
+            r.civ = r.piv;
+            r.piv = static_cast<std::uint8_t>((r.piv + 1U) % 32U);
+            if (!fetchPcmOutBd(r, memory)) {
+                r.sr |= kAc97SrDch;
+                emitBupSample(left, right);
+                return;
+            }
+            continue;
+        }
+        const std::uint32_t bytesToRead = r.picb >= 2U ? 4U : 2U;
+        std::byte raw[4] = {};
+        if (!dmaReadableRange(memory, r.bdAddr, bytesToRead) ||
+            !memory.read(r.bdAddr, std::span<std::byte>(raw, bytesToRead))) {
+            ++pcmStats_.badBufferReads;
+            r.picb = 0;
+            r.sr |= kAc97SrDch;
+            emitBupSample(left, right);
+            return;
+        }
+        left = loadLe16Signed(raw);
+        right = bytesToRead == 4U ? loadLe16Signed(raw + 2) : left;
+        r.bdAddr += bytesToRead;
+        r.picb = static_cast<std::uint16_t>(r.picb - (bytesToRead == 4U ? 2U : 1U));
+        lastSampleL_ = left;
+        lastSampleR_ = right;
+        hasLastSample_ = true;
+        ++pcmStats_.sourceFramesRead;
+        pcmStats_.bytesRead += bytesToRead;
+        if (r.picb == 0U) {
+            completePcmOutBuffer(r, memory);
+        }
+        return;
+    }
+    // Descriptor ring without any playable data: halt and pad with silence.
+    r.sr |= kAc97SrDch;
+    emitBupSample(left, right);
+}
+
+std::size_t McpxApu::pumpPcmOut(GuestMemory& memory, AudioBuffer* audio, std::size_t maxFrames) noexcept {
+    if (maxFrames == 0U) {
+        return 0U;
+    }
+    BusMasterRegs& r = bm_[kAc97PcmOutBlock];
+    if ((r.cr & kAc97CrRpbm) == 0U) {
+        return 0U;  // bus master not running
+    }
+    std::size_t budget = maxFrames;
+    if (audio != nullptr) {
+        // Headroom: when the host consumer is not draining, stop advancing
+        // the DMA engine instead of overrunning the ring or spinning.
+        const std::size_t free = audio->freeFrames();
+        if (free < budget) {
+            budget = free;
+        }
+        if (budget == 0U) {
+            return 0U;
+        }
+    }
+    std::uint32_t rate = pcmOutSampleRate();
+    if (rate == 0U) {
+        rate = kAudioSampleRate;  // invalid 0 Hz programming falls back to 48 kHz
+    }
+    rate = std::clamp<std::uint32_t>(rate, 8000U, 96000U);
+
+    float gainL = 1.0f;
+    float gainR = 1.0f;
+    bool muted = false;
+    pcmOutGain(gainL, gainR, muted);
+    if (muted) {
+        gainL = 0.0f;
+        gainR = 0.0f;
+    }
+
+    outScratch_.resize(budget * kAudioChannels);
+    if (!resampleInit_) {
+        // Two-frame lookahead: `prev` is the source frame emitted at phase 0,
+        // `cur` the next frame (interpolated against prev for fractional rates).
+        pullPcmOutFrame(memory, r, prevL_, prevR_);
+        pullPcmOutFrame(memory, r, curL_, curR_);
+        phaseNum_ = 0;
+        resampleInit_ = true;
+    }
+    for (std::size_t i = 0; i < budget; ++i) {
+        // Linear interpolation between the previous and current source frame
+        // (phaseNum_ / 48000 position inside the source frame).
+        const double frac = static_cast<double>(phaseNum_) / static_cast<double>(kAudioSampleRate);
+        double l = static_cast<double>(prevL_) + (static_cast<double>(curL_) - static_cast<double>(prevL_)) * frac;
+        double rr = static_cast<double>(prevR_) + (static_cast<double>(curR_) - static_cast<double>(prevR_)) * frac;
+        if (gainL != 1.0f) {
+            l *= static_cast<double>(gainL);
+        }
+        if (gainR != 1.0f) {
+            rr *= static_cast<double>(gainR);
+        }
+        l = std::clamp(l, -32768.0, 32767.0);
+        rr = std::clamp(rr, -32768.0, 32767.0);
+        outScratch_[i * kAudioChannels] = static_cast<std::int16_t>(std::lround(l));
+        outScratch_[i * kAudioChannels + 1] = static_cast<std::int16_t>(std::lround(rr));
+        phaseNum_ += rate;
+        while (phaseNum_ >= kAudioSampleRate) {
+            phaseNum_ -= kAudioSampleRate;
+            prevL_ = curL_;
+            prevR_ = curR_;
+            pullPcmOutFrame(memory, r, curL_, curR_);
+        }
+    }
+    pcmStats_.framesEmitted += budget;
+    if (audio != nullptr) {
+        return audio->writeSamples(outScratch_.data(), budget);
+    }
+    return budget;
 }
 
 // --- GuestMemory bus interface -----------------------------------------------
@@ -569,7 +879,7 @@ bool McpxApu::mmioWrite(std::uint32_t address, std::span<const std::byte> source
                     (off + size <= kAciMixerSize) ? size : std::min<std::uint32_t>(size, kAciMixerSize - off);
                 namWrite(off, effective, value);
             } else {
-                aciWrite(off, size, value);
+                aciWrite(off, size, value, memory);
             }
         }
         done += size;
